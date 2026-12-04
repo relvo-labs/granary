@@ -26,6 +26,8 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -367,6 +369,8 @@ func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerf
 	connectionsPerPeer := 3 + (29+len(clusterInfos.Sites)-1)/len(clusterInfos.Sites)
 
 	errStr := ""
+	peerErrors := make(map[string]string)
+	var peerErrorsMu sync.Mutex
 	var wg sync.WaitGroup
 
 	for _, info := range clusterInfos.Sites {
@@ -381,12 +385,17 @@ func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerf
 				defer wg.Done()
 				ctx, cancel := context.WithTimeout(ctx, duration+10*time.Second)
 				defer cancel()
-				perfNetRequest(
+				result := perfNetRequest(
 					ctx,
 					info.DeploymentID,
 					adminPathPrefix+adminAPIVersionPrefix+adminAPISiteReplicationDevNull,
 					r,
 				)
+				if result.Error != "" {
+					peerErrorsMu.Lock()
+					peerErrors[info.DeploymentID] = fmt.Sprintf("%s: %s", result.Endpoint, result.Error)
+					peerErrorsMu.Unlock()
+				}
 			}()
 		}
 	}
@@ -403,6 +412,14 @@ func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerf
 	if delta <= 0 {
 		rx = 0
 		errStr = "detected network disconnections, possibly an unstable network"
+	}
+	if len(peerErrors) > 0 {
+		summaries := make([]string, 0, len(peerErrors))
+		for _, peerErr := range peerErrors {
+			summaries = append(summaries, peerErr)
+		}
+		sort.Strings(summaries)
+		errStr = strings.Join(summaries, "; ")
 	}
 
 	globalSiteNetPerfRX.Reset()
