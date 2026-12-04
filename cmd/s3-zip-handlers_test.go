@@ -252,6 +252,55 @@ func testListObjectsInArchiveRequiresGetObject(obj ObjectLayer, instanceType, bu
 	}
 }
 
+// TestListObjectsInArchiveVersions checks that authorization uses the stored
+// tags of the version that is listed (the latest), and that its index is
+// stored on that version only.
+func TestListObjectsInArchiveVersions(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		user := newTaggingTestUser(t)
+		archive := zipListTestArchive(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::%s"},
+			{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"value"}}}`, bucket, bucket))
+		extract := http.Header{}
+		extract.Set(xMinIOExtract, "true")
+		for _, tc := range []struct{ older, latest string }{{"test=value", "test=denied"}, {"test=denied", "test=value"}} {
+			t.Run(fmt.Sprintf("%s/older=%s/latest=%s", instanceType, tc.older, tc.latest), func(t *testing.T) {
+				var versions []string
+				for _, tags := range []string{tc.older, tc.latest} {
+					info, err := obj.PutObject(t.Context(), bucket, zipListTestObject, mustGetPutObjReader(t, bytes.NewReader(archive), int64(len(archive)), "", ""),
+						ObjectOptions{Versioned: true, UserDefined: map[string]string{xhttp.AmzObjectTagging: tags}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					versions = append(versions, info.VersionID)
+				}
+				query := url.Values{"prefix": {zipListTestObject + "/"}}
+				if tc.latest != "test=value" {
+					// A versionId naming the readable older version must not change the decision.
+					query.Set("versionId", versions[0])
+				}
+				rec := existingTagsTestRequest(t, router, http.MethodGet, zipListTestURL(bucket, query), "", extract, user)
+				if tc.latest == "test=value" {
+					zipListTestAssertMembers(t, rec)
+				} else {
+					zipListTestAssertNoDisclosure(t, rec, http.StatusForbidden)
+				}
+				for i, vid := range versions {
+					oi, err := obj.GetObjectInfo(t.Context(), bucket, zipListTestObject, ObjectOptions{VersionID: vid})
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, indexed := oi.UserDefined[archiveInfoMetadataKey]
+					if want := i == 1 && tc.latest == "test=value"; indexed != want {
+						t.Errorf("version %d indexed %t, want %t", i, indexed, want)
+					}
+				}
+			})
+		}
+	}})
+}
+
 func zipListTestSSECHeader() http.Header {
 	key := bytes.Repeat([]byte{0x42}, 32)
 	sum := md5.Sum(key)
