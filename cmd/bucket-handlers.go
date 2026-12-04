@@ -1192,25 +1192,29 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 		setRequestObjectTags(r, requestTags.String())
 	}
+	actions := []policy.Action{policy.PutObjectAction}
+	if len(fanOutEntries) > 0 {
+		// Fan-out capability does not replace permission to write each object.
+		actions = []policy.Action{policy.PutObjectFanOutAction, policy.PutObjectAction}
+	}
 	for _, target := range authTargets {
 		authReq := r.Clone(r.Context())
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target)
-		action := policy.Action(policy.PutObjectAction)
-		if len(fanOutEntries) > 0 {
-			action = policy.PutObjectFanOutAction
-		}
-		if !globalIAMSys.IsAllowed(policy.Args{
+		args := policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
-			Action:          action,
 			ConditionValues: getConditionValues(authReq, "", cred),
 			BucketName:      bucket,
 			ObjectName:      target,
 			IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
 			Claims:          cred.Claims,
-		}) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-			return
+		}
+		for _, action := range actions {
+			args.Action = action
+			if !globalIAMSys.IsAllowed(args) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+				return
+			}
 		}
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
