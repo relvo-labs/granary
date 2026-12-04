@@ -502,3 +502,117 @@ func TestPostPolicyFanOutVersionSelection(t *testing.T) {
 		}
 	}})
 }
+
+func TestPostPolicyFanOutEncryptionConflicts(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		previousKMS := GlobalKMS
+		GlobalKMS = kms.NewStub("fanout-test-key")
+		defer func() { GlobalKMS = previousKMS }()
+		user := newTaggingTestUser(t)
+		customerKey := bytes.Repeat([]byte{1}, 32)
+		customerMD5 := md5.Sum(customerKey)
+		customerFields := []fanOutAuthField{
+			{xhttp.AmzServerSideEncryptionCustomerAlgorithm, "AES256"},
+			{xhttp.AmzServerSideEncryptionCustomerKey, base64.StdEncoding.EncodeToString(customerKey)},
+			{xhttp.AmzServerSideEncryptionCustomerKeyMD5, base64.StdEncoding.EncodeToString(customerMD5[:])},
+		}
+		for _, signature := range []string{"v2", "v4"} {
+			for i, tc := range []struct {
+				name, required   string
+				customer, noPut  bool
+				fields           []fanOutAuthField
+				defaultAlgorithm sse.Algorithm
+				want             int
+				kind             crypto.Type
+			}{
+				{name: "ssec-plus-s3", required: "customer", customer: true, fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}}, want: 400},
+				{name: "ssec-plus-kms", required: "customer", customer: true, fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "aws:kms"}}, want: 400},
+				{name: "ssec-plus-kms-id", required: "customer", customer: true, fields: []fanOutAuthField{{xhttp.AmzServerSideEncryptionKmsID, "fanout-test-key"}}, want: 400},
+				{name: "s3-plus-kms-id", required: "kms", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}, {xhttp.AmzServerSideEncryptionKmsID, "fanout-test-key"}}, want: 400},
+				{name: "s3-plus-kms-context", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}, {xhttp.AmzServerSideEncryptionKmsContext, "e30="}}, want: 400},
+				{name: "s3-plus-empty-kms-id", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}, {xhttp.AmzServerSideEncryptionKmsID, ""}}, want: 400},
+				{name: "s3-plus-empty-kms-context", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}, {xhttp.AmzServerSideEncryptionKmsContext, ""}}, want: 400},
+				{name: "mixed-case-repeated-fields", required: "customer", customer: true, fields: []fanOutAuthField{{"x-aMz-SeRvEr-SiDe-EnCrYpTiOn", "AES256"}, {xhttp.AmzServerSideEncryption, "AES256"}}, want: 400},
+				{name: "conflict-before-authorization", customer: true, noPut: true, fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}}, want: 400},
+				{name: "ssec-only", required: "customer", customer: true, want: 200, kind: crypto.SSEC},
+				{name: "s3-only", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}}, want: 200, kind: crypto.S3},
+				{name: "kms-only", required: "kms", fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "aws:kms"}, {xhttp.AmzServerSideEncryptionKmsID, "fanout-test-key"}}, want: 200, kind: crypto.S3KMS},
+				{name: "default-s3", defaultAlgorithm: sse.AES256, want: 200, kind: crypto.S3},
+				{name: "default-kms", required: "kms", defaultAlgorithm: sse.AWSKms, want: 200, kind: crypto.S3KMS},
+				{name: "ssec-overrides-default", required: "customer", customer: true, defaultAlgorithm: sse.AWSKms, want: 200, kind: crypto.SSEC},
+				{name: "s3-overrides-default", defaultAlgorithm: sse.AWSKms, fields: []fanOutAuthField{{xhttp.AmzServerSideEncryption, "AES256"}}, want: 200, kind: crypto.S3},
+			} {
+				t.Run(instance+"/"+signature+"/"+tc.name, func(t *testing.T) {
+					meta, _, err := globalBucketMetadataSys.GetConfig(t.Context(), bucket)
+					if err != nil {
+						t.Fatal(err)
+					}
+					meta.sseConfig = nil
+					if tc.defaultAlgorithm != "" {
+						action := sse.EncryptionAction{Algorithm: tc.defaultAlgorithm}
+						if tc.defaultAlgorithm == sse.AWSKms {
+							action.MasterKeyID = "fanout-test-key"
+						}
+						meta.sseConfig = &sse.BucketSSEConfig{Rules: []sse.Rule{{DefaultEncryptionAction: action}}}
+					}
+					globalBucketMetadataSys.Set(bucket, meta)
+					statement := fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObjectFanOut","Resource":"arn:aws:s3:::%s/*"}`, bucket)
+					if tc.required == "kms" {
+						statement += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"fanout-test-key"}}}`, bucket)
+					} else if !tc.noPut {
+						statement += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"}`, bucket)
+					}
+					if tc.required == "customer" {
+						statement += fmt.Sprintf(`,{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*","Condition":{"Null":{"s3:x-amz-server-side-encryption-customer-algorithm":"true"}}}`, bucket)
+					}
+					setTaggingTestPolicy(t, bucket, user, statement)
+					prefix := fmt.Sprintf("conflict-%s-%d", signature, i)
+					keys := []string{prefix + "/first", prefix + "/second"}
+					var before ObjectInfo
+					if tc.want == http.StatusBadRequest {
+						before = repairTagFixture(t, obj, bucket, keys[0], "test=old", false)
+					}
+					fields := []fanOutAuthField{{"x-minio-fanout-list", fmt.Sprintf("{\"key\":\"%s\"}\n{\"key\":\"%s\"}", keys[0], keys[1])}}
+					if tc.customer {
+						fields = append(fields, customerFields...)
+					}
+					fields = append(fields, tc.fields...)
+					req := fanOutAuthRequest(t, bucket, prefix, signature, user, fields)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.want {
+						t.Errorf("HTTP %d, want %d", rec.Code, tc.want)
+					}
+					if tc.want == http.StatusBadRequest {
+						var response APIErrorResponse
+						if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Code != "InvalidArgument" {
+							t.Error("want InvalidArgument response for conflicting encryption")
+						}
+					}
+					for _, key := range keys {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.want == http.StatusBadRequest {
+							if key == before.Name {
+								if err != nil || info.ETag != before.ETag || info.UserTags != before.UserTags {
+									t.Errorf("rejected batch overwrote %s", key)
+								}
+							} else if !isErrObjectNotFound(err) {
+								t.Errorf("rejected batch wrote %s (err=%v)", key, err)
+							}
+						} else {
+							if err != nil {
+								t.Errorf("missing destination %s: %v", key, err)
+								continue
+							}
+							kind, _ := crypto.IsEncrypted(info.UserDefined)
+							if kind != tc.kind {
+								t.Errorf("%s stored with kind=%v, want %v", key, kind, tc.kind)
+							}
+						}
+					}
+				})
+			}
+		}
+	}})
+}

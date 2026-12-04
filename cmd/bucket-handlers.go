@@ -1180,6 +1180,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
 	authTargets := []minio.PutObjectFanOutEntry{{Key: object}}
 	var fanOutEncryptionValues http.Header
+	var fanOutEncryptionKeys []string
 	if len(fanOutEntries) > 0 {
 		// No version selector participates in fanOutPutObject. Reject even empty
 		// or repeated selectors instead of authorizing against a historical object.
@@ -1197,6 +1198,27 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		fanOutEncryptionValues = formValues.Clone()
 		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
 		sseConfig.Apply(fanOutEncryptionValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+		// Validate the effective form before authorization, just as PutObject
+		// rejects incompatible SSE headers before writing. IsRequested alone
+		// picks one kind even when fields for multiple kinds are present.
+		if crypto.SSEC.IsRequested(fanOutEncryptionValues) &&
+			(crypto.S3.IsRequested(fanOutEncryptionValues) || crypto.S3KMS.IsRequested(fanOutEncryptionValues)) {
+			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
+			return
+		}
+		if crypto.S3.IsRequested(fanOutEncryptionValues) && crypto.S3KMS.IsRequested(fanOutEncryptionValues) {
+			// AES256 with a KMS key ID/context also fails PutObject's KMS parser.
+			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrInvalidEncryptionMethod), r.URL)
+			return
+		}
+		switch kind, _ := crypto.IsRequested(fanOutEncryptionValues); kind {
+		case crypto.S3:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption}
+		case crypto.S3KMS:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionKmsID}
+		case crypto.SSEC:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryptionCustomerAlgorithm}
+		}
 	} else if input := formValues.Get(postPolicyBucketTagging); input != "" {
 		requestTags, parseErr := tags.ParseObjectXML(strings.NewReader(input))
 		if parseErr != nil {
@@ -1231,7 +1253,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					delete(conditionValues, key)
 				}
 			}
-			for _, key := range []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzServerSideEncryptionKmsID} {
+			for _, key := range fanOutEncryptionKeys {
 				if values := fanOutEncryptionValues.Values(key); len(values) > 0 {
 					conditionValues[key] = []string{values[0]}
 				}
