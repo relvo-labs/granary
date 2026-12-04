@@ -673,6 +673,23 @@ func testListObjectsInArchiveConcurrentChange(obj ObjectLayer, instanceType, buc
 			assertNoIndex(t)
 		})
 
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(fmt.Sprintf("%s/sse=%t/member-%s-pool-reread-replaced-by-denied", instanceType, sse, method), func(t *testing.T) {
+				put(t, archiveA, "test=value", sse)
+				race.looked, race.poolReread = false, func() { put(t, archiveB, "test=denied", sse) }
+				rec := existingTagsTestRequest(t, router, method, getGetObjectURL("", bucket, zipListTestObject+"/"+zipListTestMember), "", extract, user)
+				if race.poolReread != nil {
+					t.Fatal("race hook did not run")
+				}
+				// The index of the unreadable replacement must not decide
+				// the answer (e.g. NoSuchKey for a member it lacks).
+				if rec.Code != http.StatusForbidden {
+					t.Errorf("HTTP %d, want 403: %s", rec.Code, rec.Body.String())
+				}
+				assertNoIndex(t)
+			})
+		}
+
 		t.Run(fmt.Sprintf("%s/sse=%t/replaced-by-allowed-before-read", instanceType, sse), func(t *testing.T) {
 			put(t, archiveA, "test=value", sse)
 			race.looked, race.beforeRead = false, func() { put(t, archiveB, "test=value", sse) }
