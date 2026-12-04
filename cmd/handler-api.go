@@ -32,6 +32,7 @@ import (
 	"github.com/shirou/gopsutil/v3/mem"
 
 	"github.com/relvo-labs/granary/internal/config/api"
+	"github.com/relvo-labs/granary/internal/handlers"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 	"github.com/relvo-labs/granary/internal/logger"
 	"github.com/relvo-labs/granary/internal/mcontext"
@@ -187,6 +188,9 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int, legacy bool) {
 	t.rootAccess = cfg.RootAccess
 	t.syncEvents = cfg.SyncEvents
 	t.objectMaxVersions = cfg.ObjectMaxVersions
+	// Applied on every (re)load; an empty list, including after an
+	// invalid value, trusts no proxy.
+	handlers.SetTrustedProxies(cfg.TrustedUpstreamProxies)
 
 	if t.staleUploadsCleanupInterval != cfg.StaleUploadsCleanupInterval {
 		t.staleUploadsCleanupInterval = cfg.StaleUploadsCleanupInterval

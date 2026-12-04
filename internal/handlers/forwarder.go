@@ -92,8 +92,11 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, inReq *http.Request) {
 		Director: func(req *http.Request) {
 			f.modifyRequest(req, inReq.URL)
 		},
-		BufferPool:    newBufPool(128 << 10),
-		Transport:     f.RoundTripper,
+		BufferPool: newBufPool(128 << 10),
+		Transport: forwardingHeadersTransport{
+			rt:       f.RoundTripper,
+			sourceIP: ipv6fix(GetSourceIPRaw(inReq)),
+		},
 		FlushInterval: defaultFlushInterval,
 		ErrorHandler:  f.customErrHandler,
 	}
@@ -181,12 +184,8 @@ func ipv6fix(clientIP string) string {
 }
 
 func (rw *headerRewriter) Rewrite(req *http.Request) {
-	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-		clientIP = ipv6fix(clientIP)
-		if req.Header.Get(xRealIP) == "" {
-			req.Header.Set(xRealIP, clientIP)
-		}
-	}
+	// X-Forwarded-For, X-Real-IP and Forwarded are set by
+	// forwardingHeadersTransport.
 
 	xfProto := req.Header.Get(xForwardedProto)
 	if xfProto == "" {
@@ -204,6 +203,32 @@ func (rw *headerRewriter) Rewrite(req *http.Request) {
 	if xfHost := req.Header.Get(xForwardedHost); xfHost == "" && req.Host != "" {
 		req.Header.Set(xForwardedHost, req.Host)
 	}
+}
+
+// forwardingHeadersTransport sets the client address headers of a proxied
+// request. It runs after httputil.ReverseProxy has prepared the outbound
+// request, including removing the hop-by-hop headers named in Connection, so
+// a client cannot have these values removed. The receiving node honors them
+// only if it trusts this node as a proxy, and then sees only this node's
+// view: X-Forwarded-For and X-Real-IP carry the source address resolved
+// here, and client-supplied Forwarded headers are not passed on.
+type forwardingHeadersTransport struct {
+	rt       http.RoundTripper
+	sourceIP string
+}
+
+func (t forwardingHeadersTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A RoundTripper must not modify the request it is given.
+	out := req.Clone(req.Context())
+	out.Header.Del(forwarded)
+	if t.sourceIP != "" {
+		out.Header.Set(xForwardedFor, t.sourceIP)
+		out.Header.Set(xRealIP, t.sourceIP)
+	} else {
+		out.Header.Del(xForwardedFor)
+		out.Header.Del(xRealIP)
+	}
+	return t.rt.RoundTrip(out)
 }
 
 func forwardedPort(req *http.Request) string {

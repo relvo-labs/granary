@@ -55,38 +55,63 @@ func TestGetScheme(t *testing.T) {
 	}
 }
 
-// TestGetSourceIP - check the source ip of a request is parsed correctly.
+// setTrustedProxiesForTest trusts the given ranges for the duration of t.
+func setTrustedProxiesForTest(t *testing.T, s string) {
+	t.Helper()
+	prefixes, err := ParseTrustedProxies(s)
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies(%q): %v", s, err)
+	}
+	old := GetTrustedProxies()
+	SetTrustedProxies(prefixes)
+	t.Cleanup(func() { SetTrustedProxies(old) })
+}
+
+// TestGetSourceIP - check the source ip of a request from a trusted proxy is
+// parsed correctly.
 func TestGetSourceIP(t *testing.T) {
+	setTrustedProxiesForTest(t, "127.0.0.1")
 	headers := []headerTest{
-		{xForwardedFor, "8.8.8.8", "8.8.8.8"},                                         // Single address
-		{xForwardedFor, "8.8.8.8, 8.8.4.4", "8.8.8.8"},                                // Multiple
-		{xForwardedFor, "", ""},                                                       // None
-		{xRealIP, "8.8.8.8", "8.8.8.8"},                                               // Single address
-		{xRealIP, "[2001:db8:cafe::17]:4711", "[2001:db8:cafe::17]"},                  // IPv6 address
-		{xRealIP, "", ""},                                                             // None
-		{forwarded, `for="_gazonk"`, "_gazonk"},                                       // Hostname
-		{forwarded, `For="[2001:db8:cafe::17]:4711`, `[2001:db8:cafe::17]`},           // IPv6 address
-		{forwarded, `for=192.0.2.60;proto=http;by=203.0.113.43`, `192.0.2.60`},        // Multiple params
-		{forwarded, `for=192.0.2.43, for=198.51.100.17`, "192.0.2.43"},                // Multiple params
-		{forwarded, `for="workstation.local",for=198.51.100.17`, "workstation.local"}, // Hostname
+		{xForwardedFor, "8.8.8.8", "8.8.8.8"},                                  // Single address
+		{xForwardedFor, "8.8.8.8, 8.8.4.4", "8.8.4.4"},                         // Multiple: rightmost untrusted hop
+		{xForwardedFor, "", "127.0.0.1"},                                       // None
+		{xRealIP, "8.8.8.8", "8.8.8.8"},                                        // Single address
+		{xRealIP, "[2001:db8:cafe::17]:4711", "[2001:db8:cafe::17]"},           // IPv6 address
+		{xRealIP, "", "127.0.0.1"},                                             // None
+		{forwarded, `for="_gazonk"`, "127.0.0.1"},                              // Obfuscated identifier: not an address
+		{forwarded, `For="[2001:db8:cafe::17]:4711"`, `[2001:db8:cafe::17]`},   // IPv6 address
+		{forwarded, `For="[2001:db8:cafe::17]:4711`, ""},                       // Unterminated quoted-string: rejected
+		{forwarded, `for=192.0.2.60;proto=http;by=203.0.113.43`, `192.0.2.60`}, // Multiple params
+		{forwarded, `for=192.0.2.43, for=198.51.100.17`, "198.51.100.17"},      // Multiple elements
+		{forwarded, `for="workstation.local",for=198.51.100.17`, ""},           // Host name: rejected
+		{forwarded, `for=198.51.100.17,for="workstation.local"`, ""},           // Host name: rejected
 	}
 
 	for _, v := range headers {
 		req := &http.Request{
+			RemoteAddr: "127.0.0.1:41234",
 			Header: http.Header{
 				v.key: []string{v.val},
 			},
 		}
+		if v.expected == "" {
+			if CheckForwardingHeaders(req) == nil {
+				t.Errorf("header %s %q from a trusted proxy was accepted, want rejection", v.key, v.val)
+			}
+			continue
+		}
 		res := GetSourceIP(req)
 		if res != v.expected {
-			t.Errorf("wrong header for %s: got %s want %s", v.key, res,
+			t.Errorf("wrong header for %s %q: got %s want %s", v.key, v.val, res,
 				v.expected)
 		}
 	}
 }
 
 func TestXFFDisabled(t *testing.T) {
+	setTrustedProxiesForTest(t, "127.0.0.1")
 	req := &http.Request{
+		RemoteAddr: "127.0.0.1:41234",
 		Header: http.Header{
 			xForwardedFor: []string{"8.8.8.8"},
 			xRealIP:       []string{"1.1.1.1"},
@@ -106,5 +131,12 @@ func TestXFFDisabled(t *testing.T) {
 	res = GetSourceIP(req)
 	if res != "1.1.1.1" {
 		t.Errorf("wrong header, xff is disabled: got %s, want: 1.1.1.1", res)
+	}
+
+	// Disabling XFF does not make X-Real-IP trusted from any peer.
+	req.RemoteAddr = "203.0.113.7:41234"
+	res = GetSourceIP(req)
+	if res != "203.0.113.7" {
+		t.Errorf("xff is disabled, untrusted peer: got %s, want: 203.0.113.7", res)
 	}
 }

@@ -252,7 +252,7 @@ Following example shows LDAP users full programmatic access to a LDAP user-speci
 - `aws:EpochTime` - This is the date in epoch or Unix time, for use with date/time conditions.
 - `aws:PrincipalType` - This value indicates whether the principal is an account (Root credential), user (MinIO user), or assumed role (STS)
 - `aws:SecureTransport` - This is a Boolean value that represents whether the request was sent over TLS.
-- `aws:SourceIp` - This is the requester's IP address, for use with IP address conditions. If running behind Nginx like proxies, MinIO preserve's the source IP.
+- `aws:SourceIp` - This is the requester's IP address, for use with IP address conditions. By default it is the address of the TCP peer; forwarding headers such as `X-Forwarded-For` are ignored. If running behind Nginx like proxies, list the proxies in `trusted_upstream_proxies` (`MINIO_API_TRUSTED_UPSTREAM_PROXIES`) so that the client address they forward is used, see [trusted upstream proxies](../config/README.md#trusted-upstream-proxies).
 
 ```
 {
