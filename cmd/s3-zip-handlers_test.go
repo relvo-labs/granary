@@ -675,3 +675,22 @@ func testListObjectsInArchiveConcurrentChange(obj ObjectLayer, instanceType, buc
 		})
 	}
 }
+
+// TestPutObjectExtractStoresIndex guards the shared index writer: uploading an
+// unencrypted zip with x-minio-extract still stores its index at upload time.
+func TestPutObjectExtractStoresIndex(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instanceType, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		header := http.Header{}
+		header.Set(xMinIOExtract, "true")
+		zipListTestPut(t, router, cred, bucket, zipListTestObject, zipListTestArchive(t), header)
+		typ, index, ok := zipListTestStoredIndex(t, obj, bucket, zipListTestObject)
+		if !ok || typ != archiveType {
+			t.Fatalf("%s: index type %q (present %t), want %q", instanceType, typ, ok, archiveType)
+		}
+		if files, err := zipindex.DeserializeFiles([]byte(index)); err != nil || len(files) != 2 {
+			t.Fatalf("%s: stored index: %d files, %v", instanceType, len(files), err)
+		}
+		zipListTestGetMember(t, router, cred, bucket, zipListTestObject)
+	}})
+}
