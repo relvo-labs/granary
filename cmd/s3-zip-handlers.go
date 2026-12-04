@@ -156,13 +156,9 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 
 	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
 	if len(zipInfo) == 0 {
-		opts.EncryptFn, err = zipObjInfo.metadataEncryptFn(r.Header)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-
-		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, opts)
+		// Reads never store an index (CVE-2026-55817); use one for this
+		// request only, from an object the request may read.
+		zipInfo, _, err = zipIndexFromObject(ctx, objectAPI, bucket, zipPath, opts, authorizeArchiveReader(ctx, r, bucket, zipPath, true))
 	}
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -241,27 +237,77 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 	}
 }
 
+// authorizeArchiveRead returns ErrNone if the authenticated request may read
+// (s3:GetObject) the archive object described by zipObjInfo. Stored tags and
+// the version ID are those of zipObjInfo, as in getObjectInArchiveFileHandler.
+// The request itself is not modified.
+func authorizeArchiveRead(ctx context.Context, r *http.Request, zipPath string, zipObjInfo ObjectInfo) APIErrorCode {
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil {
+		return ErrAccessDenied
+	}
+	objectName := reqInfo.ObjectName
+	reqInfo.ObjectName = zipPath
+	defer func() { reqInfo.ObjectName = objectName }()
+
+	ar := r.WithContext(r.Context())
+	setExistingObjectTagsForVersion(ar, zipObjInfo.UserTags, zipObjInfo.VersionID)
+	return authorizeRequest(ctx, ar, policy.GetObjectAction)
+}
+
+// authorizeArchiveReader returns a check for zipIndexFromObject that allows
+// only readers of objects the request may read (s3:GetObject), using the
+// stored tags of the object read. With requestVersion, s3:versionid is the
+// request's versionId, as in the archive member GET/HEAD authorization;
+// otherwise it is the version read.
+func authorizeArchiveReader(ctx context.Context, r *http.Request, bucket, zipPath string, requestVersion bool) func(ObjectInfo) error {
+	return func(oi ObjectInfo) error {
+		if requestVersion {
+			oi.VersionID = r.Form.Get(xhttp.VersionID)
+		}
+		if authorizeArchiveRead(ctx, r, zipPath, oi) != ErrNone {
+			return PrefixAccessDenied{Bucket: bucket, Object: zipPath}
+		}
+		return nil
+	}
+}
+
 // listObjectsV2InArchive generates S3 listing result ListObjectsV2Info from zip file, all parameters are already validated by the caller.
-func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, h http.Header) (ListObjectsV2Info, error) {
+// The caller must have authenticated the request and authorized s3:ListBucket.
+func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, r *http.Request) (ListObjectsV2Info, error) {
 	zipPath, _, err := splitZipExtensionPath(prefix)
 	if err != nil {
 		// Return empty listing
 		return ListObjectsV2Info{}, nil
 	}
 
+	// Always list the latest version.
 	zipObjInfo, err := objectAPI.GetObjectInfo(ctx, bucket, zipPath, ObjectOptions{})
+
+	// Member names and sizes are derived from the archive's content, so
+	// listing them requires s3:GetObject on the archive (CVE-2026-55816).
+	// Authorize before acting on the lookup result, so that a denial does not
+	// reveal whether the archive exists.
+	if s3Error := authorizeArchiveRead(ctx, r, zipPath, zipObjInfo); s3Error != ErrNone {
+		return ListObjectsV2Info{}, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
+	}
 	if err != nil {
 		// Return empty listing
 		return ListObjectsV2Info{}, nil
 	}
 
-	zipInfo := zipObjInfo.ArchiveInfo(h)
+	// A stored index comes with the metadata that was just authorized.
+	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
 	if len(zipInfo) == 0 {
-		// Always update the latest version
-		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, ObjectOptions{})
-	}
-	if err != nil {
-		return ListObjectsV2Info{}, err
+		// Without an index stored at upload, read the archive for this
+		// request only; reads never store an index (CVE-2026-55817). The
+		// object read may not be the one looked up, so authorize the object
+		// each reader actually returns before using its data.
+		zipInfo, zipObjInfo, err = zipIndexFromObject(ctx, objectAPI, bucket, zipPath,
+			ObjectOptions{VersionID: zipObjInfo.VersionID}, authorizeArchiveReader(ctx, r, bucket, zipPath, false))
+		if err != nil {
+			return ListObjectsV2Info{}, err
+		}
 	}
 
 	files, err := zipindex.DeserializeFiles(zipInfo)
@@ -325,8 +371,11 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 	return listObjectsInfo, nil
 }
 
-// getFilesFromZIPObject reads a partial stream of a zip file to build the zipindex.Files index
-func getFilesListFromZIPObject(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) (zipindex.Files, ObjectInfo, error) {
+// getFilesFromZIPObject reads a partial stream of a zip file to build the zipindex.Files index.
+// checkFn, if set, is called with the ObjectInfo of each reader before its
+// data is read; an error aborts. The result is built from the last reader
+// alone, whose ObjectInfo is returned.
+func getFilesListFromZIPObject(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions, checkFn func(ObjectInfo) error) (zipindex.Files, ObjectInfo, error) {
 	size := 1 << 20
 	var objSize int64
 	for {
@@ -334,6 +383,12 @@ func getFilesListFromZIPObject(ctx context.Context, objectAPI ObjectLayer, bucke
 		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, object, rs, nil, opts)
 		if err != nil {
 			return nil, ObjectInfo{}, err
+		}
+		if checkFn != nil {
+			if err = checkFn(gr.ObjInfo); err != nil {
+				gr.Close()
+				return nil, ObjectInfo{}, err
+			}
 		}
 		b, err := io.ReadAll(gr)
 		gr.Close()
@@ -460,12 +515,9 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 
 	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
 	if len(zipInfo) == 0 {
-		opts.EncryptFn, err = zipObjInfo.metadataEncryptFn(r.Header)
-		if err != nil {
-			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
-			return
-		}
-		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, opts)
+		// Reads never store an index (CVE-2026-55817); use one for this
+		// request only, from an object the request may read.
+		zipInfo, _, err = zipIndexFromObject(ctx, objectAPI, bucket, zipPath, opts, authorizeArchiveReader(ctx, r, bucket, zipPath, true))
 	}
 	if err != nil {
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
@@ -505,15 +557,28 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 	w.WriteHeader(http.StatusOK)
 }
 
-// Update the passed zip object metadata with the zip contents info, file name, modtime, size, etc.
-// The returned zip index will de decrypted.
-func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
-	files, srcInfo, err := getFilesListFromZIPObject(ctx, objectAPI, bucket, object, opts)
+// zipIndexFromObject reads the central directory of a zip object and returns
+// its serialized index and the ObjectInfo of the object it was read from.
+// See getFilesListFromZIPObject for checkFn.
+func zipIndexFromObject(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions, checkFn func(ObjectInfo) error) ([]byte, ObjectInfo, error) {
+	files, srcInfo, err := getFilesListFromZIPObject(ctx, objectAPI, bucket, object, opts, checkFn)
 	if err != nil {
-		return nil, err
+		return nil, ObjectInfo{}, err
 	}
 	files.OptimizeSize()
 	zipInfo, err := files.Serialize()
+	if err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	return zipInfo, srcInfo, nil
+}
+
+// Update the passed zip object metadata with the zip contents info, file name, modtime, size, etc.
+// The returned zip index will de decrypted.
+// Only uploads (PutObject, CompleteMultipartUpload with x-minio-extract)
+// store an index; archive reads build one per request.
+func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
+	zipInfo, srcInfo, err := zipIndexFromObject(ctx, objectAPI, bucket, object, opts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +587,11 @@ func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer,
 	if opts.EncryptFn != nil {
 		at = archiveTypeEnc
 		zipInfoStr = string(opts.EncryptFn(archiveTypeEnc, zipInfo))
+	} else if _, encrypted := crypto.IsEncrypted(srcInfo.UserDefined); encrypted {
+		// Never store the index of an encrypted object in plaintext
+		// (CVE-2026-55817). Without an encryption function, for example for
+		// SSE-C without the client key, only this request uses the index.
+		return zipInfo, nil
 	}
 	srcInfo.UserDefined[archiveTypeMetadataKey] = at
 	popts := ObjectOptions{
