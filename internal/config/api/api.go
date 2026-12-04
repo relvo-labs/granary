@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/minio/pkg/v3/env"
 	"github.com/relvo-labs/granary/internal/config"
+	"github.com/relvo-labs/granary/internal/handlers"
 )
 
 // API sub-system constants
@@ -52,6 +54,7 @@ const (
 	apiRootAccess                  = "root_access"
 	apiSyncEvents                  = "sync_events"
 	apiObjectMaxVersions           = "object_max_versions"
+	apiTrustedUpstreamProxies      = "trusted_upstream_proxies"
 
 	EnvAPIRequestsMax             = "MINIO_API_REQUESTS_MAX"
 	EnvAPIRequestsDeadline        = "MINIO_API_REQUESTS_DEADLINE"
@@ -76,6 +79,7 @@ const (
 	EnvAPISyncEvents                  = "MINIO_API_SYNC_EVENTS" // default "off"
 	EnvAPIObjectMaxVersions           = "MINIO_API_OBJECT_MAX_VERSIONS"
 	EnvAPIObjectMaxVersionsLegacy     = "_MINIO_OBJECT_MAX_VERSIONS"
+	EnvAPITrustedUpstreamProxies      = "MINIO_API_TRUSTED_UPSTREAM_PROXIES"
 )
 
 // Deprecated key and ENVs
@@ -162,6 +166,10 @@ var (
 			Key:   apiObjectMaxVersions,
 			Value: "9223372036854775807",
 		},
+		config.KV{
+			Key:   apiTrustedUpstreamProxies,
+			Value: "",
+		},
 	}
 )
 
@@ -184,6 +192,9 @@ type Config struct {
 	RootAccess                  bool          `json:"root_access"`
 	SyncEvents                  bool          `json:"sync_events"`
 	ObjectMaxVersions           int64         `json:"object_max_versions"`
+	// TrustedUpstreamProxies are the reverse proxies and load balancers
+	// whose forwarding headers are honored; empty trusts none.
+	TrustedUpstreamProxies []netip.Prefix `json:"trusted_upstream_proxies"`
 }
 
 // UnmarshalJSON - Validate SS and RRS parity when unmarshalling JSON.
@@ -339,6 +350,14 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 	} else {
 		cfg.ObjectMaxVersions = math.MaxInt64
 	}
+
+	// Parsed last so that an invalid value leaves the other settings
+	// intact; the list stays empty, which trusts no proxy.
+	trustedProxies, err := handlers.ParseTrustedProxies(env.Get(EnvAPITrustedUpstreamProxies, kvs.Get(apiTrustedUpstreamProxies)))
+	if err != nil {
+		return cfg, fmt.Errorf("invalid %s value: %w", apiTrustedUpstreamProxies, err)
+	}
+	cfg.TrustedUpstreamProxies = trustedProxies
 
 	return cfg, nil
 }

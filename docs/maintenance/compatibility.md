@@ -26,3 +26,35 @@ fail-closed behavior; previously, one successful proxied delete sufficed.
 Review target credential policies and target availability when upgrading.
 See [issue #54](https://github.com/relvo-labs/granary/issues/54) for the
 compatibility follow-up.
+
+## Forwarding headers require trusted proxies
+
+Since [issue #108](https://github.com/relvo-labs/granary/issues/108)
+(CVE-2026-55820, MinIO advisory MSA-2026-011), the client IP address is the
+TCP peer unless that peer is listed in the `api` setting
+`trusted_upstream_proxies` (`MINIO_API_TRUSTED_UPSTREAM_PROXIES`). Earlier
+releases always trusted `X-Forwarded-For`, `X-Real-IP` and `Forwarded`, so any
+client could choose the address used for `aws:SourceIp` policy conditions,
+audit and trace records, bucket notifications and the per-IP LDAP
+failed-login limit. The default now trusts no proxy.
+
+When upgrading a deployment behind a reverse proxy or load balancer without
+setting this value, all of these see the proxy's address instead of the
+client's: `aws:SourceIp` allow conditions for client ranges stop matching
+(requests are denied), deny conditions for client ranges stop matching,
+audit records show the proxy, and all clients share the proxy's per-IP LDAP
+counter (default 50 failures per window). Set the proxies' addresses before
+or during the upgrade; see
+[trusted upstream proxies](../config/README.md#trusted-upstream-proxies).
+Also:
+
+- With the SFTP or FTP server enabled, add `127.0.0.1` if `aws:SourceIp`
+  conditions must apply to those clients' addresses.
+- For requests proxied between Granary servers, add the servers' addresses
+  if `aws:SourceIp` must see the original client there.
+- Proxies must append to or overwrite `X-Forwarded-For`, and overwrite or
+  remove `X-Real-IP` and `Forwarded` unless they set them.
+- Host names and obfuscated identifiers in forwarding headers are no longer
+  reported as the client address.
+- Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
+  keep the old behavior; `-` is accepted and also trusts no proxy.

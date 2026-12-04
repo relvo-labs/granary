@@ -172,6 +172,7 @@ odirect                         (boolean)   set to enable or disable O_DIRECT fo
 root_access                     (boolean)   turn 'off' root credential access for all API calls including s3, admin operations (default: 'on')
 sync_events                     (boolean)   set to enable synchronous bucket notifications (default: 'off')
 object_max_versions             (number)    set max allowed number of versions per object (default: '9223372036854775807')
+trusted_upstream_proxies        (csv)       set comma separated list of IP addresses or CIDR ranges of reverse proxies and load balancers whose X-Forwarded-For, X-Real-IP and Forwarded headers are trusted for the client IP; empty or "-" trusts none (default: '')
 ```
 
 or environment variables
@@ -192,7 +193,29 @@ MINIO_API_ODIRECT                         (boolean)   set to enable or disable O
 MINIO_API_ROOT_ACCESS                     (boolean)   turn 'off' root credential access for all API calls including s3, admin operations (default: 'on')
 MINIO_API_SYNC_EVENTS                     (boolean)   set to enable synchronous bucket notifications (default: 'off')
 MINIO_API_OBJECT_MAX_VERSIONS             (number)    set max allowed number of versions per object (default: '9223372036854775807')
+MINIO_API_TRUSTED_UPSTREAM_PROXIES        (csv)       set comma separated list of IP addresses or CIDR ranges of reverse proxies and load balancers whose X-Forwarded-For, X-Real-IP and Forwarded headers are trusted for the client IP; empty or "-" trusts none (default: '')
 ```
+
+#### Trusted upstream proxies
+
+The client IP address is used for `aws:SourceIp` conditions in bucket and IAM policies, audit and trace records, bucket notifications, and the per-IP LDAP failed-login limit. By default it is the address of the TCP peer, and the `X-Forwarded-For`, `X-Real-IP` and RFC 7239 `Forwarded` headers are ignored, because any client can set them (CVE-2026-55820, [issue #108](https://github.com/relvo-labs/granary/issues/108)).
+
+When Granary runs behind reverse proxies or load balancers, list their addresses so that the client address they forward is used:
+
+```
+mc admin config set myminio/ api trusted_upstream_proxies="10.0.0.0/8,fd00::/8"
+# or
+export MINIO_API_TRUSTED_UPSTREAM_PROXIES="10.0.0.0/8,fd00::/8"
+```
+
+- Entries are IP addresses or CIDR ranges separated by commas. An invalid entry rejects the whole value (`mc admin config set` fails; an invalid environment value is logged as an `api` configuration error at startup and no proxy is trusted). Empty or `-` trusts no proxy. Changes through `mc admin config set` apply without a restart.
+- Forwarding headers are only read when the TCP peer is in the list. `X-Forwarded-For` (several headers are joined in order) and `Forwarded` (the `for=` parameter of each element) are read from right to left, skipping listed proxies; the first address that is not listed is the client. If every address is listed, the leftmost one is used. A value that is not an IP address (with optional port; IPv6 in brackets), such as a host name, `unknown`, an obfuscated identifier or a percent-encoded value, stops the walk and the last verified address (at least the TCP peer) is used instead. `X-Real-IP` must contain exactly one address.
+- Headers are consulted in the order `X-Forwarded-For`, `X-Real-IP`, `Forwarded`; the first one present decides. The hidden setting `_MINIO_API_XFF_HEADER=off` still skips `X-Forwarded-For`, but `X-Real-IP` and `Forwarded` are likewise only honored from listed proxies.
+- Each listed proxy must append to `X-Forwarded-For` (for example nginx `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) or overwrite it, and must overwrite or remove any `X-Real-IP` and `Forwarded` header it does not set itself; otherwise a client value passed through unchanged is trusted.
+- The SFTP and FTP servers reach the S3 API over `127.0.0.1` and pass the client address in `X-Forwarded-For`. Add `127.0.0.1` to the list if policies with `aws:SourceIp` must see SFTP/FTP clients' addresses; otherwise they see `127.0.0.1`.
+- Requests that one Granary server proxies to another (for example continued listings in a distributed setup, federation or site replication upload forwarding) carry the client address in `X-Forwarded-For` and `X-Real-IP`. The receiving server uses it only if the sending server's address is listed; otherwise it sees the sending server's address.
+
+See [compatibility exceptions](../maintenance/compatibility.md#forwarding-headers-require-trusted-proxies) for upgrade notes.
 
 #### Notifications
 

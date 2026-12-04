@@ -181,11 +181,14 @@ func ipv6fix(clientIP string) string {
 }
 
 func (rw *headerRewriter) Rewrite(req *http.Request) {
-	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-		clientIP = ipv6fix(clientIP)
-		if req.Header.Get(xRealIP) == "" {
-			req.Header.Set(xRealIP, clientIP)
-		}
+	// The receiving node honors forwarding headers only if it trusts this
+	// node as a proxy, so never pass a client-supplied X-Real-IP through as
+	// the client: replace it with the source address as resolved here.
+	// httputil.ReverseProxy appends the TCP peer to X-Forwarded-For itself.
+	if sourceIP := ipv6fix(GetSourceIPRaw(req)); sourceIP != "" {
+		req.Header.Set(xRealIP, sourceIP)
+	} else {
+		req.Header.Del(xRealIP)
 	}
 
 	xfProto := req.Header.Get(xForwardedProto)

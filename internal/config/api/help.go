@@ -116,5 +116,11 @@ var (
 			Optional:    true,
 			Type:        "number",
 		},
+		config.HelpKV{
+			Key:         apiTrustedUpstreamProxies,
+			Description: `set comma separated list of IP addresses or CIDR ranges of reverse proxies and load balancers whose X-Forwarded-For, X-Real-IP and Forwarded headers are trusted for the client IP; empty or "-" trusts none (default: '')`,
+			Optional:    true,
+			Type:        "csv",
+		},
 	}
 )

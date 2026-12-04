@@ -19,14 +19,22 @@ package handlers
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 )
 
-// TestHeaderRewriterForwardingHeaders checks that a request proxied to another
+// TestForwarderForwardingHeaders checks that a request proxied to another
 // node carries the address this node saw, not client-supplied values, so a
 // receiving node that trusts this one as a proxy gets the real client.
-func TestHeaderRewriterForwardingHeaders(t *testing.T) {
+func TestForwarderForwardingHeaders(t *testing.T) {
+	var gotXFF, gotRealIP []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotXFF = r.Header.Values(xForwardedFor)
+		gotRealIP = r.Header.Values(xRealIP)
+	}))
+	defer backend.Close()
+
 	cases := []struct {
 		name       string
 		remoteAddr string
@@ -52,10 +60,11 @@ func TestHeaderRewriterForwardingHeaders(t *testing.T) {
 			wantRealIP: "198.51.100.9",
 		},
 		{
-			name:       "repeated xff headers are joined before appending",
+			name:       "repeated headers",
 			remoteAddr: "198.51.100.9:1234",
 			header: http.Header{
 				xForwardedFor: {"10.1.2.3", "10.4.5.6"},
+				xRealIP:       {"10.4.5.6", "10.7.8.9"},
 			},
 			wantXFF:    []string{"10.1.2.3, 10.4.5.6, 198.51.100.9"},
 			wantRealIP: "198.51.100.9",
@@ -68,14 +77,19 @@ func TestHeaderRewriterForwardingHeaders(t *testing.T) {
 			wantRealIP: "2001:db8::9",
 		},
 	}
+	f := NewForwarder(&Forwarder{PassHost: true})
 	for _, tc := range cases {
-		req := &http.Request{RemoteAddr: tc.remoteAddr, Header: tc.header.Clone(), Host: "node1:9000"}
-		(&headerRewriter{}).Rewrite(req)
-		if got := req.Header.Values(xForwardedFor); !slices.Equal(got, tc.wantXFF) {
-			t.Errorf("%s: X-Forwarded-For = %q, want %q", tc.name, got, tc.wantXFF)
+		gotXFF, gotRealIP = nil, nil
+		req := httptest.NewRequest(http.MethodGet, backend.URL+"/bucket/object", nil)
+		req.RemoteAddr = tc.remoteAddr
+		req.RequestURI = ""
+		req.Header = tc.header.Clone()
+		f.ServeHTTP(httptest.NewRecorder(), req)
+		if !slices.Equal(gotXFF, tc.wantXFF) {
+			t.Errorf("%s: X-Forwarded-For = %q, want %q", tc.name, gotXFF, tc.wantXFF)
 		}
-		if got := req.Header.Values(xRealIP); !slices.Equal(got, []string{tc.wantRealIP}) {
-			t.Errorf("%s: X-Real-IP = %q, want [%q]", tc.name, got, tc.wantRealIP)
+		if !slices.Equal(gotRealIP, []string{tc.wantRealIP}) {
+			t.Errorf("%s: X-Real-IP = %q, want [%q]", tc.name, gotRealIP, tc.wantRealIP)
 		}
 	}
 }

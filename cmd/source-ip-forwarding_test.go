@@ -27,6 +27,7 @@ import (
 
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/auth"
+	"github.com/relvo-labs/granary/internal/config/api"
 	"github.com/relvo-labs/granary/internal/config/identity/ldap"
 	"github.com/relvo-labs/granary/internal/handlers"
 )
@@ -137,4 +138,95 @@ func TestLDAPLoginIPLimiterIgnoresForgedHeaders(t *testing.T) {
 	if !throttled {
 		t.Fatal("rotating forged forwarding headers avoided the per-IP LDAP login limit")
 	}
+}
+
+// applyTrustedProxiesForTest applies an api configuration the way a config
+// load or hot reload does (apiConfig.init) and restores no trust afterwards.
+func applyTrustedProxiesForTest(t *testing.T, s string) {
+	t.Helper()
+	kvs := api.DefaultKVS.Clone()
+	kvs.Set("trusted_upstream_proxies", s)
+	t.Setenv(api.EnvAPITrustedUpstreamProxies, "")
+	cfg, err := api.LookupConfig(kvs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c apiConfig
+	c.init(cfg, []int{4}, false)
+	t.Cleanup(func() { handlers.SetTrustedProxies(nil) })
+}
+
+// TestSourceIPConditionTrustedProxy checks aws:SourceIp evaluation behind a
+// configured trusted proxy.
+func TestSourceIPConditionTrustedProxy(t *testing.T) {
+	applyTrustedProxiesForTest(t, "192.0.2.0/24")
+	cases := []struct {
+		name       string
+		remoteAddr string
+		header     http.Header
+		wantIP     string
+		allowed    bool
+	}{
+		{"client inside range via proxy", "192.0.2.10:443", http.Header{"X-Forwarded-For": {"10.1.2.3"}}, "10.1.2.3", true},
+		{"forged entry left of real client", "192.0.2.10:443", http.Header{"X-Forwarded-For": {"10.1.2.3, 203.0.113.7"}}, "203.0.113.7", false},
+		{"forged repeated header", "192.0.2.10:443", http.Header{"X-Forwarded-For": {"10.1.2.3", "203.0.113.7"}}, "203.0.113.7", false},
+		{"x-real-ip from proxy", "192.0.2.10:443", http.Header{"X-Real-Ip": {"10.1.2.3"}}, "10.1.2.3", true},
+		{"forwarded from proxy", "192.0.2.10:443", http.Header{"Forwarded": {"for=10.1.2.3;proto=https"}}, "10.1.2.3", true},
+		{"forwarded forged element", "192.0.2.10:443", http.Header{"Forwarded": {"for=10.1.2.3, for=203.0.113.7"}}, "203.0.113.7", false},
+		{"invalid value from proxy", "192.0.2.10:443", http.Header{"X-Forwarded-For": {"10.1.2.3, bogus"}}, "192.0.2.10", false},
+		{"untrusted peer", "203.0.113.7:443", http.Header{"X-Forwarded-For": {"10.1.2.3"}}, "203.0.113.7", false},
+	}
+	for _, tc := range cases {
+		r := sourceIPTestRequest(tc.remoteAddr, tc.header)
+		if got := getConditionValues(r, "", auth.AnonymousCredentials)["SourceIp"]; len(got) != 1 || got[0] != tc.wantIP {
+			t.Errorf("%s: SourceIp = %q, want [%s]", tc.name, got, tc.wantIP)
+		}
+		if got := sourceIPPolicyAllows(t, r); got != tc.allowed {
+			t.Errorf("%s: allowed = %v, want %v", tc.name, got, tc.allowed)
+		}
+	}
+
+	// Reloading with an empty value trusts no proxy again.
+	applyTrustedProxiesForTest(t, "")
+	r := sourceIPTestRequest("192.0.2.10:443", http.Header{"X-Forwarded-For": {"10.1.2.3"}})
+	if got := handlers.GetSourceIPRaw(r); got != "192.0.2.10" {
+		t.Errorf("after reload without trusted proxies: source = %q, want 192.0.2.10", got)
+	}
+}
+
+// TestLDAPLoginIPLimiterTrustedProxy checks that behind a trusted proxy the
+// per-IP limit applies to the client address the proxy reports, and that
+// rotating forged entries to the left of it does not avoid the limit.
+func TestLDAPLoginIPLimiterTrustedProxy(t *testing.T) {
+	applyTrustedProxiesForTest(t, "192.0.2.10")
+	const ipLimit = 3
+	limiter := ldap.NewLoginFailureLimiter(ldap.LoginLimitConfig{UserLimit: 1000, IPLimit: ipLimit, Window: time.Hour})
+	throttled := false
+	for i := range 10 {
+		r := sourceIPTestRequest("192.0.2.10:443", http.Header{"X-Forwarded-For": {fmt.Sprintf("10.9.0.%d, 203.0.113.7", i)}})
+		sourceIP := handlers.GetSourceIPRaw(r)
+		if sourceIP != "203.0.113.7" {
+			t.Errorf("attempt %d: limiter key = %q, want 203.0.113.7", i, sourceIP)
+		}
+		attempt, ok := limiter.Reserve(fmt.Sprintf("user%d", i), sourceIP)
+		if !ok {
+			if i < ipLimit {
+				t.Fatalf("attempt %d throttled before the per-IP limit", i)
+			}
+			throttled = true
+			break
+		}
+		attempt.Finish(true)
+	}
+	if !throttled {
+		t.Fatal("rotating forged X-Forwarded-For entries avoided the per-IP LDAP login limit")
+	}
+
+	// Another client behind the same proxy is counted separately.
+	r := sourceIPTestRequest("192.0.2.10:443", http.Header{"X-Forwarded-For": {"203.0.113.8"}})
+	attempt, ok := limiter.Reserve("other", handlers.GetSourceIPRaw(r))
+	if !ok {
+		t.Fatal("a different client behind the trusted proxy was throttled")
+	}
+	attempt.Abort()
 }
