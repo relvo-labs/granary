@@ -195,7 +195,6 @@ func normalizeAddr(a netip.Addr) netip.Addr {
 // including host names, "unknown", obfuscated identifiers and
 // percent-encoded values, is rejected.
 func parseNode(s string) (netip.Addr, bool) {
-	s = strings.TrimSpace(s)
 	if s == "" {
 		return netip.Addr{}, false
 	}
@@ -226,302 +225,361 @@ func peerAddr(r *http.Request) (netip.Addr, bool) {
 	return normalizeAddr(a), true
 }
 
-// walkHops walks hop addresses, as appended by successive proxies, from the
-// right; next returns the next hop to the left and false when none is left.
-// Trusted proxies are skipped and the first address that is not a trusted
-// proxy is the client. If every hop is trusted the leftmost is returned.
-//
-// A hop that is not an IP address ends the walk and the last verified hop
-// (initially the TCP peer) is returned; nothing further left, which the
-// client controls, is used. Each hop right of the client was written by a
-// trusted proxy, and the parsers below keep those hops even when the
-// client-supplied part on their left is malformed, so a client cannot cause
-// this fallback: it is only reached when a trusted proxy itself reports a
-// non-address (for example "unknown"), and then that proxy is the closest
-// known address, exactly as if it were not configured as trusted.
-func walkHops(peer netip.Addr, next func() (string, bool)) netip.Addr {
-	last := peer
-	for {
-		hop, more := next()
-		if !more {
-			return last
-		}
-		a, ok := parseNode(hop)
-		if !ok {
-			return last
-		}
-		if !isTrustedProxy(a) {
-			return a
-		}
-		last = a
-	}
+// ErrInvalidForwardingHeader is returned for a request from a trusted proxy
+// whose deciding forwarding header cannot be parsed strictly. The client
+// address cannot then be determined reliably, and using any other address
+// instead, such as the proxy's, could satisfy or evade aws:SourceIp
+// conditions, so the server rejects such requests (see CheckForwardingHeaders).
+var ErrInvalidForwardingHeader = errors.New("forwarding header from a trusted proxy cannot be parsed")
+
+// maxForwardedPairs bounds the parameters of one Forwarded element; RFC 7239
+// defines four, and each may occur only once.
+const maxForwardedPairs = 16
+
+// hop is one entry of a forwarding chain. ok is false for entries that carry
+// no address: empty list elements, "unknown", obfuscated identifiers and
+// Forwarded elements without "for".
+type hop struct {
+	addr netip.Addr
+	ok   bool
 }
 
-// xffHops returns the X-Forwarded-For entries of all header lines from the
-// right. X-Forwarded-For has no quoting, so every comma separates entries
-// and malformed client content cannot hide an entry appended after it.
-func xffHops(values []string) func() (string, bool) {
-	entries := strings.Split(strings.Join(values, ","), ",")
-	i := len(entries)
-	return func() (string, bool) {
-		if i == 0 {
-			return "", false
+// walkHops walks a forwarding chain, as appended by successive proxies, from
+// the right. Trusted proxies are skipped and the first address that is not a
+// trusted proxy is the client. If every hop is trusted the leftmost is
+// returned. A hop without an address ends the walk and the last verified hop
+// (initially the TCP peer) is returned, since nothing further left can be
+// attributed to a proxy; such hops are only valid when a proxy writes them
+// (RFC 7239 "unknown" and obfuscated identifiers). Syntax errors never get
+// here: the whole header is rejected.
+func walkHops(peer netip.Addr, hops []hop) netip.Addr {
+	last := peer
+	for i := len(hops) - 1; i >= 0; i-- {
+		h := hops[i]
+		if !h.ok {
+			return last
 		}
-		i--
-		return entries[i], true
+		if !isTrustedProxy(h.addr) {
+			return h.addr
+		}
+		last = h.addr
 	}
+	return last
 }
 
 // headerValues returns the non-empty values of all header lines named key.
 func headerValues(h http.Header, key string) []string {
 	var vals []string
 	for _, v := range h.Values(key) {
-		if strings.TrimSpace(v) != "" {
+		if trimOWS(v) != "" {
 			vals = append(vals, v)
 		}
 	}
 	return vals
 }
 
-// splitUnquoted splits s at sep, ignoring separators inside quoted strings
-// (RFC 7230 quoted-string, with backslash escapes). ok is false if a quoted
-// string is not terminated.
-func splitUnquoted(s string, sep byte) (parts []string, ok bool) {
-	inQuote, escaped := false, false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case escaped:
-			escaped = false
-		case inQuote && c == '\\':
-			escaped = true
-		case c == '"':
-			inQuote = !inQuote
-		case !inQuote && c == sep:
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-	}
-	parts = append(parts, s[start:])
-	return parts, !inQuote
+// trimOWS removes RFC 7230 optional whitespace (spaces and tabs).
+func trimOWS(s string) string {
+	return strings.Trim(s, " \t")
 }
 
-// isToken reports whether s is an RFC 7230 token.
-func isToken(s string) bool {
-	if s == "" {
+// parseXFF parses all X-Forwarded-For header lines strictly. Entries are
+// separated by commas; each must be an IP address (optionally with a port,
+// IPv6 optionally in brackets), "unknown", or empty (an empty list element,
+// which RFC 7230 asks recipients to accept). Anything else is an error.
+func parseXFF(values []string) ([]hop, error) {
+	var hops []hop
+	for _, line := range values {
+		for entry := range strings.SplitSeq(line, ",") {
+			entry = trimOWS(entry)
+			if entry == "" || strings.EqualFold(entry, "unknown") {
+				hops = append(hops, hop{})
+				continue
+			}
+			a, ok := parseNode(entry)
+			if !ok {
+				return nil, ErrInvalidForwardingHeader
+			}
+			hops = append(hops, hop{addr: a, ok: true})
+		}
+	}
+	return hops, nil
+}
+
+// parseXRealIP parses X-Real-IP strictly: exactly one header line holding one
+// IP address, optionally with a port.
+func parseXRealIP(values []string) (netip.Addr, error) {
+	if len(values) != 1 {
+		return netip.Addr{}, ErrInvalidForwardingHeader
+	}
+	a, ok := parseNode(trimOWS(values[0]))
+	if !ok {
+		return netip.Addr{}, ErrInvalidForwardingHeader
+	}
+	return a, nil
+}
+
+func isTchar(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+}
+
+// isUnquotedValueChar reports whether c may appear in an unquoted Forwarded
+// value: a token character, or ':', '[' or ']', which RFC 7239 requires to be
+// quoted but some proxies do not quote (for example a bare IPv6 address).
+// None of them delimits elements, parameters or quoted strings.
+func isUnquotedValueChar(c byte) bool {
+	return isTchar(c) || c == ':' || c == '[' || c == ']'
+}
+
+// readForwardedValue reads a token or quoted-string value starting at s[i].
+// It returns the unquoted value and the index after it.
+func readForwardedValue(s string, i int) (string, int, bool) {
+	n := len(s)
+	if i < n && s[i] == '"' {
+		var b strings.Builder
+		for i++; i < n; i++ {
+			c := s[i]
+			switch {
+			case c == '"':
+				return b.String(), i + 1, true
+			case c == '\\':
+				// quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )
+				if i+1 == n || (s[i+1] < ' ' && s[i+1] != '\t') || s[i+1] == 0x7f {
+					return "", 0, false
+				}
+				i++
+				b.WriteByte(s[i])
+			case c == '\t' || c == ' ' || c >= 0x21 && c != 0x7f:
+				// qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
+				b.WriteByte(c)
+			default:
+				return "", 0, false
+			}
+		}
+		return "", 0, false // unterminated quoted-string
+	}
+	start := i
+	for i < n && isUnquotedValueChar(s[i]) {
+		i++
+	}
+	if i == start {
+		return "", 0, false
+	}
+	return s[start:i], i, true
+}
+
+// isObfuscated reports whether s is an RFC 7239 obfnode or obfport:
+// "_" 1*( ALPHA / DIGIT / "." / "_" / "-" ).
+func isObfuscated(s string) bool {
+	if len(s) < 2 || s[0] != '_' {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := 1; i < len(s); i++ {
 		c := s[i]
-		switch {
-		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
-		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
-		default:
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '_' || c == '-') {
 			return false
 		}
 	}
 	return true
 }
 
-// forwardedValue parses a Forwarded parameter value: a quoted-string, or an
-// unquoted value without whitespace, control characters or the delimiters
-// '"', '\\', ',', ';' and '='. Unquoted values may contain ':', '[' and ']',
-// which RFC 7239 requires to be quoted but some proxies do not quote.
-func forwardedValue(v string) (string, bool) {
-	if v == "" {
-		return "", false
+// parseForwardedNode parses the value of a "for" parameter (RFC 7239
+// section 6): an IP address with optional port (IPv6 in brackets; a bare
+// IPv6 address is also accepted), "unknown" or an obfuscated identifier.
+func parseForwardedNode(v string) (hop, error) {
+	if a, ok := parseNode(v); ok {
+		return hop{addr: a, ok: true}, nil
 	}
-	if v[0] != '"' {
-		for i := 0; i < len(v); i++ {
-			if c := v[i]; c <= ' ' || c >= 0x7f || strings.IndexByte(`"\,;=`, c) >= 0 {
-				return "", false
-			}
+	name, port := v, ""
+	if strings.HasPrefix(v, "[") {
+		end := strings.IndexByte(v, ']')
+		if end < 0 {
+			return hop{}, ErrInvalidForwardingHeader
 		}
-		return v, true
+		name, port = v[:end+1], v[end+1:]
+	} else if j := strings.IndexByte(v, ':'); j >= 0 {
+		name, port = v[:j], v[j:]
 	}
-	if len(v) < 2 || v[len(v)-1] != '"' {
-		return "", false
-	}
-	inner := v[1 : len(v)-1]
-	var b strings.Builder
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '\\':
-			i++
-			if i == len(inner) {
-				return "", false
-			}
-		case '"':
-			return "", false
+	if port != "" {
+		p := port[1:]
+		digits := len(p) >= 1 && len(p) <= 5 && strings.Trim(p, "0123456789") == ""
+		if port[0] != ':' || !(digits || isObfuscated(p)) {
+			return hop{}, ErrInvalidForwardingHeader
 		}
-		b.WriteByte(inner[i])
 	}
-	return b.String(), true
+	switch {
+	case strings.EqualFold(name, "unknown") || isObfuscated(name):
+		return hop{}, nil
+	case strings.HasPrefix(name, "["):
+		if a, err := netip.ParseAddr(name[1 : len(name)-1]); err == nil && a.Is6() {
+			return hop{addr: normalizeAddr(a), ok: true}, nil
+		}
+	default:
+		if a, err := netip.ParseAddr(name); err == nil && a.Is4() {
+			return hop{addr: normalizeAddr(a), ok: true}, nil
+		}
+	}
+	return hop{}, ErrInvalidForwardingHeader
 }
 
-// parseForwardedElement parses one element of a Forwarded header.
-// wellFormed reports whether it is a ';' separated list of token=value
-// pairs with at most one "for" parameter; node is the "for" value, or ""
-// when there is none.
-func parseForwardedElement(element string) (node string, wellFormed bool) {
-	pairs, ok := splitUnquoted(element, ';')
-	if !ok {
-		return "", false
-	}
-	found := false
-	for _, pair := range pairs {
-		pair = strings.Trim(pair, " \t")
-		if pair == "" {
-			continue
-		}
-		key, value, ok := strings.Cut(pair, "=")
-		if !ok || !isToken(key) {
-			return "", false
-		}
-		v, ok := forwardedValue(value)
-		if !ok {
-			return "", false
-		}
-		if strings.EqualFold(key, "for") {
-			if found {
-				return "", false
-			}
-			found = true
-			node = v
-		}
-	}
-	return node, true
-}
-
-const (
-	// maxForwardedElementLen bounds an element recovered from the right
-	// of a Forwarded line that cannot be split from the left.
-	maxForwardedElementLen = 512
-	// maxForwardedElementCommas bounds the commas tried as the left
-	// boundary of such an element (commas inside its quoted strings).
-	maxForwardedElementCommas = 8
-)
-
-// lastForwardedElement finds the shortest well-formed element at the end of
-// s that follows a comma. It returns the element's "for" node and the index
-// of that comma.
-func lastForwardedElement(s string) (node string, comma int, ok bool) {
-	lowest := len(s) - maxForwardedElementLen - 1
-	i := len(s)
-	for range maxForwardedElementCommas {
-		i = strings.LastIndexByte(s[:i], ',')
-		if i < 0 || i < lowest {
-			return "", 0, false
-		}
-		if node, wellFormed := parseForwardedElement(s[i+1:]); wellFormed {
-			return node, i, true
-		}
-	}
-	return "", 0, false
-}
-
-// forwardedLineHops returns the "for" node of each element of one Forwarded
-// header line, left to right; "" marks an element that is malformed or has
-// no "for". A line whose quoted strings are balanced is split at the commas
-// outside them. Otherwise a client-supplied part on the left holds an
-// unterminated quoted string and the line cannot be split from the left;
-// the well-formed elements that proxies appended on the right are then
-// recovered one at a time from the right, and the remainder, which cannot
-// be split reliably, becomes a single invalid hop.
-func forwardedLineHops(line string) []string {
-	if elements, ok := splitUnquoted(line, ','); ok {
-		hops := make([]string, len(elements))
-		for i, element := range elements {
-			if node, wellFormed := parseForwardedElement(element); wellFormed {
-				hops[i] = node
-			}
-		}
-		return hops
-	}
-	var recovered []string
-	rest := line
+// appendForwardedLine parses one Forwarded header line strictly, from left to
+// right, and appends one hop per element:
+//
+//	Forwarded         = 1#forwarded-element
+//	forwarded-element = [ forwarded-pair ] *( ";" [ forwarded-pair ] )
+//	forwarded-pair    = token "=" value
+//	value             = token / quoted-string
+//
+// Optional whitespace is allowed around "," and ";", and empty elements are
+// accepted (RFC 7230 list rule) as hops without an address. A parameter may
+// occur only once per element. Unterminated or stray quotes, invalid
+// characters, missing values and invalid "for" nodes are errors.
+func appendForwardedLine(hops []hop, s string) ([]hop, error) {
+	i, n := 0, len(s)
 	for {
-		node, comma, ok := lastForwardedElement(rest)
-		if !ok {
-			break
+		var (
+			node   string
+			hasFor bool
+			keys   []string
+		)
+		for {
+			i = skipOWS(s, i)
+			if i < n && s[i] != ',' && s[i] != ';' {
+				start := i
+				for i < n && isTchar(s[i]) {
+					i++
+				}
+				key := s[start:i]
+				if key == "" || i == n || s[i] != '=' {
+					return nil, ErrInvalidForwardingHeader
+				}
+				value, next, ok := readForwardedValue(s, i+1)
+				if !ok || len(keys) == maxForwardedPairs {
+					return nil, ErrInvalidForwardingHeader
+				}
+				for _, k := range keys {
+					if strings.EqualFold(k, key) {
+						return nil, ErrInvalidForwardingHeader
+					}
+				}
+				keys = append(keys, key)
+				if strings.EqualFold(key, "for") {
+					node, hasFor = value, true
+				}
+				i = skipOWS(s, next)
+			}
+			if i == n || s[i] == ',' {
+				break
+			}
+			if s[i] != ';' {
+				return nil, ErrInvalidForwardingHeader
+			}
+			i++
 		}
-		recovered = append(recovered, node)
-		rest = rest[:comma]
+		h := hop{}
+		if hasFor {
+			var err error
+			if h, err = parseForwardedNode(node); err != nil {
+				return nil, err
+			}
+		}
+		hops = append(hops, h)
+		if i == n {
+			return hops, nil
+		}
+		i++ // past ','
 	}
-	hops := make([]string, 0, len(recovered)+1)
-	hops = append(hops, "")
-	for i := len(recovered) - 1; i >= 0; i-- {
-		hops = append(hops, recovered[i])
-	}
-	return hops
 }
 
-// forwardedHops returns the "for" nodes of RFC 7239 Forwarded header values
-// from the right. Each header line is parsed on its own, and only when the
-// walk reaches it, so a malformed line never affects the lines after it.
-func forwardedHops(values []string) func() (string, bool) {
-	line := len(values)
-	var hops []string
-	return func() (string, bool) {
-		for len(hops) == 0 {
-			if line == 0 {
-				return "", false
-			}
-			line--
-			hops = forwardedLineHops(values[line])
-		}
-		hop := hops[len(hops)-1]
-		hops = hops[:len(hops)-1]
-		return hop, true
+func skipOWS(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
 	}
+	return i
+}
+
+// parseForwarded parses all Forwarded header lines strictly, in order.
+func parseForwarded(values []string) ([]hop, error) {
+	var hops []hop
+	for _, line := range values {
+		var err error
+		if hops, err = appendForwardedLine(hops, line); err != nil {
+			return nil, err
+		}
+	}
+	return hops, nil
 }
 
 // sourceAddrFromHeaders returns the client address derived from forwarding
 // headers. ok is false when the TCP peer is not a trusted proxy or none of
-// the headers is present, and the caller must use the TCP peer.
+// the headers is present, and the caller must use the TCP peer. err is
+// ErrInvalidForwardingHeader when the peer is trusted but the deciding header
+// cannot be parsed strictly.
 //
 // The headers are consulted in the order X-Forwarded-For (unless disabled by
 // _MINIO_API_XFF_HEADER=off), X-Real-IP, Forwarded; the first one present
-// decides. X-Forwarded-For and Forwarded are walked from the right, skipping
-// trusted proxies. X-Real-IP must hold exactly one address. Unparsable values
-// are never used; the last verified hop (at worst the TCP peer) is returned.
-func sourceAddrFromHeaders(r *http.Request) (netip.Addr, bool) {
+// decides and only that one is parsed. X-Forwarded-For and Forwarded are
+// walked from the right, skipping trusted proxies (see walkHops). X-Real-IP
+// must hold exactly one address.
+func sourceAddrFromHeaders(r *http.Request) (addr netip.Addr, ok bool, err error) {
 	if trustedProxies.Load() == nil {
-		return netip.Addr{}, false
+		return netip.Addr{}, false, nil
 	}
 	peer, ok := peerAddr(r)
 	if !ok || !isTrustedProxy(peer) {
-		return netip.Addr{}, false
+		return netip.Addr{}, false, nil
 	}
 
 	if enableXFFHeader {
 		if vals := headerValues(r.Header, xForwardedFor); len(vals) > 0 {
-			return walkHops(peer, xffHops(vals)), true
+			hops, err := parseXFF(vals)
+			if err != nil {
+				return netip.Addr{}, false, err
+			}
+			return walkHops(peer, hops), true, nil
 		}
 	}
 	if vals := headerValues(r.Header, xRealIP); len(vals) > 0 {
-		if len(vals) != 1 {
-			return peer, true
+		a, err := parseXRealIP(vals)
+		if err != nil {
+			return netip.Addr{}, false, err
 		}
-		a, ok := parseNode(vals[0])
-		if !ok {
-			return peer, true
-		}
-		return a, true
+		return a, true, nil
 	}
 	if vals := headerValues(r.Header, forwarded); len(vals) > 0 {
-		return walkHops(peer, forwardedHops(vals)), true
+		hops, err := parseForwarded(vals)
+		if err != nil {
+			return netip.Addr{}, false, err
+		}
+		return walkHops(peer, hops), true, nil
 	}
-	return netip.Addr{}, false
+	return netip.Addr{}, false, nil
+}
+
+// CheckForwardingHeaders returns ErrInvalidForwardingHeader when the request
+// comes from a trusted proxy and its deciding forwarding header cannot be
+// parsed strictly. The server rejects such requests before any other
+// processing. It returns nil when no proxy is trusted, the TCP peer is not
+// trusted (the headers are then ignored) or the headers are valid.
+func CheckForwardingHeaders(r *http.Request) error {
+	_, _, err := sourceAddrFromHeaders(r)
+	return err
 }
 
 // GetSourceIPFromHeaders returns the client IP derived from the
 // X-Forwarded-For, X-Real-IP and RFC7239 Forwarded headers (in that order).
 // The headers are only honored when the TCP peer is a configured trusted
-// proxy; otherwise, or when none is present, it returns "".
+// proxy. It returns "" when the peer is not trusted, none of the headers is
+// present, or the deciding header is invalid; requests in the last case are
+// rejected by the server (CheckForwardingHeaders) before authorization, so
+// the TCP peer fallback of GetSourceIPRaw only reaches the trace and log
+// records of that rejection.
 func GetSourceIPFromHeaders(r *http.Request) string {
-	if a, ok := sourceAddrFromHeaders(r); ok {
+	if a, ok, err := sourceAddrFromHeaders(r); err == nil && ok {
 		return a.String()
 	}
 	return ""

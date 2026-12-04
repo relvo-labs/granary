@@ -58,6 +58,9 @@ var globalMiddlewares = []mux.MiddlewareFunc{
 	// returned early by any other middleware (but after the middleware that
 	// sets the amz request id).
 	httpTracerMiddleware,
+	// Reject requests from trusted proxies with forwarding headers that
+	// cannot be parsed, before anything uses the client address.
+	setForwardingHeadersValidityMiddleware,
 	// Auth middleware verifies incoming authorization headers and routes them
 	// accordingly. Client receives a HTTP error for invalid/unsupported
 	// signatures.

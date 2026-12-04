@@ -25,88 +25,102 @@ import (
 )
 
 // TestForwardingChainClientPrefixCannotHideAppendedHop checks that content
-// a client puts in a forwarding header cannot make the parser lose the hop
-// that a trusted proxy appended after it (review of #108). The trusted proxy
-// 192.0.2.10 reports the real client 203.0.113.7.
+// a client puts in a forwarding header can never change the result to
+// anything but the client the trusted proxy appended (192.0.2.10 reports
+// 203.0.113.7): the request is either rejected as malformed or resolves to
+// that client, never to the proxy or a client-chosen address (review of #108,
+// rounds 1 and 2).
 func TestForwardingChainClientPrefixCannotHideAppendedHop(t *testing.T) {
 	setTrustedProxiesForTest(t, "192.0.2.10")
 	const proxy = "192.0.2.10:443"
 	const client = "203.0.113.7"
 
+	check := func(name string, h http.Header, want string, mustReject bool) {
+		t.Helper()
+		req := &http.Request{RemoteAddr: proxy, Header: h}
+		err := CheckForwardingHeaders(req)
+		if err != nil {
+			if got := GetSourceIPFromHeaders(req); got != "" {
+				t.Errorf("%s %q: rejected but GetSourceIPFromHeaders = %q", name, h, got)
+			}
+			return
+		}
+		if mustReject {
+			t.Errorf("%s %q: accepted, want rejection", name, h)
+		}
+		if got := GetSourceIPRaw(req); got != want {
+			t.Errorf("%s %q: source = %q, want %q or rejection", name, h, got, want)
+		}
+	}
+
 	// Client-controlled prefixes, followed by the element the proxy appends
 	// either as a new header line or on the same line after ", ".
-	forwardedPrefixes := []string{
-		`for="`,
-		`for="1.1.1.1`,
-		`for="1.1.1.1, for=10.9.9.9`,
-		`for="\`,
-		`for="a\"`,
-		`for=1.1.1.1;x="`,
-		`"`,
-		`for=1.1.1.1;ext="a,b`,
-		`for=1.1.1.1;for=2.2.2.2`,
-		`garbage`,
-		`for=_hidden`,
-		`for=unknown`,
-		`for=1.1.1.1 ;; ,`,
-		strings.Repeat(`,"`, 1000),
+	forwardedPrefixes := []struct {
+		prefix  string
+		invalid bool
+	}{
+		{`for="`, true},
+		{`for="1.1.1.1`, true},
+		{`for="1.1.1.1, for=10.9.9.9`, true},
+		{`for="\`, true},
+		{`for="a\"`, true},
+		{`for=1.1.1.1;x="`, true},
+		{`"`, true},
+		{`for=1.1.1.1;ext="a,b`, true},
+		{`for=1.1.1.1;for=2.2.2.2`, true},
+		{`garbage`, true},
+		{`for=client.example`, true},
+		{`for=1.1.1.1 x`, true},
+		{strings.Repeat(`,"`, 1000), true},
+		{`for=_hidden`, false},
+		{`for=unknown`, false},
+		{`for=1.1.1.1 ;; ,`, false},
+		{`for=1.1.1.1;ext="a\", for=6.6.6.6"`, false},
 	}
 	appended := []string{
 		"for=" + client,
 		`for="` + client + `:4711"`,
 		"for=" + client + ";proto=https;by=192.0.2.10",
 		`for=` + client + `;host="a,b.example"`,
+		`for=` + client + `;ext="a\"b"`,
+		`for=` + client + `;ext="a,a,a,a,a,a,a,a,a,a,a,a"`,
+		`for=` + client + `;ext="` + strings.Repeat("a", 2000) + `"`,
 	}
-	for _, prefix := range forwardedPrefixes {
+	for _, p := range forwardedPrefixes {
 		for _, elem := range appended {
-			for _, sameLine := range []bool{false, true} {
-				h := http.Header{}
-				if sameLine {
-					h.Add(forwarded, prefix+", "+elem)
-				} else {
-					h.Add(forwarded, prefix)
-					h.Add(forwarded, elem)
-				}
-				req := &http.Request{RemoteAddr: proxy, Header: h}
-				if got := GetSourceIPRaw(req); got != client {
-					t.Errorf("Forwarded %q (same line=%v): source = %q, want %q", h.Values(forwarded), sameLine, got, client)
-				}
-			}
+			check("Forwarded same line", http.Header{forwarded: {p.prefix + ", " + elem}}, client, p.invalid)
+			check("Forwarded new line", http.Header{forwarded: {p.prefix, elem}}, client, p.invalid)
 		}
+	}
+	for _, elem := range appended {
+		check("Forwarded appended alone", http.Header{forwarded: {elem}}, client, false)
 	}
 
 	// IPv6 client appended by the proxy.
-	for _, sameLine := range []bool{false, true} {
-		h := http.Header{}
-		elem := `for="[2001:db8::7]:443"`
-		if sameLine {
-			h.Add(forwarded, `for="x, `+elem)
-		} else {
-			h.Add(forwarded, `for="x`)
-			h.Add(forwarded, elem)
-		}
-		req := &http.Request{RemoteAddr: proxy, Header: h}
-		if got := GetSourceIPRaw(req); got != "2001:db8::7" {
-			t.Errorf("Forwarded %q: source = %q, want 2001:db8::7", h.Values(forwarded), got)
-		}
-	}
+	check("Forwarded ipv6", http.Header{forwarded: {`for=1.1.1.1, for="[2001:db8::7]:443"`}}, "2001:db8::7", false)
+	check("Forwarded ipv6 bad prefix", http.Header{forwarded: {`for="x, for="[2001:db8::7]:443"`}}, "2001:db8::7", true)
 
 	// X-Forwarded-For has no quoting; the same must hold for it.
-	xffPrefixes := []string{`"`, `1.1.1.1"`, `"1.1.1.1, 10.9.9.9`, `1.1.1.1 2.2.2.2`, `,`, `;`, `\`, `[`, `1.1.1.1,`, " \t"}
-	for _, prefix := range xffPrefixes {
-		for _, sameLine := range []bool{false, true} {
-			h := http.Header{}
-			if sameLine {
-				h.Add(xForwardedFor, prefix+", "+client)
-			} else {
-				h.Add(xForwardedFor, prefix)
-				h.Add(xForwardedFor, client)
-			}
-			req := &http.Request{RemoteAddr: proxy, Header: h}
-			if got := GetSourceIPRaw(req); got != client {
-				t.Errorf("X-Forwarded-For %q (same line=%v): source = %q, want %q", h.Values(xForwardedFor), sameLine, got, client)
-			}
-		}
+	xffPrefixes := []struct {
+		prefix  string
+		invalid bool
+	}{
+		{`"`, true},
+		{`1.1.1.1"`, true},
+		{`"1.1.1.1, 10.9.9.9`, true},
+		{`1.1.1.1 2.2.2.2`, true},
+		{`;`, true},
+		{`\`, true},
+		{`[`, true},
+		{`,`, false},
+		{`1.1.1.1,`, false},
+		{" \t", false},
+		{"unknown", false},
+		{"10.9.9.9", false},
+	}
+	for _, p := range xffPrefixes {
+		check("X-Forwarded-For same line", http.Header{xForwardedFor: {p.prefix + ", " + client}}, client, p.invalid)
+		check("X-Forwarded-For new line", http.Header{xForwardedFor: {p.prefix, client}}, client, p.invalid)
 	}
 }
 

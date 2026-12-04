@@ -25,6 +25,9 @@ import (
 	"testing"
 )
 
+// reject marks test cases whose forwarding headers must be rejected.
+const reject = "reject"
+
 const testTrustedProxies = "10.0.0.0/8, fd00::/8,192.0.2.10,fe80::/10"
 
 // TestSourceIPFromTrustedProxies covers forwarding header parsing when the
@@ -37,7 +40,7 @@ func TestSourceIPFromTrustedProxies(t *testing.T) {
 		name       string
 		remoteAddr string
 		header     http.Header
-		want       string // GetSourceIPRaw
+		want       string // GetSourceIPRaw, or reject for ErrInvalidForwardingHeader
 	}{
 		// Peer not trusted: headers are ignored.
 		{"untrusted peer xff", "203.0.113.7:1", http.Header{xForwardedFor: {"198.51.100.1"}}, "203.0.113.7"},
@@ -64,28 +67,28 @@ func TestSourceIPFromTrustedProxies(t *testing.T) {
 		{"xff bracketed ipv6 with port", proxy, http.Header{xForwardedFor: {"[2001:db8::1]:443"}}, "2001:db8::1"},
 		{"xff ipv4-mapped ipv6", proxy, http.Header{xForwardedFor: {"::ffff:198.51.100.1"}}, "198.51.100.1"},
 		{"xff ipv4-mapped trusted is skipped", proxy, http.Header{xForwardedFor: {"198.51.100.1, ::ffff:10.0.0.5"}}, "198.51.100.1"},
-		{"xff invalid rightmost falls back to peer", proxy, http.Header{xForwardedFor: {"1.1.1.1, garbage"}}, "10.0.0.1"},
-		{"xff invalid after trusted hop", proxy, http.Header{xForwardedFor: {"1.1.1.1, garbage, 10.0.0.5"}}, "10.0.0.5"},
-		{"xff invalid left of client ignored", proxy, http.Header{xForwardedFor: {"garbage, 198.51.100.1"}}, "198.51.100.1"},
-		{"xff url encoded", proxy, http.Header{xForwardedFor: {"%31%39%38.51.100.1"}}, "10.0.0.1"},
+		{"xff invalid rightmost", proxy, http.Header{xForwardedFor: {"1.1.1.1, garbage"}}, reject},
+		{"xff invalid after trusted hop", proxy, http.Header{xForwardedFor: {"1.1.1.1, garbage, 10.0.0.5"}}, reject},
+		{"xff invalid left of client", proxy, http.Header{xForwardedFor: {"garbage, 198.51.100.1"}}, reject},
+		{"xff url encoded", proxy, http.Header{xForwardedFor: {"%31%39%38.51.100.1"}}, reject},
 		{"xff empty element", proxy, http.Header{xForwardedFor: {"1.1.1.1,,10.0.0.5"}}, "10.0.0.5"},
 		{"xff unknown", proxy, http.Header{xForwardedFor: {"unknown"}}, "10.0.0.1"},
-		{"xff host name", proxy, http.Header{xForwardedFor: {"client.example"}}, "10.0.0.1"},
-		{"xff leading zeros", proxy, http.Header{xForwardedFor: {"010.1.2.3"}}, "10.0.0.1"},
-		{"xff bad port", proxy, http.Header{xForwardedFor: {"198.51.100.1:99999"}}, "10.0.0.1"},
-		{"xff bracketed ipv4", proxy, http.Header{xForwardedFor: {"[198.51.100.1]"}}, "10.0.0.1"},
+		{"xff host name", proxy, http.Header{xForwardedFor: {"client.example"}}, reject},
+		{"xff leading zeros", proxy, http.Header{xForwardedFor: {"010.1.2.3"}}, reject},
+		{"xff bad port", proxy, http.Header{xForwardedFor: {"198.51.100.1:99999"}}, reject},
+		{"xff bracketed ipv4", proxy, http.Header{xForwardedFor: {"[198.51.100.1]"}}, reject},
 		{"xff zone dropped", proxy, http.Header{xForwardedFor: {"fe80::1%eth0, 198.51.100.1, fe80::2%25eth0"}}, "198.51.100.1"},
 		{"xff zoned client", proxy, http.Header{xForwardedFor: {"2001:db8::1%eth0"}}, "2001:db8::1"},
 		{"xff precedes x-real-ip", proxy, http.Header{xForwardedFor: {"198.51.100.1"}, xRealIP: {"198.51.100.2"}}, "198.51.100.1"},
-		{"invalid xff does not fall through", proxy, http.Header{xForwardedFor: {"garbage"}, xRealIP: {"198.51.100.2"}}, "10.0.0.1"},
+		{"invalid xff does not fall through", proxy, http.Header{xForwardedFor: {"garbage"}, xRealIP: {"198.51.100.2"}}, reject},
 
 		// X-Real-IP.
 		{"x-real-ip", proxy, http.Header{xRealIP: {"198.51.100.1"}}, "198.51.100.1"},
 		{"x-real-ip whitespace", proxy, http.Header{xRealIP: {" 198.51.100.1 "}}, "198.51.100.1"},
 		{"x-real-ip ipv6 port", proxy, http.Header{xRealIP: {"[2001:db8:cafe::17]:4711"}}, "2001:db8:cafe::17"},
-		{"x-real-ip repeated", proxy, http.Header{xRealIP: {"198.51.100.1", "198.51.100.2"}}, "10.0.0.1"},
-		{"x-real-ip list", proxy, http.Header{xRealIP: {"198.51.100.1, 198.51.100.2"}}, "10.0.0.1"},
-		{"x-real-ip garbage", proxy, http.Header{xRealIP: {"garbage"}}, "10.0.0.1"},
+		{"x-real-ip repeated", proxy, http.Header{xRealIP: {"198.51.100.1", "198.51.100.2"}}, reject},
+		{"x-real-ip list", proxy, http.Header{xRealIP: {"198.51.100.1, 198.51.100.2"}}, reject},
+		{"x-real-ip garbage", proxy, http.Header{xRealIP: {"garbage"}}, reject},
 		{"x-real-ip precedes forwarded", proxy, http.Header{xRealIP: {"198.51.100.1"}, forwarded: {"for=198.51.100.2"}}, "198.51.100.1"},
 
 		// RFC 7239 Forwarded.
@@ -106,10 +109,10 @@ func TestSourceIPFromTrustedProxies(t *testing.T) {
 		{"forwarded obfuscated", proxy, http.Header{forwarded: {`for=1.1.1.1, for="_gazonk"`}}, "10.0.0.1"},
 		{"forwarded unknown", proxy, http.Header{forwarded: {"for=unknown"}}, "10.0.0.1"},
 		{"forwarded missing for", proxy, http.Header{forwarded: {"for=1.1.1.1, by=10.0.0.1;proto=https"}}, "10.0.0.1"},
-		{"forwarded duplicate for", proxy, http.Header{forwarded: {"for=1.1.1.1;for=198.51.100.1"}}, "10.0.0.1"},
-		{"forwarded unterminated quote", proxy, http.Header{forwarded: {`for="198.51.100.1`}}, "10.0.0.1"},
-		{"forwarded stray quote", proxy, http.Header{forwarded: {`for=198.51.100.1"`}}, "10.0.0.1"},
-		{"forwarded url encoded", proxy, http.Header{forwarded: {"for=%31%39%38.51.100.1"}}, "10.0.0.1"},
+		{"forwarded duplicate for", proxy, http.Header{forwarded: {"for=1.1.1.1;for=198.51.100.1"}}, reject},
+		{"forwarded unterminated quote", proxy, http.Header{forwarded: {`for="198.51.100.1`}}, reject},
+		{"forwarded stray quote", proxy, http.Header{forwarded: {`for=198.51.100.1"`}}, reject},
+		{"forwarded url encoded", proxy, http.Header{forwarded: {"for=%31%39%38.51.100.1"}}, reject},
 		{"forwarded empty element", proxy, http.Header{forwarded: {"for=1.1.1.1,,for=10.0.0.5"}}, "10.0.0.5"},
 
 		// Trusted peer forms.
@@ -123,6 +126,19 @@ func TestSourceIPFromTrustedProxies(t *testing.T) {
 	for _, tc := range cases {
 		for _, lower := range []bool{false, true} {
 			req := newRequestWithHeaderKeys(tc.remoteAddr, tc.header, lower)
+			err := CheckForwardingHeaders(req)
+			if tc.want == reject {
+				if err == nil {
+					t.Errorf("%s (lower=%v): accepted, source %q; want rejection", tc.name, lower, GetSourceIPRaw(req))
+				}
+				if got := GetSourceIPFromHeaders(req); got != "" {
+					t.Errorf("%s (lower=%v): GetSourceIPFromHeaders = %q for a rejected request", tc.name, lower, got)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s (lower=%v): unexpected rejection: %v", tc.name, lower, err)
+			}
 			if got := GetSourceIPRaw(req); got != tc.want {
 				t.Errorf("%s (lower=%v): GetSourceIPRaw = %q, want %q", tc.name, lower, got, tc.want)
 			}

@@ -278,13 +278,34 @@ func TestSourceIPDenyPolicyMalformedClientPrefix(t *testing.T) {
 		{"xff quote prefix", http.Header{"X-Forwarded-For": {`"1.1.1.1, 203.0.113.7`}}},
 		{"xff garbage line", http.Header{"X-Forwarded-For": {"garbage", "203.0.113.7"}}},
 	}
+	// Malformed headers from the trusted proxy are rejected before any
+	// policy is evaluated (setForwardingHeadersValidityMiddleware; the HTTP
+	// status is checked in TestForwardingHeadersEndToEnd).
 	for _, tc := range cases {
 		r := sourceIPTestRequest("192.0.2.10:443", tc.header)
+		if err := handlers.CheckForwardingHeaders(r); err == nil {
+			t.Errorf("%s: accepted with source %q, want rejection", tc.name, handlers.GetSourceIPRaw(r))
+		}
+	}
+
+	// Well-formed headers carrying the denied client are denied.
+	wellFormed := []http.Header{
+		{"Forwarded": {"for=198.51.100.1", "for=203.0.113.7"}},
+		{"Forwarded": {`for=198.51.100.1;ext="a\", b", for="203.0.113.7:4711"`}},
+		{"Forwarded": {`for=203.0.113.7;ext="` + strings.Repeat("a,", 600) + `"`}},
+		{"X-Forwarded-For": {"198.51.100.1", "203.0.113.7"}},
+		{"X-Real-Ip": {"203.0.113.7"}},
+	}
+	for _, h := range wellFormed {
+		r := sourceIPTestRequest("192.0.2.10:443", h)
+		if err := handlers.CheckForwardingHeaders(r); err != nil {
+			t.Errorf("%q: unexpected rejection: %v", h, err)
+		}
 		if got := handlers.GetSourceIPRaw(r); got != "203.0.113.7" {
-			t.Errorf("%s: source = %q, want 203.0.113.7", tc.name, got)
+			t.Errorf("%q: source = %q, want 203.0.113.7", h, got)
 		}
 		if allowed(r) {
-			t.Errorf("%s: request from 203.0.113.7 escaped the aws:SourceIp Deny", tc.name)
+			t.Errorf("%q: request from 203.0.113.7 escaped the aws:SourceIp Deny", h)
 		}
 	}
 

@@ -80,11 +80,11 @@ func TestGetSourceIP(t *testing.T) {
 		{xRealIP, "", "127.0.0.1"},                                             // None
 		{forwarded, `for="_gazonk"`, "127.0.0.1"},                              // Obfuscated identifier: not an address
 		{forwarded, `For="[2001:db8:cafe::17]:4711"`, `[2001:db8:cafe::17]`},   // IPv6 address
-		{forwarded, `For="[2001:db8:cafe::17]:4711`, "127.0.0.1"},              // Unterminated quoted-string
+		{forwarded, `For="[2001:db8:cafe::17]:4711`, ""},                       // Unterminated quoted-string: rejected
 		{forwarded, `for=192.0.2.60;proto=http;by=203.0.113.43`, `192.0.2.60`}, // Multiple params
 		{forwarded, `for=192.0.2.43, for=198.51.100.17`, "198.51.100.17"},      // Multiple elements
-		{forwarded, `for="workstation.local",for=198.51.100.17`, "198.51.100.17"},
-		{forwarded, `for=198.51.100.17,for="workstation.local"`, "127.0.0.1"}, // Host name: not an address
+		{forwarded, `for="workstation.local",for=198.51.100.17`, ""},           // Host name: rejected
+		{forwarded, `for=198.51.100.17,for="workstation.local"`, ""},           // Host name: rejected
 	}
 
 	for _, v := range headers {
@@ -93,6 +93,12 @@ func TestGetSourceIP(t *testing.T) {
 			Header: http.Header{
 				v.key: []string{v.val},
 			},
+		}
+		if v.expected == "" {
+			if CheckForwardingHeaders(req) == nil {
+				t.Errorf("header %s %q from a trusted proxy was accepted, want rejection", v.key, v.val)
+			}
+			continue
 		}
 		res := GetSourceIP(req)
 		if res != v.expected {

@@ -56,7 +56,18 @@ Also:
   and `X-Real-IP`, not the client's forwarding chain, and no `Forwarded`.
 - Proxies must append to or overwrite `X-Forwarded-For`, and overwrite or
   remove `X-Real-IP` and `Forwarded` unless they set them.
-- Host names and obfuscated identifiers in forwarding headers are no longer
-  reported as the client address.
+- Requests from a listed proxy whose deciding forwarding header cannot be
+  parsed strictly (for example host names in `X-Forwarded-For` or
+  `Forwarded`, unterminated quotes, several `X-Real-IP` headers) are
+  rejected with HTTP 400. Obfuscated identifiers and `unknown` are accepted
+  but are not reported as the client address.
+- Listing the console's own address (`127.0.0.1` or the server address)
+  also trusts the client address the embedded console forwards, which it
+  takes unvalidated from the browser request's `X-Forwarded-For`.
+- Requests proxied between Granary servers that include `Forwarded`,
+  `X-Real-IP` or `X-Forwarded-For` in their SigV4 `SignedHeaders` fail
+  signature verification on the receiving server, because the sending
+  server removes or overwrites those headers. Common S3 clients do not sign
+  them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.

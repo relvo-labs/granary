@@ -38,6 +38,7 @@ import (
 	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/config/dns"
 	"github.com/relvo-labs/granary/internal/crypto"
+	"github.com/relvo-labs/granary/internal/handlers"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	"github.com/relvo-labs/granary/internal/logger"
 	"github.com/relvo-labs/granary/internal/mcontext"
@@ -362,6 +363,31 @@ func hasMultipleAuth(r *http.Request) bool {
 
 // requestValidityHandler validates all the incoming paths for
 // any malicious requests.
+// setForwardingHeadersValidityMiddleware rejects requests from a trusted
+// proxy whose forwarding header (X-Forwarded-For, X-Real-IP or Forwarded)
+// cannot be parsed strictly. The client address cannot then be determined
+// reliably, and using any other address, such as the proxy's, could satisfy
+// or evade aws:SourceIp conditions (CVE-2026-55820, issue #108). It runs
+// before authentication, authorization, STS and forwarding, so no handler
+// sees such a request. Without trusted proxies nothing is rejected.
+func setForwardingHeadersValidityMiddleware(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := handlers.CheckForwardingHeaders(r); err != nil {
+			if tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt); ok {
+				tc.FuncName = "handler.ForwardingHeaders"
+				tc.ResponseRecorder.LogErrBody = true
+			}
+			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
+			invalidReq := errorCodes.ToAPIErr(ErrInvalidRequest)
+			invalidReq.Description = fmt.Sprintf("%s (%s)", invalidReq.Description, err)
+			writeErrorResponse(r.Context(), w, invalidReq, r.URL)
+			atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func setRequestValidityMiddleware(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
