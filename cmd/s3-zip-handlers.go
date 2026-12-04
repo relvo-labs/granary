@@ -259,6 +259,74 @@ func authorizeArchiveRead(ctx context.Context, r *http.Request, zipPath string, 
 	return authorizeRequest(ctx, ar, policy.GetObjectAction)
 }
 
+// errArchiveChanged reports that an archive object was replaced while a
+// request was using it, so data from the replacement must not be used.
+var errArchiveChanged = errors.New("archive object changed during the request")
+
+// sameArchiveObject reports whether a and b describe the same stored object
+// (not merely the same key). ModTime and ETag change on every overwrite.
+func sameArchiveObject(a, b ObjectInfo) bool {
+	versionID := func(v string) string {
+		if v == nullVersionID {
+			return ""
+		}
+		return v
+	}
+	return versionID(a.VersionID) == versionID(b.VersionID) && a.ETag == b.ETag && a.ModTime.Equal(b.ModTime)
+}
+
+// archiveIndexForListing looks up the latest version of the archive,
+// authorizes s3:GetObject on it and returns its index, building and storing
+// the index if needed. found is false if the archive cannot be found.
+func archiveIndexForListing(ctx context.Context, objectAPI ObjectLayer, bucket, zipPath string, r *http.Request) (zipObjInfo ObjectInfo, zipInfo []byte, found bool, err error) {
+	zipObjInfo, err = objectAPI.GetObjectInfo(ctx, bucket, zipPath, ObjectOptions{})
+
+	// Member names and sizes are derived from the archive's content, so
+	// listing them requires s3:GetObject on the archive (CVE-2026-55816).
+	// Authorize before acting on the lookup result, so that a denial does not
+	// reveal whether the archive exists.
+	if s3Error := authorizeArchiveRead(ctx, r, zipPath, zipObjInfo); s3Error != ErrNone {
+		return ObjectInfo{}, nil, false, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
+	}
+	if err != nil {
+		return ObjectInfo{}, nil, false, nil
+	}
+
+	// A stored index comes from the same lookup that was authorized.
+	if zipInfo = zipObjInfo.ArchiveInfo(r.Header); len(zipInfo) > 0 {
+		return zipObjInfo, zipInfo, true, nil
+	}
+
+	// Seal the stored index with the object's encryption, as the archive
+	// read path does (CVE-2026-55817).
+	opts := ObjectOptions{VersionID: zipObjInfo.VersionID}
+	if opts.EncryptFn, err = zipObjInfo.metadataEncryptFn(r.Header); err != nil {
+		return ObjectInfo{}, nil, false, err
+	}
+	// Read only the object that was authorized, and whose key EncryptFn
+	// uses: an unversioned archive can be replaced after the lookup.
+	// Authorize again with the tags current at read time.
+	var denied bool
+	opts.CheckPrecondFn = func(oi ObjectInfo) bool {
+		if !sameArchiveObject(zipObjInfo, oi) {
+			return true
+		}
+		denied = authorizeArchiveRead(ctx, r, zipPath, oi) != ErrNone
+		return denied
+	}
+	zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, opts)
+	if errors.As(err, &PreConditionFailed{}) {
+		if denied {
+			return ObjectInfo{}, nil, false, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
+		}
+		return ObjectInfo{}, nil, false, errArchiveChanged
+	}
+	if err != nil {
+		return ObjectInfo{}, nil, false, err
+	}
+	return zipObjInfo, zipInfo, true, nil
+}
+
 // listObjectsV2InArchive generates S3 listing result ListObjectsV2Info from zip file, all parameters are already validated by the caller.
 // The caller must have authenticated the request and authorized s3:ListBucket.
 func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, r *http.Request) (ListObjectsV2Info, error) {
@@ -268,35 +336,28 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 		return ListObjectsV2Info{}, nil
 	}
 
-	// Always list the latest version.
-	zipObjInfo, err := objectAPI.GetObjectInfo(ctx, bucket, zipPath, ObjectOptions{})
-
-	// Member names and sizes are derived from the archive's content, so
-	// listing them requires s3:GetObject on the archive (CVE-2026-55816).
-	// Authorize before acting on the lookup result, so that a denial does not
-	// reveal whether the archive exists.
-	if s3Error := authorizeArchiveRead(ctx, r, zipPath, zipObjInfo); s3Error != ErrNone {
-		return ListObjectsV2Info{}, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
-	}
-	if err != nil {
-		// Return empty listing
-		return ListObjectsV2Info{}, nil
-	}
-
-	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
-	if len(zipInfo) == 0 {
-		// Seal the persisted index with the object's encryption, as the
-		// archive read path does (CVE-2026-55817). Index the authorized
-		// version, whose key the encryption function uses.
-		opts := ObjectOptions{VersionID: zipObjInfo.VersionID}
-		opts.EncryptFn, err = zipObjInfo.metadataEncryptFn(r.Header)
-		if err != nil {
-			return ListObjectsV2Info{}, err
+	// Always list the latest version. If it is replaced while being indexed,
+	// start over once with the replacement, including its authorization.
+	var (
+		zipObjInfo ObjectInfo
+		zipInfo    []byte
+		found      bool
+	)
+	for attempt := 0; ; attempt++ {
+		zipObjInfo, zipInfo, found, err = archiveIndexForListing(ctx, objectAPI, bucket, zipPath, r)
+		if !errors.Is(err, errArchiveChanged) {
+			break
 		}
-		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, opts)
+		if attempt > 0 {
+			return ListObjectsV2Info{}, PreConditionFailed{}
+		}
 	}
 	if err != nil {
 		return ListObjectsV2Info{}, err
+	}
+	if !found {
+		// Return empty listing
+		return ListObjectsV2Info{}, nil
 	}
 
 	files, err := zipindex.DeserializeFiles(zipInfo)
@@ -543,6 +604,17 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 // Update the passed zip object metadata with the zip contents info, file name, modtime, size, etc.
 // The returned zip index will de decrypted.
 func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
+	// Record the stored object as seen under the read lock (the reader's
+	// ObjInfo may carry decrypted values), to store the index on it only.
+	var readInfo ObjectInfo
+	checkPrecondFn := opts.CheckPrecondFn
+	opts.CheckPrecondFn = func(oi ObjectInfo) bool {
+		if checkPrecondFn != nil && checkPrecondFn(oi) {
+			return true
+		}
+		readInfo = oi
+		return false
+	}
 	files, srcInfo, err := getFilesListFromZIPObject(ctx, objectAPI, bucket, object, opts)
 	if err != nil {
 		return nil, err
@@ -568,6 +640,12 @@ func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer,
 		MTime:     srcInfo.ModTime,
 		VersionID: srcInfo.VersionID,
 		EvalMetadataFn: func(oi *ObjectInfo, gerr error) (dsc ReplicateDecision, err error) {
+			// Store the index only on the object it was built from (and,
+			// if sealed, for whose key): an unversioned object can be
+			// replaced after it was read.
+			if !sameArchiveObject(readInfo, *oi) {
+				return dsc, errArchiveChanged
+			}
 			oi.UserDefined[archiveTypeMetadataKey] = at
 			oi.UserDefined[archiveInfoMetadataKey] = zipInfoStr
 			return dsc, nil
@@ -576,6 +654,11 @@ func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer,
 
 	// For all other modes use in-place update to update metadata on a specific version.
 	if _, err = objectAPI.PutObjectMetadata(ctx, bucket, object, popts); err != nil {
+		if errors.Is(err, errArchiveChanged) {
+			// The index still describes the object that was read; only
+			// this request uses it.
+			return zipInfo, nil
+		}
 		return nil, err
 	}
 
