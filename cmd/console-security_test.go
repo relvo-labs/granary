@@ -74,9 +74,11 @@ func issue109Console(t *testing.T) {
 			t.Setenv(key, value)
 		}
 	}
-	for _, key := range []string{"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE", "CONSOLE_MINIO_SERVER",
+	for _, key := range []string{
+		"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE", "CONSOLE_MINIO_SERVER",
 		"CONSOLE_ANIMATED_LOGIN", "CONSOLE_MINIO_SITE_NAME", "CONSOLE_MINIO_SITE_REGION",
-		"CONSOLE_MINIO_REGION", "CONSOLE_CERT_PASSWD", "CONSOLE_STS_DURATION"} {
+		"CONSOLE_MINIO_REGION", "CONSOLE_CERT_PASSWD", "CONSOLE_STS_DURATION",
+	} {
 		t.Setenv(key, "")
 	}
 	// Populate an OpenID provider through its public configuration representation.

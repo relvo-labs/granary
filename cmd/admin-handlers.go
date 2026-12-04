@@ -1030,7 +1030,7 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 							Message:   hr.errBody,
 							Resource:  r.URL.Path,
 							RequestID: w.Header().Get(xhttp.AmzRequestID),
-							HostID:    globalDeploymentID(),
+							HostID:    w.Header().Get(xhttp.AmzRequestHostID),
 						})
 					}
 					if !started {

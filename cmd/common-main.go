@@ -21,7 +21,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -114,9 +117,23 @@ func init() {
 
 const consolePrefix = "CONSOLE_"
 
+// deriveConsoleKey separates Console key material from public deployment metadata.
+// Root credentials are loaded before Console initialization, even when root API
+// access is disabled. Shared credentials give every node the same keys; rotating
+// the root secret invalidates existing Console sessions on restart.
+func deriveConsoleKey(purpose string) string {
+	key, err := hkdf.Key(sha256.New, []byte(globalActiveCred.SecretKey), nil, "granary/console/"+purpose, 32)
+	logger.CriticalIf(GlobalContext, err) // The fixed key length is within HKDF's limit.
+	return base64.RawStdEncoding.EncodeToString(key)
+}
+
 func minioConfigToConsoleFeatures() {
-	os.Setenv("CONSOLE_PBKDF_SALT", globalDeploymentID())
-	os.Setenv("CONSOLE_PBKDF_PASSPHRASE", globalDeploymentID())
+	if os.Getenv("CONSOLE_PBKDF_SALT") == "" {
+		os.Setenv("CONSOLE_PBKDF_SALT", deriveConsoleKey("pbkdf-salt"))
+	}
+	if os.Getenv("CONSOLE_PBKDF_PASSPHRASE") == "" {
+		os.Setenv("CONSOLE_PBKDF_PASSPHRASE", deriveConsoleKey("pbkdf-passphrase"))
+	}
 	if globalMinioEndpoint != "" {
 		os.Setenv("CONSOLE_MINIO_SERVER", globalMinioEndpoint)
 	} else {
@@ -213,7 +230,7 @@ func buildOpenIDConsoleConfig() consoleoauth2.OpenIDPCfg {
 			DisplayName:             cfg.DisplayName,
 			ClientID:                cfg.ClientID,
 			ClientSecret:            cfg.ClientSecret,
-			HMACSalt:                globalDeploymentID(),
+			HMACSalt:                deriveConsoleKey("oauth2-hmac-salt"),
 			HMACPassphrase:          cfg.ClientID,
 			Scopes:                  strings.Join(cfg.DiscoveryDoc.ScopesSupported, ","),
 			Userinfo:                cfg.ClaimUserinfo,
@@ -227,8 +244,11 @@ func buildOpenIDConsoleConfig() consoleoauth2.OpenIDPCfg {
 }
 
 func initConsoleServer() (*consoleapi.Server, error) {
-	// unset all console_ environment variables.
+	// Unset Console environment variables except explicit session key settings.
 	for _, cenv := range env.List(consolePrefix) {
+		if cenv == "CONSOLE_PBKDF_SALT" || cenv == "CONSOLE_PBKDF_PASSPHRASE" {
+			continue
+		}
 		os.Unsetenv(cenv)
 	}
 
