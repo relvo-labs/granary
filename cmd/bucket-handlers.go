@@ -1176,14 +1176,27 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Fan-out entries name independent destinations and do not use the POST
-	// tagging XML. Authorize each destination using its own stored tags.
-	authTargets := []string{object}
+	// Fan-out writes new versions and takes tags from each entry, not the
+	// POST tagging XML. Its encryption comes from the form and bucket defaults.
+	authTargets := []minio.PutObjectFanOutEntry{{Key: object}}
+	var fanOutEncryptionValues http.Header
 	if len(fanOutEntries) > 0 {
-		authTargets = make([]string, 0, len(fanOutEntries))
-		for _, entry := range fanOutEntries {
-			authTargets = append(authTargets, entry.Key)
+		// No version selector participates in fanOutPutObject. Reject even empty
+		// or repeated selectors instead of authorizing against a historical object.
+		for _, values := range []map[string][]string{r.Header, r.Form, r.URL.Query(), formValues} {
+			for key := range values {
+				if strings.EqualFold(key, xhttp.VersionID) || strings.EqualFold(key, xhttp.AmzVersionID) {
+					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
+					return
+				}
+			}
 		}
+		authTargets = fanOutEntries
+		// Keep the signed form untouched until its POST policy is checked. Reuse
+		// this snapshot for writing so defaults cannot diverge from authorization.
+		fanOutEncryptionValues = formValues.Clone()
+		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
+		sseConfig.Apply(fanOutEncryptionValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
 	} else if input := formValues.Get(postPolicyBucketTagging); input != "" {
 		requestTags, parseErr := tags.ParseObjectXML(strings.NewReader(input))
 		if parseErr != nil {
@@ -1199,13 +1212,37 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 	for _, target := range authTargets {
 		authReq := r.Clone(r.Context())
-		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target)
+		if len(fanOutEntries) > 0 {
+			requestTags, parseErr := tags.NewTags(target.UserTags, true)
+			if parseErr != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, parseErr), r.URL)
+				return
+			}
+			setRequestObjectTags(authReq, requestTags.String())
+		}
+		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
+		conditionValues := getConditionValues(authReq, "", cred)
+		if len(fanOutEntries) > 0 {
+			// HTTP SSE headers/query do not control a POST write. Remove all such
+			// inputs, then expose only policy-supported fields from the effective
+			// form, using the same first value as the encryption parser.
+			for key := range conditionValues {
+				if strings.HasPrefix(strings.ToLower(key), "x-amz-server-side-encryption") {
+					delete(conditionValues, key)
+				}
+			}
+			for _, key := range []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzServerSideEncryptionKmsID} {
+				if values := fanOutEncryptionValues.Values(key); len(values) > 0 {
+					conditionValues[key] = []string{values[0]}
+				}
+			}
+		}
 		args := policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
-			ConditionValues: getConditionValues(authReq, "", cred),
+			ConditionValues: conditionValues,
 			BucketName:      bucket,
-			ObjectName:      target,
+			ObjectName:      target.Key,
 			IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
 			Claims:          cred.Claims,
 		}
@@ -1299,11 +1336,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	pReader := NewPutObjReader(rawReader)
 	var objectEncryptionKey crypto.ObjectKey
 
-	// Check if bucket encryption is enabled
-	sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
-	sseConfig.Apply(formValues, sse.ApplyOptions{
-		AutoEncrypt: globalAutoEncryption,
-	})
+	if len(fanOutEntries) > 0 {
+		formValues = fanOutEncryptionValues
+	} else {
+		// Preserve ordinary POST encryption handling.
+		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
+		sseConfig.Apply(formValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+	}
 
 	var opts ObjectOptions
 	opts, err = putOptsFromReq(ctx, r, bucket, object, metadata)
