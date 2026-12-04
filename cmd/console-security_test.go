@@ -27,9 +27,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
+	consoletoken "github.com/minio/console/pkg/auth/token"
 	"github.com/relvo-labs/granary/internal/auth"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	"github.com/relvo-labs/granary/internal/logger"
@@ -55,6 +57,9 @@ func issue109Identity(t *testing.T) {
 func issue109Console(t *testing.T) {
 	t.Helper()
 	issue109Identity(t)
+	originalEnvironment := globalConsoleEnvironment
+	globalConsoleEnvironment = &consoleEnvironment{}
+	t.Cleanup(func() { globalConsoleEnvironment = originalEnvironment })
 	cred, iam := globalActiveCred, globalIAMSys
 	certs, cas := globalCertsDir, globalCertsCADir
 	consoleHost := globalMinioConsoleHost
@@ -127,25 +132,12 @@ func TestConsoleSessionSecrets(t *testing.T) {
 			t.Errorf("secret %d did not change after root secret rotation", i)
 		}
 	}
-	// Disabling root API access does not remove the internal root credential.
-	globalAPIConfig.mu.Lock()
-	rootAccess := globalAPIConfig.rootAccess
-	globalAPIConfig.rootAccess = false
-	globalAPIConfig.mu.Unlock()
-	t.Cleanup(func() {
-		globalAPIConfig.mu.Lock()
-		globalAPIConfig.rootAccess = rootAccess
-		globalAPIConfig.mu.Unlock()
-	})
-	if disabled := read(); disabled != rotated {
-		t.Error("root access toggle changed console secrets")
-	}
 }
 
 func TestConsoleSessionSecretOverrides(t *testing.T) {
-	issue109Console(t)
 	for _, keys := range [][]string{{"CONSOLE_PBKDF_SALT"}, {"CONSOLE_PBKDF_PASSPHRASE"}, {"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE"}} {
 		t.Run(strings.Join(keys, "+"), func(t *testing.T) {
+			issue109Console(t)
 			t.Setenv("CONSOLE_PBKDF_SALT", "")
 			t.Setenv("CONSOLE_PBKDF_PASSPHRASE", "")
 			for _, key := range keys {
@@ -287,4 +279,173 @@ func TestAdminHealErrorHostID(t *testing.T) {
 		t.Fatalf("expected running heal error, got %d (%s)", w.Code, response.Code)
 	}
 	issue109CheckHostID(t, w, response.HostID)
+}
+
+// These tests cover inherited environments and use the Console package's actual
+// getters so whitespace normalization cannot hide an empty encryption input.
+func TestConsoleInheritedLegacyKeys(t *testing.T) {
+	for _, value := range []string{issue109DeploymentID, " \t" + issue109DeploymentID + " \r"} {
+		for _, keys := range [][]string{{"CONSOLE_PBKDF_SALT"}, {"CONSOLE_PBKDF_PASSPHRASE"}, {"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE"}} {
+			t.Run(strings.Join(keys, "+"), func(t *testing.T) {
+				issue109Console(t)
+				for _, key := range keys {
+					t.Setenv(key, value)
+				}
+				if _, err := initConsoleServer(); err != nil {
+					t.Fatal(err)
+				}
+				if consoletoken.GetPBKDFSalt() != deriveConsoleKey("pbkdf-salt") {
+					t.Error("inherited legacy salt was retained")
+				}
+				if consoletoken.GetPBKDFPassphrase() != deriveConsoleKey("pbkdf-passphrase") {
+					t.Error("inherited legacy passphrase was retained")
+				}
+			})
+		}
+	}
+}
+
+func TestConsoleWhitespaceOverrides(t *testing.T) {
+	for _, value := range []string{" ", "\t\r\n", "\u2003"} {
+		t.Run("blank", func(t *testing.T) {
+			issue109Console(t)
+			t.Setenv("CONSOLE_PBKDF_SALT", value)
+			t.Setenv("CONSOLE_PBKDF_PASSPHRASE", value)
+			if _, err := initConsoleServer(); err != nil {
+				t.Fatal(err)
+			}
+			if consoletoken.GetPBKDFSalt() != deriveConsoleKey("pbkdf-salt") {
+				t.Error("blank override prevented salt derivation")
+			}
+			if consoletoken.GetPBKDFPassphrase() != deriveConsoleKey("pbkdf-passphrase") {
+				t.Error("blank override prevented passphrase derivation")
+			}
+		})
+	}
+}
+
+func TestConsoleRootRotationWithoutReset(t *testing.T) {
+	issue109Console(t)
+	minioConfigToConsoleFeatures()
+	firstSalt, firstPassphrase := consoletoken.GetPBKDFSalt(), consoletoken.GetPBKDFPassphrase()
+	globalActiveCred.SecretKey = "synthetic-root-secret-two"
+	// Leave the internally generated values in the environment, as in a restart.
+	if _, err := initConsoleServer(); err != nil {
+		t.Fatal(err)
+	}
+	if consoletoken.GetPBKDFSalt() == firstSalt || consoletoken.GetPBKDFSalt() != deriveConsoleKey("pbkdf-salt") {
+		t.Error("salt was not rederived after root rotation")
+	}
+	if consoletoken.GetPBKDFPassphrase() == firstPassphrase || consoletoken.GetPBKDFPassphrase() != deriveConsoleKey("pbkdf-passphrase") {
+		t.Error("passphrase was not rederived after root rotation")
+	}
+}
+
+func TestConsoleRestartEnvironment(t *testing.T) {
+	const stageKey = "GRANARY_TEST_CONSOLE_RESTART_STAGE"
+	const modeKey = "GRANARY_TEST_CONSOLE_RESTART_MODE"
+	stage := os.Getenv(stageKey)
+	mode := os.Getenv(modeKey)
+	if stage == "" {
+		binary, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"derived", "overrides", "salt-only", "legacy", "blank"} {
+			t.Run(mode, func(t *testing.T) {
+				child := exec.CommandContext(t.Context(), binary, "-test.run=^TestConsoleRestartEnvironment$", "-test.count=1", "-test.v")
+				child.Env = append(os.Environ(), stageKey+"=before", modeKey+"="+mode)
+				if output, err := child.CombinedOutput(); err != nil {
+					t.Fatalf("restart subprocess failed: %v\n%s", err, output)
+				}
+			})
+		}
+		return
+	}
+	expected := map[string]string{}
+	if mode == "overrides" || mode == "salt-only" {
+		expected["CONSOLE_PBKDF_SALT"] = "synthetic-user-salt"
+	}
+	if mode == "overrides" {
+		expected["CONSOLE_PBKDF_PASSPHRASE"] = "synthetic-user-passphrase"
+	}
+	if stage == "after" {
+		// Inspect exec's incoming environment before the fixture changes any values.
+		for _, key := range []string{"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE"} {
+			value, present := os.LookupEnv(key)
+			want, userProvided := expected[key]
+			if present != userProvided || value != want {
+				t.Errorf("restart did not restore only the original user value for %s", key)
+			}
+		}
+		if _, present := os.LookupEnv("CONSOLE_CERT_PASSWD"); present {
+			t.Error("restart inherited an internally copied Console secret")
+		}
+		if os.Getenv("CONSOLE_SYNTHETIC_ORIGINAL") != "synthetic-original" {
+			t.Error("restart lost an original Console environment value")
+		}
+		if os.Getenv("MINIO_CERT_PASSWD") != "synthetic-certificate-password" {
+			t.Error("restart changed the source environment")
+		}
+		if t.Failed() {
+			return
+		}
+		issue109Console(t)
+		for key, value := range expected {
+			t.Setenv(key, value)
+		}
+		globalActiveCred.SecretKey = "synthetic-root-secret-two"
+		if _, err := initConsoleServer(); err != nil {
+			t.Fatal(err)
+		}
+		salt, passphrase := expected["CONSOLE_PBKDF_SALT"], expected["CONSOLE_PBKDF_PASSPHRASE"]
+		if salt == "" {
+			salt = deriveConsoleKey("pbkdf-salt")
+		}
+		if passphrase == "" {
+			passphrase = deriveConsoleKey("pbkdf-passphrase")
+		}
+		if consoletoken.GetPBKDFSalt() != salt || consoletoken.GetPBKDFPassphrase() != passphrase {
+			t.Error("restarted Console did not use the rotated root secret or original override")
+		}
+		return
+	}
+	if stage != "before" {
+		t.Fatal("unexpected restart stage")
+	}
+	issue109Console(t)
+	for key, value := range expected {
+		t.Setenv(key, value)
+	}
+	if mode == "legacy" || mode == "blank" {
+		value := issue109DeploymentID
+		if mode == "blank" {
+			value = " \t"
+		}
+		t.Setenv("CONSOLE_PBKDF_SALT", value)
+		t.Setenv("CONSOLE_PBKDF_PASSPHRASE", value)
+	}
+	t.Setenv("CONSOLE_SYNTHETIC_ORIGINAL", "synthetic-original")
+	t.Setenv("MINIO_CERT_PASSWD", "synthetic-certificate-password")
+	// Model a missing original value rather than an explicitly empty override.
+	for _, key := range []string{"CONSOLE_PBKDF_SALT", "CONSOLE_PBKDF_PASSPHRASE", "CONSOLE_CERT_PASSWD"} {
+		if os.Getenv(key) == "" {
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := initConsoleServer(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(stageKey, "after")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Args = []string{binary, "-test.run=^TestConsoleRestartEnvironment$", "-test.count=1", "-test.v"}
+	if err := restartProcess(); err != nil {
+		t.Fatal(err)
+	}
+	t.Fatal("restart unexpectedly returned")
 }

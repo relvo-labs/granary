@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -117,6 +118,45 @@ func init() {
 
 const consolePrefix = "CONSOLE_"
 
+// Capture before Console changes the environment, including values loaded from
+// the environment file. Never interpret our own Setenv calls as user overrides.
+var globalConsoleEnvironment = &consoleEnvironment{}
+
+type consoleEnvironment struct {
+	once   sync.Once
+	values []string
+}
+
+func (c *consoleEnvironment) capture() {
+	c.once.Do(func() {
+		for _, entry := range os.Environ() {
+			if strings.HasPrefix(entry, consolePrefix) {
+				c.values = append(c.values, entry)
+			}
+		}
+	})
+}
+
+func (c *consoleEnvironment) originalValue(key string) string {
+	c.capture()
+	for _, entry := range c.values {
+		if value, ok := strings.CutPrefix(entry, key+"="); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+func (c *consoleEnvironment) sessionOverride(key string) string {
+	value := c.originalValue(key)
+	trimmed := strings.TrimSpace(value)
+	// Old binaries export the deployment ID into the restart environment.
+	if trimmed == "" || trimmed == globalDeploymentID() {
+		return ""
+	}
+	return value
+}
+
 // deriveConsoleKey separates Console key material from public deployment metadata.
 // Root credentials are loaded before Console initialization, even when root API
 // access is disabled. Shared credentials give every node the same keys; rotating
@@ -128,11 +168,22 @@ func deriveConsoleKey(purpose string) string {
 }
 
 func minioConfigToConsoleFeatures() {
-	if os.Getenv("CONSOLE_PBKDF_SALT") == "" {
-		os.Setenv("CONSOLE_PBKDF_SALT", deriveConsoleKey("pbkdf-salt"))
+	globalConsoleEnvironment.capture()
+	for _, setting := range []struct{ key, purpose string }{
+		{"CONSOLE_PBKDF_SALT", "pbkdf-salt"},
+		{"CONSOLE_PBKDF_PASSPHRASE", "pbkdf-passphrase"},
+	} {
+		value := globalConsoleEnvironment.sessionOverride(setting.key)
+		if value == "" {
+			if original := strings.TrimSpace(globalConsoleEnvironment.originalValue(setting.key)); original != "" && original == globalDeploymentID() {
+				logger.Warning("Ignoring insecure deployment-ID-based %s; deriving a Console key from the root secret", setting.key)
+			}
+			value = deriveConsoleKey(setting.purpose)
+		}
+		os.Setenv(setting.key, value)
 	}
-	if os.Getenv("CONSOLE_PBKDF_PASSPHRASE") == "" {
-		os.Setenv("CONSOLE_PBKDF_PASSPHRASE", deriveConsoleKey("pbkdf-passphrase"))
+	if globalActiveCred.Equal(auth.DefaultCredentials) {
+		logger.Warning("Console key derivation uses public default root credentials; configure a strong root secret even when root API access is disabled")
 	}
 	if globalMinioEndpoint != "" {
 		os.Setenv("CONSOLE_MINIO_SERVER", globalMinioEndpoint)
@@ -244,11 +295,9 @@ func buildOpenIDConsoleConfig() consoleoauth2.OpenIDPCfg {
 }
 
 func initConsoleServer() (*consoleapi.Server, error) {
-	// Unset Console environment variables except explicit session key settings.
+	globalConsoleEnvironment.capture()
+	// Rebuild Console settings using the captured user overrides.
 	for _, cenv := range env.List(consolePrefix) {
-		if cenv == "CONSOLE_PBKDF_SALT" || cenv == "CONSOLE_PBKDF_PASSPHRASE" {
-			continue
-		}
 		os.Unsetenv(cenv)
 	}
 
