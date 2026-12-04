@@ -379,8 +379,9 @@ func isObfuscated(s string) bool {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
-		c := s[i]
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '_' || c == '-') {
+		switch c := s[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '.', c == '_', c == '-':
+		default:
 			return false
 		}
 	}
@@ -407,7 +408,7 @@ func parseForwardedNode(v string) (hop, error) {
 	if port != "" {
 		p := port[1:]
 		digits := len(p) >= 1 && len(p) <= 5 && strings.Trim(p, "0123456789") == ""
-		if port[0] != ':' || !(digits || isObfuscated(p)) {
+		if port[0] != ':' || (!digits && !isObfuscated(p)) {
 			return hop{}, ErrInvalidForwardingHeader
 		}
 	}
