@@ -8,6 +8,7 @@ package cmd
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
@@ -473,4 +474,204 @@ func testListObjectsInArchiveSSEIndex(obj ObjectLayer, instanceType, bucket stri
 			t.Errorf("legacy index changed by a read (type %q, present %t)", typ, ok)
 		}
 	})
+}
+
+// zipRaceObjectLayer runs a hook at a chosen point of an archive listing to
+// simulate a concurrent writer. Hooks fire once, for the archive object only.
+type zipRaceObjectLayer struct {
+	ObjectLayer
+	object     string
+	looked     bool
+	beforeRead func() // after the first GetObjectInfo, before the first GetObjectNInfo
+	beforeMeta func() // before the first PutObjectMetadata
+}
+
+func (z *zipRaceObjectLayer) GetObjectInfo(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
+	oi, err := z.ObjectLayer.GetObjectInfo(ctx, bucket, object, opts)
+	if object == z.object {
+		z.looked = true
+	}
+	return oi, err
+}
+
+func (z *zipRaceObjectLayer) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
+	if object == z.object && z.looked && z.beforeRead != nil {
+		hook := z.beforeRead
+		z.beforeRead = nil
+		hook()
+	}
+	return z.ObjectLayer.GetObjectNInfo(ctx, bucket, object, rs, h, opts)
+}
+
+func (z *zipRaceObjectLayer) PutObjectMetadata(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
+	if object == z.object && z.beforeMeta != nil {
+		hook := z.beforeMeta
+		z.beforeMeta = nil
+		hook()
+	}
+	return z.ObjectLayer.PutObjectMetadata(ctx, bucket, object, opts)
+}
+
+func zipListTestArchiveOf(t *testing.T, names ...string) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	for _, name := range names {
+		entry, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.WriteString(entry, zipListTestContent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return archive.Bytes()
+}
+
+// TestListObjectsInArchiveConcurrentChange checks that the archive whose
+// members are listed, and whose index is stored, is the one that was
+// authorized: an unversioned zip replaced (or re-tagged) after the
+// authorization lookup must not be listed or indexed on that authorization.
+func TestListObjectsInArchiveConcurrentChange(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testListObjectsInArchiveConcurrentChange})
+}
+
+func testListObjectsInArchiveConcurrentChange(obj ObjectLayer, instanceType, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+	globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+	zipListTestEnableKMS(t)
+	user := newTaggingTestUser(t)
+	setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::%s"},
+		{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"value"}}}`, bucket, bucket))
+
+	const memberB = "tenant-other/secret-b.txt"
+	archiveA := zipListTestArchive(t)
+	archiveB := zipListTestArchiveOf(t, memberB)
+	extract := http.Header{}
+	extract.Set(xMinIOExtract, "true")
+	listURL := zipListTestURL(bucket, url.Values{"prefix": {zipListTestObject + "/"}})
+
+	put := func(t *testing.T, data []byte, tags string, sse bool) ObjectInfo {
+		t.Helper()
+		h := http.Header{}
+		h.Set(xhttp.AmzObjectTagging, tags)
+		if sse {
+			h.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+		}
+		zipListTestPut(t, router, cred, bucket, zipListTestObject, data, h)
+		oi, err := obj.GetObjectInfo(t.Context(), bucket, zipListTestObject, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return oi
+	}
+	race := &zipRaceObjectLayer{ObjectLayer: obj, object: zipListTestObject}
+	setObjectLayer(race)
+	defer setObjectLayer(obj)
+
+	for _, sse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%s/sse=%t/replaced-by-denied-before-read", instanceType, sse), func(t *testing.T) {
+			put(t, archiveA, "test=value", sse)
+			var b ObjectInfo
+			race.looked, race.beforeRead = false, func() { b = put(t, archiveB, "test=denied", sse) }
+			rec := existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if race.beforeRead != nil {
+				t.Fatal("race hook did not run")
+			}
+			if strings.Contains(rec.Body.String(), "tenant-other") || strings.Contains(rec.Body.String(), zipListTestSecret) {
+				t.Errorf("listing discloses archive members: HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			zipListTestAssertNoDisclosure(t, rec, http.StatusForbidden)
+			cur, err := obj.GetObjectInfo(t.Context(), bucket, zipListTestObject, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cur.ModTime.Equal(b.ModTime) || cur.ETag != b.ETag {
+				t.Fatal("current object is not the replacement")
+			}
+			if _, ok := cur.UserDefined[archiveInfoMetadataKey]; ok {
+				t.Error("an index was stored on the unauthorized replacement")
+			}
+		})
+
+		t.Run(fmt.Sprintf("%s/sse=%t/replaced-by-allowed-before-read", instanceType, sse), func(t *testing.T) {
+			put(t, archiveA, "test=value", sse)
+			race.looked, race.beforeRead = false, func() { put(t, archiveB, "test=value", sse) }
+			rec := existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if race.beforeRead != nil {
+				t.Fatal("race hook did not run")
+			}
+			// Whatever is listed must be one consistent, authorized object.
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			keys := strings.Join(zipListTestKeys(t, rec), ",")
+			if keys != zipListTestObject+"/"+memberB {
+				t.Errorf("listed %q, want the replacement's members", keys)
+			}
+			// A stored index must belong to, and be sealed for, the replacement.
+			cur, err := obj.GetObjectInfo(t.Context(), bucket, zipListTestObject, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := cur.UserDefined[archiveInfoMetadataKey]; ok {
+				files, err := zipindex.DeserializeFiles(cur.ArchiveInfo(nil))
+				if err != nil || len(files) != 1 || files[0].Name != memberB {
+					t.Errorf("stored index does not describe the replacement (%d files, %v)", len(files), err)
+				}
+			}
+			// A later listing uses a stored index that matches the replacement.
+			rec = existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if got := strings.Join(zipListTestKeys(t, rec), ","); got != zipListTestObject+"/"+memberB {
+				t.Errorf("second listing %q", got)
+			}
+		})
+
+		t.Run(fmt.Sprintf("%s/sse=%t/retagged-denied-before-read", instanceType, sse), func(t *testing.T) {
+			put(t, archiveA, "test=value", sse)
+			race.looked, race.beforeRead = false, func() {
+				if _, err := obj.PutObjectTags(t.Context(), bucket, zipListTestObject, "test=denied", ObjectOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if race.beforeRead != nil {
+				t.Fatal("race hook did not run")
+			}
+			zipListTestAssertNoDisclosure(t, rec, http.StatusForbidden)
+			if _, _, ok := zipListTestStoredIndex(t, obj, bucket, zipListTestObject); ok {
+				t.Error("an index was stored for a request that may no longer read the archive")
+			}
+		})
+
+		t.Run(fmt.Sprintf("%s/sse=%t/replaced-before-index-write", instanceType, sse), func(t *testing.T) {
+			put(t, archiveA, "test=value", sse)
+			var b ObjectInfo
+			race.looked, race.beforeMeta = false, func() { b = put(t, archiveB, "test=value", sse) }
+			rec := existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if race.beforeMeta != nil {
+				t.Fatal("race hook did not run")
+			}
+			// The listing was built from the authorized object A, which was
+			// read before the replacement.
+			zipListTestAssertMembers(t, rec)
+			cur, err := obj.GetObjectInfo(t.Context(), bucket, zipListTestObject, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cur.ModTime.Equal(b.ModTime) || cur.ETag != b.ETag {
+				t.Error("replacement's identity changed by the index write of another object")
+			}
+			if _, ok := cur.UserDefined[archiveInfoMetadataKey]; ok {
+				t.Error("index of the authorized object was stored on the replacement")
+			}
+			// The replacement is indexed correctly on its own listing.
+			rec = existingTagsTestRequest(t, router, http.MethodGet, listURL, "", extract, user)
+			if got := strings.Join(zipListTestKeys(t, rec), ","); got != zipListTestObject+"/"+memberB {
+				t.Errorf("listing of replacement %q", got)
+			}
+		})
+	}
 }
