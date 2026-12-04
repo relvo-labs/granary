@@ -1176,13 +1176,48 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Fan-out entries name independent destinations and do not use the POST
-	// tagging XML. Authorize each destination using its own stored tags.
-	authTargets := []string{object}
+	// Fan-out writes new versions and takes tags from each entry, not the
+	// POST tagging XML. Its encryption comes from the form and bucket defaults.
+	authTargets := []minio.PutObjectFanOutEntry{{Key: object}}
+	var fanOutEncryptionValues http.Header
+	var fanOutEncryptionKeys []string
 	if len(fanOutEntries) > 0 {
-		authTargets = make([]string, 0, len(fanOutEntries))
-		for _, entry := range fanOutEntries {
-			authTargets = append(authTargets, entry.Key)
+		// No version selector participates in fanOutPutObject. Reject even empty
+		// or repeated selectors instead of authorizing against a historical object.
+		for _, values := range []map[string][]string{r.Header, r.Form, r.URL.Query(), formValues} {
+			for key := range values {
+				if strings.EqualFold(key, xhttp.VersionID) || strings.EqualFold(key, xhttp.AmzVersionID) {
+					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
+					return
+				}
+			}
+		}
+		authTargets = fanOutEntries
+		// Keep the signed form untouched until its POST policy is checked. Reuse
+		// this snapshot for writing so defaults cannot diverge from authorization.
+		fanOutEncryptionValues = formValues.Clone()
+		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
+		sseConfig.Apply(fanOutEncryptionValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+		// Validate the effective form before authorization, just as PutObject
+		// rejects incompatible SSE headers before writing. IsRequested alone
+		// picks one kind even when fields for multiple kinds are present.
+		if crypto.SSEC.IsRequested(fanOutEncryptionValues) &&
+			(crypto.S3.IsRequested(fanOutEncryptionValues) || crypto.S3KMS.IsRequested(fanOutEncryptionValues)) {
+			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
+			return
+		}
+		if crypto.S3.IsRequested(fanOutEncryptionValues) && crypto.S3KMS.IsRequested(fanOutEncryptionValues) {
+			// AES256 with a KMS key ID/context also fails PutObject's KMS parser.
+			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrInvalidEncryptionMethod), r.URL)
+			return
+		}
+		switch kind, _ := crypto.IsRequested(fanOutEncryptionValues); kind {
+		case crypto.S3:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption}
+		case crypto.S3KMS:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionKmsID}
+		case crypto.SSEC:
+			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryptionCustomerAlgorithm}
 		}
 	} else if input := formValues.Get(postPolicyBucketTagging); input != "" {
 		requestTags, parseErr := tags.ParseObjectXML(strings.NewReader(input))
@@ -1192,25 +1227,53 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 		setRequestObjectTags(r, requestTags.String())
 	}
+	actions := []policy.Action{policy.PutObjectAction}
+	if len(fanOutEntries) > 0 {
+		// Fan-out capability does not replace permission to write each object.
+		actions = []policy.Action{policy.PutObjectFanOutAction, policy.PutObjectAction}
+	}
 	for _, target := range authTargets {
 		authReq := r.Clone(r.Context())
-		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target)
-		action := policy.Action(policy.PutObjectAction)
 		if len(fanOutEntries) > 0 {
-			action = policy.PutObjectFanOutAction
+			requestTags, parseErr := tags.NewTags(target.UserTags, true)
+			if parseErr != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, parseErr), r.URL)
+				return
+			}
+			setRequestObjectTags(authReq, requestTags.String())
 		}
-		if !globalIAMSys.IsAllowed(policy.Args{
+		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
+		conditionValues := getConditionValues(authReq, "", cred)
+		if len(fanOutEntries) > 0 {
+			// HTTP SSE headers/query do not control a POST write. Remove all such
+			// inputs, then expose only policy-supported fields from the effective
+			// form, using the same first value as the encryption parser.
+			for key := range conditionValues {
+				if strings.HasPrefix(strings.ToLower(key), "x-amz-server-side-encryption") {
+					delete(conditionValues, key)
+				}
+			}
+			for _, key := range fanOutEncryptionKeys {
+				if values := fanOutEncryptionValues.Values(key); len(values) > 0 {
+					conditionValues[key] = []string{values[0]}
+				}
+			}
+		}
+		args := policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
-			Action:          action,
-			ConditionValues: getConditionValues(authReq, "", cred),
+			ConditionValues: conditionValues,
 			BucketName:      bucket,
-			ObjectName:      target,
+			ObjectName:      target.Key,
 			IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
 			Claims:          cred.Claims,
-		}) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-			return
+		}
+		for _, action := range actions {
+			args.Action = action
+			if !globalIAMSys.IsAllowed(args) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+				return
+			}
 		}
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
@@ -1295,11 +1358,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	pReader := NewPutObjReader(rawReader)
 	var objectEncryptionKey crypto.ObjectKey
 
-	// Check if bucket encryption is enabled
-	sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
-	sseConfig.Apply(formValues, sse.ApplyOptions{
-		AutoEncrypt: globalAutoEncryption,
-	})
+	if len(fanOutEntries) > 0 {
+		formValues = fanOutEncryptionValues
+	} else {
+		// Preserve ordinary POST encryption handling.
+		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
+		sseConfig.Apply(formValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+	}
 
 	var opts ObjectOptions
 	opts, err = putOptsFromReq(ctx, r, bucket, object, metadata)
