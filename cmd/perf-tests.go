@@ -34,6 +34,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/pkg/v3/randreader"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
@@ -419,23 +420,36 @@ func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerf
 // perfNetRequest - reader for http.request.body
 func perfNetRequest(ctx context.Context, deploymentID, reqPath string, reader io.Reader) (result madmin.SiteNetPerfNodeResult) {
 	result = madmin.SiteNetPerfNodeResult{}
+	globalSiteReplicationSys.RLock()
 	cli, err := globalSiteReplicationSys.getAdminClient(ctx, deploymentID)
+	if err != nil {
+		globalSiteReplicationSys.RUnlock()
+		result.Error = err.Error()
+		return result
+	}
+	creds, err := globalSiteReplicationSys.getPeerCreds()
+	globalSiteReplicationSys.RUnlock()
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
 	rp := cli.GetEndpointURL()
-	reqURL := &url.URL{
-		Scheme: rp.Scheme,
-		Host:   rp.Host,
-		Path:   reqPath,
+	reqURL, err := url.Parse(reqPath)
+	if err != nil {
+		result.Error = err.Error()
+		return result
 	}
+	reqURL.Scheme, reqURL.Host = rp.Scheme, rp.Host
 	result.Endpoint = rp.String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL.String(), reader)
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
+	// The generated devnull stream has no fixed size. Authenticate the request
+	// without buffering or hashing the entire measurement body.
+	req.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+	req = signer.SignV4(*req, creds.AccessKey, creds.SecretKey, "", "")
 	client := &http.Client{
 		Transport: globalRemoteTargetTransport,
 	}
@@ -445,6 +459,13 @@ func perfNetRequest(ctx context.Context, deploymentID, reqPath string, reader io
 		return result
 	}
 	defer xhttp.DrainBody(resp.Body)
+	if resp.StatusCode == http.StatusNoContent {
+		return result
+	}
+	if resp.StatusCode != http.StatusOK {
+		result.Error = fmt.Sprintf("site netperf request failed: %s", resp.Status)
+		return result
+	}
 	err = gob.NewDecoder(resp.Body).Decode(&result)
 	// endpoint have been overwritten
 	result.Endpoint = rp.String()
