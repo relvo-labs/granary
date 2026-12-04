@@ -580,10 +580,51 @@ func (a adminAPIHandlers) SiteReplicationResyncOp(w http.ResponseWriter, r *http
 	writeSuccessResponseJSON(w, body)
 }
 
+// validateSiteReplicationPerfReq authenticates performance requests before
+// authorizing the registered replication peer or a diagnostics administrator.
+func validateSiteReplicationPerfReq(ctx context.Context, w http.ResponseWriter, r *http.Request) bool {
+	if newObjectLayerFn() == nil || globalNotificationSys == nil {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+		return false
+	}
+	cred, owner, apiErr := validateAdminSignature(ctx, r, "")
+	if apiErr != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(apiErr), r.URL)
+		return false
+	}
+
+	// The replicator inherits its parent's policy, which may deny diagnostics.
+	// Only the reserved service account configured for this cluster is a peer;
+	// ordinary service accounts must still pass the normal IAM check.
+	globalSiteReplicationSys.RLock()
+	isPeer := cred.IsServiceAccount() && cred.AccessKey == siteReplicatorSvcAcc &&
+		cred.AccessKey == globalSiteReplicationSys.state.ServiceAccountAccessKey
+	globalSiteReplicationSys.RUnlock()
+	if !isPeer && !globalIAMSys.IsAllowed(policy.Args{
+		AccountName:     cred.AccessKey,
+		Groups:          cred.Groups,
+		Action:          policy.Action(policy.HealthInfoAdminAction),
+		ConditionValues: getConditionValues(r, "", cred),
+		IsOwner:         owner,
+		Claims:          cred.Claims,
+	}) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return false
+	}
+	if !globalSiteReplicationSys.isEnabled() {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+		return false
+	}
+	return true
+}
+
 // SiteReplicationDevNull - everything goes to io.Discard
 // [POST] /minio/admin/v3/site-replication/devnull
 func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if !validateSiteReplicationPerfReq(ctx, w, r) {
+		return
+	}
 
 	globalSiteNetPerfRX.Connect()
 	defer globalSiteNetPerfRX.Disconnect()
@@ -610,9 +651,25 @@ func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.
 	}
 }
 
-// SiteReplicationNetPerf - everything goes to io.Discard
+// Bound each site measurement to one minute, including the initiating site.
+const maxSiteNetPerfDuration = time.Minute
+
+// SiteReplicationNetPerf - runs a site-replication network measurement.
 // [POST] /minio/admin/v3/site-replication/netperf
 func (a adminAPIHandlers) SiteReplicationNetPerf(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !validateSiteReplicationPerfReq(ctx, w, r) {
+		return
+	}
+
+	// Check every supplied value so duplicate parameters cannot hide an
+	// excessive duration. Keep the existing default/minimum for invalid input.
+	for _, value := range r.Form[peerRESTDuration] {
+		if duration, _ := time.ParseDuration(value); duration > maxSiteNetPerfDuration {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
+			return
+		}
+	}
 	durationStr := r.Form.Get(peerRESTDuration)
 	duration, _ := time.ParseDuration(durationStr)
 	if duration < globalNetPerfMinDuration {

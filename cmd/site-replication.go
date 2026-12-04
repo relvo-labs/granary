@@ -713,6 +713,9 @@ func (c *SiteReplicationSys) validateIDPSettings(ctx context.Context, peers []Pe
 
 // Netperf for site-replication net perf
 func (c *SiteReplicationSys) Netperf(ctx context.Context, duration time.Duration) (results madmin.SiteNetPerfResult, err error) {
+	if duration > maxSiteNetPerfDuration {
+		return results, errInvalidArgument
+	}
 	infos, err := globalSiteReplicationSys.GetClusterInfo(ctx)
 	if err != nil {
 		return results, err
@@ -747,7 +750,7 @@ func (c *SiteReplicationSys) Netperf(ctx context.Context, duration time.Duration
 			result := perfNetRequest(
 				ctx,
 				info.DeploymentID,
-				adminPathPrefix+adminAPIVersionPrefix+adminAPISiteReplicationNetPerf,
+				adminPathPrefix+adminAPIVersionPrefix+adminAPISiteReplicationNetPerf+"?"+url.Values{peerRESTDuration: {duration.String()}}.Encode(),
 				nil,
 			)
 			resultsMu.Lock()
