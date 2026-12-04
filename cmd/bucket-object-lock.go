@@ -269,7 +269,10 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 		return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 	}
 
-	replica := rq.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	// Only authorized replicas may inherit retention from the source instead of
+	// the bucket default, regardless of which write handler called this guard.
+	replica := rq.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() &&
+		isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.ReplicateObjectAction) == ErrNone
 
 	if opts.VersionID != "" && !replica {
 		if objInfo, err := getObjectInfoFn(ctx, bucket, object, opts); err == nil {
