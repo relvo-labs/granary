@@ -241,24 +241,59 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 	}
 }
 
+// authorizeArchiveRead returns ErrNone if the authenticated request may read
+// (s3:GetObject) the archive object described by zipObjInfo. Stored tags and
+// the version ID are those of zipObjInfo, as in getObjectInArchiveFileHandler.
+// The request itself is not modified.
+func authorizeArchiveRead(ctx context.Context, r *http.Request, zipPath string, zipObjInfo ObjectInfo) APIErrorCode {
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil {
+		return ErrAccessDenied
+	}
+	objectName := reqInfo.ObjectName
+	reqInfo.ObjectName = zipPath
+	defer func() { reqInfo.ObjectName = objectName }()
+
+	ar := r.WithContext(r.Context())
+	setExistingObjectTagsForVersion(ar, zipObjInfo.UserTags, zipObjInfo.VersionID)
+	return authorizeRequest(ctx, ar, policy.GetObjectAction)
+}
+
 // listObjectsV2InArchive generates S3 listing result ListObjectsV2Info from zip file, all parameters are already validated by the caller.
-func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, h http.Header) (ListObjectsV2Info, error) {
+// The caller must have authenticated the request and authorized s3:ListBucket.
+func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, r *http.Request) (ListObjectsV2Info, error) {
 	zipPath, _, err := splitZipExtensionPath(prefix)
 	if err != nil {
 		// Return empty listing
 		return ListObjectsV2Info{}, nil
 	}
 
+	// Always list the latest version.
 	zipObjInfo, err := objectAPI.GetObjectInfo(ctx, bucket, zipPath, ObjectOptions{})
+
+	// Member names and sizes are derived from the archive's content, so
+	// listing them requires s3:GetObject on the archive (CVE-2026-55816).
+	// Authorize before acting on the lookup result, so that a denial does not
+	// reveal whether the archive exists.
+	if s3Error := authorizeArchiveRead(ctx, r, zipPath, zipObjInfo); s3Error != ErrNone {
+		return ListObjectsV2Info{}, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
+	}
 	if err != nil {
 		// Return empty listing
 		return ListObjectsV2Info{}, nil
 	}
 
-	zipInfo := zipObjInfo.ArchiveInfo(h)
+	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
 	if len(zipInfo) == 0 {
-		// Always update the latest version
-		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, ObjectOptions{})
+		// Seal the persisted index with the object's encryption, as the
+		// archive read path does (CVE-2026-55817). Index the authorized
+		// version, whose key the encryption function uses.
+		opts := ObjectOptions{VersionID: zipObjInfo.VersionID}
+		opts.EncryptFn, err = zipObjInfo.metadataEncryptFn(r.Header)
+		if err != nil {
+			return ListObjectsV2Info{}, err
+		}
+		zipInfo, err = updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, zipPath, opts)
 	}
 	if err != nil {
 		return ListObjectsV2Info{}, err
@@ -522,6 +557,11 @@ func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer,
 	if opts.EncryptFn != nil {
 		at = archiveTypeEnc
 		zipInfoStr = string(opts.EncryptFn(archiveTypeEnc, zipInfo))
+	} else if _, encrypted := crypto.IsEncrypted(srcInfo.UserDefined); encrypted {
+		// Never store the index of an encrypted object in plaintext
+		// (CVE-2026-55817). Without an encryption function, for example for
+		// SSE-C without the client key, only this request uses the index.
+		return zipInfo, nil
 	}
 	srcInfo.UserDefined[archiveTypeMetadataKey] = at
 	popts := ObjectOptions{
