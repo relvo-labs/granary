@@ -51,7 +51,9 @@ Also:
 - With the SFTP or FTP server enabled, add `127.0.0.1` if `aws:SourceIp`
   conditions must apply to those clients' addresses.
 - For requests proxied between Granary servers, add the servers' addresses
-  if `aws:SourceIp` must see the original client there.
+  if `aws:SourceIp` must see the original client there. Such requests now
+  carry only the sending server's view of the client in `X-Forwarded-For`
+  and `X-Real-IP`, not the client's forwarding chain, and no `Forwarded`.
 - Proxies must append to or overwrite `X-Forwarded-For`, and overwrite or
   remove `X-Real-IP` and `Forwarded` unless they set them.
 - Host names and obfuscated identifiers in forwarding headers are no longer
