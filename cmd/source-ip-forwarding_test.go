@@ -230,3 +230,66 @@ func TestLDAPLoginIPLimiterTrustedProxy(t *testing.T) {
 	}
 	attempt.Abort()
 }
+
+// sourceIPDenyTestPolicy allows anonymous reads except from 203.0.113.0/24.
+const sourceIPDenyTestPolicy = `{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"AWS": ["*"]},
+    "Action": ["s3:GetObject"],
+    "Resource": ["arn:aws:s3:::sourceip-bucket/*"]
+  }, {
+    "Effect": "Deny",
+    "Principal": {"AWS": ["*"]},
+    "Action": ["s3:GetObject"],
+    "Resource": ["arn:aws:s3:::sourceip-bucket/*"],
+    "Condition": {"IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}
+  }]
+}`
+
+// TestSourceIPDenyPolicyMalformedClientPrefix checks that a client behind a
+// trusted proxy cannot escape an aws:SourceIp Deny by sending a malformed
+// forwarding header that the proxy then appends the real client to.
+func TestSourceIPDenyPolicyMalformedClientPrefix(t *testing.T) {
+	applyTrustedProxiesForTest(t, "192.0.2.10")
+	p, err := policy.ParseBucketPolicyConfig(strings.NewReader(sourceIPDenyTestPolicy), "sourceip-bucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := func(r *http.Request) bool {
+		return p.IsAllowed(policy.BucketPolicyArgs{
+			Action:          policy.GetObjectAction,
+			BucketName:      "sourceip-bucket",
+			ObjectName:      "object",
+			ConditionValues: getConditionValues(r, "", auth.AnonymousCredentials),
+		})
+	}
+
+	cases := []struct {
+		name   string
+		header http.Header
+	}{
+		{"forwarded unterminated quote, appended line", http.Header{"Forwarded": {`for="`, "for=203.0.113.7"}}},
+		{"forwarded unterminated quote, same line", http.Header{"Forwarded": {`for=", for=203.0.113.7`}}},
+		{"forwarded quoted ipv4 appended", http.Header{"Forwarded": {`for="x, for="203.0.113.7:4711"`}}},
+		{"forwarded escaped quote", http.Header{"Forwarded": {`for="\", for=203.0.113.7`}}},
+		{"forwarded duplicate for prefix", http.Header{"Forwarded": {"for=1.1.1.1;for=2.2.2.2, for=203.0.113.7"}}},
+		{"xff quote prefix", http.Header{"X-Forwarded-For": {`"1.1.1.1, 203.0.113.7`}}},
+		{"xff garbage line", http.Header{"X-Forwarded-For": {"garbage", "203.0.113.7"}}},
+	}
+	for _, tc := range cases {
+		r := sourceIPTestRequest("192.0.2.10:443", tc.header)
+		if got := handlers.GetSourceIPRaw(r); got != "203.0.113.7" {
+			t.Errorf("%s: source = %q, want 203.0.113.7", tc.name, got)
+		}
+		if allowed(r) {
+			t.Errorf("%s: request from 203.0.113.7 escaped the aws:SourceIp Deny", tc.name)
+		}
+	}
+
+	// Positive control: another client behind the proxy is allowed.
+	if !allowed(sourceIPTestRequest("192.0.2.10:443", http.Header{"Forwarded": {"for=198.51.100.1"}})) {
+		t.Error("request from 198.51.100.1 was denied")
+	}
+}
