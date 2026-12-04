@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
@@ -46,6 +47,27 @@ var globalServiceSignalCh = make(chan serviceSignal)
 // cancelGlobalContext can be used to indicate server shutdown.
 var GlobalContext, cancelGlobalContext = context.WithCancel(context.Background())
 
+// Restore the original Console environment instead of inheriting runtime key
+// material. The new process will load configuration and derive fresh defaults.
+func consoleEnvironmentForRestart() []string {
+	globalConsoleEnvironment.capture()
+	environ := os.Environ()
+	result := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, consolePrefix) {
+			result = append(result, entry)
+		}
+	}
+	for _, entry := range globalConsoleEnvironment.values {
+		key, _, _ := strings.Cut(entry, "=")
+		if (key == "CONSOLE_PBKDF_SALT" || key == "CONSOLE_PBKDF_PASSPHRASE") && globalConsoleEnvironment.sessionOverride(key) == "" {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return result
+}
+
 // restartProcess starts a new process passing it the active fd's. It
 // doesn't fork, but starts a new process using the same environment and
 // arguments as when it was originally started. This allows for a newly
@@ -57,7 +79,7 @@ func restartProcess() error {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Stdin = os.Stdin
-		cmd.Env = os.Environ()
+		cmd.Env = consoleEnvironmentForRestart()
 		err := cmd.Run()
 		if err == nil {
 			os.Exit(0)
@@ -74,7 +96,7 @@ func restartProcess() error {
 
 	// Invokes the execve system call.
 	// Re-uses the same pid. This preserves the pid over multiple server-respawns.
-	return syscall.Exec(argv0, os.Args, os.Environ())
+	return syscall.Exec(argv0, os.Args, consoleEnvironmentForRestart())
 }
 
 // freezeServices will freeze all incoming S3 API calls.
