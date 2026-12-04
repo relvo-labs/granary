@@ -47,11 +47,28 @@ func TestSiteReplicationPerf(t *testing.T) {
 	}
 	denied := newUser()
 	allowed := newUser()
+	// Site replication may be configured by a non-root administrator whose
+	// policy explicitly denies diagnostics. Only the registered replicator,
+	// not its parent or sibling service accounts, may bypass that policy.
+	parentPolicy, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:*"],"Resource":["*"]},{"Effect":"Allow","Action":["s3:*"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:OBDInfo"],"Resource":["*"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = globalIAMSys.SetPolicy(ctx, "site-perf-parent", *parentPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = globalIAMSys.PolicyDBSet(ctx, denied.AccessKey, "site-perf-parent", regUser, false); err != nil {
+		t.Fatal(err)
+	}
+	otherSvc, _, err := globalIAMSys.NewServiceAccount(ctx, denied.AccessKey, nil, newServiceAccountOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, peerSecret, err := auth.GenerateCredentials()
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerCred, _, err := globalIAMSys.NewServiceAccount(ctx, globalActiveCred.AccessKey, nil, newServiceAccountOpts{
+	peerCred, _, err := globalIAMSys.NewServiceAccount(ctx, denied.AccessKey, nil, newServiceAccountOpts{
 		accessKey: siteReplicatorSvcAcc, secretKey: peerSecret, allowSiteReplicatorAccount: true,
 	})
 	if err != nil {
@@ -107,6 +124,7 @@ func TestSiteReplicationPerf(t *testing.T) {
 			}{
 				{name: "anonymous"},
 				{name: "signed-no-permission", cred: denied},
+				{name: "other-service-account-same-parent", cred: otherSvc},
 				{name: "forged-lowercase-scheme", mutate: func(r *http.Request) { r.Header.Set("Authorization", "aws4-hmac-sha256 bogus") }},
 				{name: "duplicate-header", mutate: func(r *http.Request) {
 					r.Header.Add("Authorization", "AWS4-HMAC-SHA256 bogus")
@@ -178,6 +196,57 @@ func TestSiteReplicationPerf(t *testing.T) {
 			t.Errorf("duration = %v, want existing 10s minimum", result.TXTotalDuration)
 		}
 	})
+	t.Run("nonroot-replication-service-account", func(t *testing.T) {
+		globalSiteReplicationSys.state.Peers = map[string]madmin.PeerInfo{"self": {DeploymentID: globalDeploymentID()}}
+		for _, path := range []string{adminAPISiteReplicationDevNull, adminAPISiteReplicationNetPerf} {
+			t.Run(path, func(t *testing.T) {
+				req := request(path, "?duration=1s", peerCred)
+				if _, code := checkAdminRequestAuth(req.Context(), req, policy.HealthInfoAdminAction, ""); code != ErrAccessDenied {
+					t.Fatalf("fixture must deny diagnostics to the replication service account, got %v", code)
+				}
+				rec := serve(t, req)
+				if path == adminAPISiteReplicationDevNull {
+					if rec.Code != http.StatusNoContent {
+						t.Errorf("registered replication service account status = %d, want 204", rec.Code)
+					}
+					return
+				}
+				if rec.Code != http.StatusOK {
+					t.Fatalf("registered replication service account status = %d, want 200", rec.Code)
+				}
+				var result madmin.SiteNetPerfNodeResult
+				if err := gob.NewDecoder(rec.Body).Decode(&result); err != nil {
+					t.Fatal(err)
+				}
+				if result.TXTotalDuration != 10*time.Second {
+					t.Errorf("duration = %v, want existing 10s minimum", result.TXTotalDuration)
+				}
+			})
+		}
+	})
+	t.Run("replicator-identity-cannot-be-forged", func(t *testing.T) {
+		for _, path := range []string{adminAPISiteReplicationDevNull, adminAPISiteReplicationNetPerf} {
+			req := request(path, "", peerCred)
+			req.Header.Set("Authorization", req.Header.Get("Authorization")+"0")
+			if rec := serve(t, req); rec.Code != http.StatusForbidden {
+				t.Errorf("%s forged peer status = %d, want 403", path, rec.Code)
+			}
+		}
+	})
+	t.Run("unregistered-replicator", func(t *testing.T) {
+		globalSiteReplicationSys.state.ServiceAccountAccessKey = otherSvc.AccessKey
+		defer func() { globalSiteReplicationSys.state.ServiceAccountAccessKey = peerCred.AccessKey }()
+		for _, path := range []string{adminAPISiteReplicationDevNull, adminAPISiteReplicationNetPerf} {
+			if rec := serve(t, request(path, "", peerCred)); rec.Code != http.StatusForbidden {
+				t.Errorf("%s unregistered replicator status = %d, want 403", path, rec.Code)
+			}
+			// A sibling account cannot become the reserved replicator merely
+			// by matching the configured service-account access key.
+			if rec := serve(t, request(path, "", otherSvc)); rec.Code != http.StatusForbidden {
+				t.Errorf("%s non-replicator status = %d, want 403", path, rec.Code)
+			}
+		}
+	})
 	t.Run("signed-peer-requests", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := r.ParseForm(); err != nil {
@@ -185,7 +254,7 @@ func TestSiteReplicationPerf(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			cred, code := checkAdminRequestAuth(r.Context(), r, policy.HealthInfoAdminAction, "")
+			cred, _, code := validateAdminSignature(r.Context(), r, "")
 			if code != ErrNone || cred.AccessKey != peerCred.AccessKey {
 				t.Error("peer request did not authenticate as replication service account")
 				w.WriteHeader(403)
@@ -220,4 +289,40 @@ func TestSiteReplicationPerf(t *testing.T) {
 			t.Errorf("netperf peer result = %+v", results)
 		}
 	})
+	t.Run("devnull-peer-errors", func(t *testing.T) {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotImplemented} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != adminPathPrefix+adminAPIVersionPrefix+adminAPISiteReplicationDevNull {
+						t.Error("unexpected peer path")
+					}
+					if err := r.ParseForm(); err != nil {
+						t.Error(err)
+					}
+					cred, _, code := validateAdminSignature(r.Context(), r, "")
+					if code != ErrNone || cred.AccessKey != peerCred.AccessKey {
+						t.Error("rejected devnull request was not signed by the replicator")
+					}
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "response body must not appear in results")
+				}))
+				defer server.Close()
+				globalSiteReplicationSys.state.Peers = map[string]madmin.PeerInfo{"peer": {DeploymentID: "peer", Endpoint: server.URL}}
+				result := siteNetperf(ctx, time.Millisecond)
+				want := server.URL + ": site netperf request failed: "
+				if !strings.Contains(result.Error, want) || !strings.Contains(result.Error, http.StatusText(status)) {
+					t.Errorf("peer rejection not reported: %q", result.Error)
+				}
+				if strings.Count(result.Error, want) != 1 {
+					t.Errorf("expected one error per peer, got %q", result.Error)
+				}
+				for _, secret := range []string{peerCred.SecretKey, peerCred.SessionToken, "Authorization", "response body must not appear in results"} {
+					if secret != "" && strings.Contains(result.Error, secret) {
+						t.Error("peer error exposed credentials or response body")
+					}
+				}
+			})
+		}
+	})
+
 }
