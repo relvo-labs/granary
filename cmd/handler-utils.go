@@ -259,6 +259,16 @@ func isAuthorizedReplicationRequest(ctx context.Context, r *http.Request, bucket
 	return isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.ReplicateObjectAction) == ErrNone
 }
 
+// isAuthorizedReplicationDeleteRequest is the DeleteObject counterpart of
+// isAuthorizedReplicationRequest: r must be marked as server-side replication
+// traffic and its caller may replicate deletes for the request's object.
+func isAuthorizedReplicationDeleteRequest(ctx context.Context, r *http.Request) bool {
+	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; !ok {
+		return false
+	}
+	return authorizeRequest(ctx, r, policy.ReplicateDeleteAction) == ErrNone
+}
+
 // extractSSEReplicationMetadata maps replication-only headers to the internal
 // metadata they describe. Callers must have verified the request with
 // isAuthorizedReplicationRequest: these values become sealed keys and sizes

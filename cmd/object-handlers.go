@@ -1434,11 +1434,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	var compressMetadata map[string]string
+	remoteCallRequired := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
 	// No need to compress for remote etcd calls
 	// Pass the decompressed stream to such calls.
 	isDstCompressed := isCompressible(r.Header, dstObject) &&
 		length > minCompressibleSize &&
-		!isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
+		!remoteCallRequired
 	if isDstCompressed {
 		compressMetadata = make(map[string]string, 2)
 		// Preserving the compression metadata.
@@ -1548,6 +1549,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		var targetSize int64
 
 		switch {
+		case remoteCallRequired:
+			// The peer encrypts the plaintext stream using the destination SSE options.
+			targetSize = actualSize
 		case isDstCompressed:
 			targetSize = -1
 		case !isSourceEncrypted && !isTargetEncrypted:
@@ -1601,7 +1605,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			}
 		}
 
-		if isTargetEncrypted {
+		if isTargetEncrypted && !remoteCallRequired {
 			var encReader io.Reader
 			kind, _ := crypto.IsRequested(r.Header)
 			encReader, objEncKey, err = newEncryptReader(ctx, srcInfo.Reader, kind, newKeyID, newKey, dstBucket, dstObject, encMetadata, kmsCtx)
@@ -1625,7 +1629,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		if isTargetEncrypted {
+		if isTargetEncrypted && !remoteCallRequired {
 			pReader, err = pReader.WithEncryption(srcInfo.Reader, &objEncKey)
 			if err != nil {
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -1772,9 +1776,6 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = false
 	}
 
-	// Federation only.
-	remoteCallRequired := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
-
 	var objInfo ObjectInfo
 	var os *objSweeper
 	if remoteCallRequired {
@@ -1796,16 +1797,33 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
-		// Remove the metadata for remote calls.
-		delete(srcInfo.UserDefined, ReservedMetadataPrefix+"compression")
-		delete(srcInfo.UserDefined, ReservedMetadataPrefix+"actual-size")
+		// Internal metadata belongs to the source storage layer. The peer accepts
+		// ordinary metadata and creates its own encryption/compression metadata.
+		for key := range srcInfo.UserDefined {
+			if stringsHasPrefixFold(key, ReservedMetadataPrefix) {
+				delete(srcInfo.UserDefined, key)
+			}
+		}
 		opts := miniogo.PutObjectOptions{
 			UserMetadata:         srcInfo.UserDefined,
 			ServerSideEncryption: dstOpts.ServerSideEncryption,
 			UserTags:             tag.ToMap(),
 		}
+		if sseKMS {
+			// kms.Context implements MarshalText; give the SDK a JSON object
+			// instead, so the peer receives the original encryption context.
+			var sseContext any
+			if kmsCtx != nil {
+				sseContext = map[string]string(kmsCtx)
+			}
+			opts.ServerSideEncryption, err = encrypt.NewSSEKMS(newKeyID, sseContext)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+		}
 		remoteObjInfo, rerr := core.PutObject(ctx, dstBucket, dstObject, srcInfo.Reader,
-			srcInfo.Size, "", "", opts)
+			actualSize, "", "", opts)
 		if rerr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, rerr), r.URL)
 			return
@@ -2029,12 +2047,16 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() {
+	// Recording a replica requires s3:ReplicateObject (CVE-2026-55800). Metadata
+	// extraction also accepts the status as a query parameter, so check the
+	// value that will be stored as well as the header (#138).
+	headerReplica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	if headerReplica || metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String() {
 		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.ReplicateObjectAction); s3Err != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 			return
 		}
-		if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
+		if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok && headerReplica {
 			// Replicated SSE metadata is accepted only after the ReplicateObject check above.
 			extractSSEReplicationMetadata(r.Header, metadata)
 		}
@@ -2528,11 +2550,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			hdrs = r.Header
 		}
 
-		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata)
-		if err != nil {
-			return err
-		}
-
 		authReq := r.Clone(r.Context())
 		if entryClass != nil {
 			setStorageClassCondition(authReq, func(*http.Request) []string { return entryClass })
@@ -2546,7 +2563,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 		}
-		if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() {
+		// Archive entries can carry the status in PAX records, so check the
+		// value that will be stored as well as the header (#138).
+		if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() ||
+			metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String() {
 			if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.ReplicateObjectAction); s3Err != ErrNone {
 				return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 			}
@@ -2557,6 +2577,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tagErr != nil && !isErrObjectNotFound(tagErr) && !isErrVersionNotFound(tagErr) &&
 			(!existing.DeleteMarker || !isErrMethodNotAllowed(tagErr)) {
 			return tagErr
+		}
+		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata, isAuthorizedReplicationRequest(ctx, authReq, bucket, object))
+		if err != nil {
+			return err
 		}
 		retPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectRetentionAction)
 		holdPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectLegalHoldAction)
@@ -2757,6 +2781,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
 		}
+	}
+	// The source mtime and forced delete marker choose the identity of the
+	// version this DELETE writes; only authorized delete replication may
+	// supply them (#129).
+	if serr := setDeleteReplicationSourceOpts(ctx, authReq, bucket, object, &opts); serr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, serr), r.URL)
+		return
 	}
 
 	if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) && (!authInfo.DeleteMarker || !isErrMethodNotAllowed(err)) {

@@ -44,6 +44,7 @@ import (
 // provider's JWKS, using an algorithm that matches that key's type.
 
 const (
+	algTestIssuer       = "https://issuer.example.invalid"
 	algTestClientID     = "granary-test-client"
 	algTestClientSecret = "granary-test-client-secret"
 	algTestRSAKid       = "rsa-test-kid"
@@ -111,6 +112,7 @@ func (idp *algTestIDP) config(t *testing.T, populate bool) *Config {
 		t.Fatal(err)
 	}
 	provider := providerCfg{
+		DiscoveryDoc: DiscoveryDoc{Issuer: algTestIssuer},
 		ClientID:     algTestClientID,
 		ClientSecret: algTestClientSecret,
 	}
@@ -119,7 +121,7 @@ func (idp *algTestIDP) config(t *testing.T, populate bool) *Config {
 		Enabled: true,
 		pubKeys: publicKeys{
 			RWMutex: &sync.RWMutex{},
-			pkMap:   map[string]any{},
+			pkMap:   map[arn.ARN]map[string]any{},
 		},
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{
 			DummyRoleARN: &provider,
@@ -141,6 +143,7 @@ func (idp *algTestIDP) config(t *testing.T, populate bool) *Config {
 
 func algTestClaims() jwtgo.MapClaims {
 	return jwtgo.MapClaims{
+		"iss":   algTestIssuer,
 		"sub":   "attacker-chosen-identity",
 		"aud":   algTestClientID,
 		"exp":   time.Now().Add(time.Hour).Unix(),

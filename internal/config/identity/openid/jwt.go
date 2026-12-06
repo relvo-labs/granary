@@ -39,11 +39,13 @@ import (
 type publicKeys struct {
 	*sync.RWMutex
 
-	// map of kid to public key
-	pkMap map[string]any
+	// Public keys are scoped to the provider selected by the role ARN,
+	// including DummyRoleARN for the claim-based provider. A kid is only
+	// unique within that provider, never across all configured providers.
+	pkMap map[arn.ARN]map[string]any
 }
 
-func (pk *publicKeys) parseAndAdd(b io.Reader) error {
+func (pk *publicKeys) parseAndAdd(roleARN arn.ARN, b io.Reader) error {
 	var jwk JWKS
 	err := json.NewDecoder(b).Decode(&jwk)
 	if err != nil {
@@ -55,23 +57,26 @@ func (pk *publicKeys) parseAndAdd(b io.Reader) error {
 		if err != nil {
 			return err
 		}
-		pk.add(key.Kid, pkey)
+		pk.add(roleARN, key.Kid, pkey)
 	}
 
 	return nil
 }
 
-func (pk *publicKeys) add(keyID string, key any) {
+func (pk *publicKeys) add(roleARN arn.ARN, keyID string, key any) {
 	pk.Lock()
 	defer pk.Unlock()
 
-	pk.pkMap[keyID] = key
+	if pk.pkMap[roleARN] == nil {
+		pk.pkMap[roleARN] = make(map[string]any)
+	}
+	pk.pkMap[roleARN][keyID] = key
 }
 
-func (pk *publicKeys) get(kid string) any {
+func (pk *publicKeys) get(roleARN arn.ARN, kid string) any {
 	pk.RLock()
 	defer pk.RUnlock()
-	return pk.pkMap[kid]
+	return pk.pkMap[roleARN][kid]
 }
 
 // PopulatePublicKey - populates a new publickey from the JWKS URL.
@@ -100,7 +105,7 @@ func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 		return errors.New(resp.Status)
 	}
 
-	return r.pubKeys.parseAndAdd(resp.Body)
+	return r.pubKeys.parseAndAdd(arn, resp.Body)
 }
 
 // ErrTokenExpired - error token expired
@@ -175,7 +180,7 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		if !ok {
 			return nil, fmt.Errorf("Invalid kid value %v", jwtToken.Header["kid"])
 		}
-		pubkey := r.pubKeys.get(kid)
+		pubkey := r.pubKeys.get(arn, kid)
 		if pubkey == nil {
 			return nil, fmt.Errorf("No public key found for kid %s", kid)
 		}
@@ -205,6 +210,14 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 
 	if !jwtToken.Valid {
 		return ErrTokenExpired
+	}
+
+	// Bind the signed token to the selected provider before adding userinfo
+	// claims. OIDC issuer identifiers require an exact, case-sensitive match;
+	// missing, empty and non-string values must not authenticate.
+	issuer, ok := mclaims["iss"].(string)
+	if !ok || issuer == "" || issuer != pCfg.DiscoveryDoc.Issuer {
+		return errors.New("STS JWT Token has `iss` claim invalid, `iss` must match the configured OpenID provider issuer")
 	}
 
 	if err = updateClaimsExpiry(dsecs, mclaims); err != nil {

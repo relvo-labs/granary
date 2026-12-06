@@ -2,6 +2,12 @@
 
 WSO2 is an Identity Server open source and is released under Apache Software License Version 2.0, this document covers configuring WSO2 to be used as an identity provider for MinIO server STS API.
 
+## Issuer validation / upgrade note
+
+Granary, the unofficial MinIO fork, requires a nonempty token `iss` exactly matching the selected discovery document's `issuer` in both single-provider and multiple-provider deployments (CVE-2026-55802 / MSA-2026-003). Before upgrading, follow the [issuer checks and provider-specific migration notes](web-identity.md#issuer-validation--upgrade-note); there is no expected-issuer override or single-provider exemption.
+
+For the localhost discovery example below, verify the configured WSO2 issuer and a fresh token match the discovery document exactly, especially when changing hostname, scheme or port.
+
 ## Get started
 
 ### 1. Prerequisites

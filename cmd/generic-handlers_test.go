@@ -118,15 +118,15 @@ var containsReservedMetadataTests = []struct {
 	},
 	{
 		header:     http.Header{crypto.MetaIV: []string{"iv"}},
-		shouldFail: false,
+		shouldFail: true,
 	},
 	{
 		header:     http.Header{crypto.MetaAlgorithm: []string{crypto.InsecureSealAlgorithm}},
-		shouldFail: false,
+		shouldFail: true,
 	},
 	{
 		header:     http.Header{crypto.MetaSealedKeySSEC: []string{"mac"}},
-		shouldFail: false,
+		shouldFail: true,
 	},
 	{
 		header:     http.Header{ReservedMetadataPrefix + "Key": []string{"value"}},
@@ -142,6 +142,94 @@ func TestContainsReservedMetadata(t *testing.T) {
 				t.Errorf("contains reserved header but should not fail")
 			} else if !contains && test.shouldFail {
 				t.Errorf("does not contain reserved header but failed")
+			}
+		})
+	}
+}
+
+// Every internal key must be rejected, regardless of map iteration order,
+// capitalization, or the number of values accompanying it (issue #85).
+func TestContainsReservedMetadataSSE(t *testing.T) {
+	for key := range validSSEReplicationHeaders {
+		for _, variant := range []string{key, strings.ToLower(key), strings.ToUpper(key)} {
+			for _, extra := range []string{"", "X-Minio-Internal-Foo", "x-MiNiO-iNtErNaL-fOo"} {
+				t.Run(variant+"/"+extra, func(t *testing.T) {
+					h := http.Header{variant: []string{"first", "second"}}
+					if extra != "" {
+						h[extra] = []string{"value"}
+					}
+					for range 64 {
+						if !containsReservedMetadata(h) {
+							t.Fatalf("accepted reserved headers %v", h)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRequestLimitReservedMetadata(t *testing.T) {
+	for _, target := range []string{
+		"/bucket/object",
+		"/bucket/object?X-Minio-Source-Replication-Request=true&X-Minio-Source-Replication-Request=false",
+		"/bucket/object?%58-Minio-Internal-Foo=first&X-Minio-Internal-Foo=second",
+	} {
+		t.Run(target, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, target, nil)
+			// Add duplicate fields as they would be parsed from HTTP headers.
+			r.Header.Add(crypto.MetaIV, "first")
+			r.Header.Add(strings.ToLower(crypto.MetaIV), "second")
+			r.Header.Set(xhttp.MinIOSourceReplicationRequest, "true")
+			r.Header.Set(xhttp.AmzBucketReplicationStatus, "REPLICA")
+			w := httptest.NewRecorder()
+			called := false
+			setRequestLimitMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				called = true
+			})).ServeHTTP(w, r)
+			if called || w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "<Code>InvalidArgument</Code>") {
+				t.Fatalf("reserved headers reached handler=%v, HTTP %d: %s", called, w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestRequestLimitReplicationHeaders(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(strconv.FormatBool(encrypted), func(t *testing.T) {
+			metadata := map[string]string{"X-Amz-Meta-Test": "value"}
+			if encrypted {
+				metadata[crypto.MetaSealedKeySSEC] = sseReplTestSealedKey
+				metadata[crypto.MetaAlgorithm] = crypto.SealAlgorithm
+				metadata[crypto.MetaIV] = sseReplTestIV
+				metadata[crypto.MetaMultipart] = "true"
+				metadata["X-Minio-Internal-Actual-Object-Size"] = "4242"
+			}
+			opts, _, err := putReplicationOpts(t.Context(), "", ObjectInfo{UserDefined: metadata})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodPut, "/bucket/object?%58-Minio-Internal-Foo=first&X-Minio-Internal-Foo=second", nil)
+			r.Header = opts.Header()
+			if encrypted {
+				for internal, wire := range validSSEReplicationHeaders {
+					if got := r.Header.Get(wire); got != metadata[internal] {
+						t.Fatalf("replication header %s = %q, want %q", wire, got, metadata[internal])
+					}
+				}
+			}
+			r.Header.Add("X-Amz-Meta-Test", "second")
+			w := httptest.NewRecorder()
+			called := false
+			setRequestLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				called = true
+				if req.Header.Get(xhttp.MinIOSourceReplicationRequest) != "true" || len(req.Header.Values("X-Amz-Meta-Test")) != 2 {
+					t.Error("replication or user metadata headers changed")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})).ServeHTTP(w, r)
+			if !called || w.Code != http.StatusNoContent {
+				t.Fatalf("replication request reached handler=%v, HTTP %d: %s", called, w.Code, w.Body.String())
 			}
 		})
 	}

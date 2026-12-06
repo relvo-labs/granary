@@ -2,6 +2,12 @@
 
 Keycloak is an open source Identity and Access Management solution aimed at modern applications and services, this document covers configuring Keycloak identity provider support with MinIO.
 
+## Issuer validation / upgrade note
+
+Granary, the unofficial MinIO fork, requires a nonempty token `iss` exactly matching the selected discovery document's `issuer` in both single-provider and multiple-provider deployments (CVE-2026-55802 / MSA-2026-003). Before upgrading, follow the [issuer checks and provider-specific migration notes](web-identity.md#issuer-validation--upgrade-note); there is no expected-issuer override or single-provider exemption.
+
+The localhost URLs below are local examples. In a deployment with different internal and external hostnames, pin `KC_HOSTNAME` or the version-appropriate frontend URL to the external URL and point `config_url` at that URL's discovery endpoint. Include the scheme, port and path, and verify discovery `issuer` equals token `iss` before upgrading.
+
 ## Prerequisites
 
 Configure and install keycloak server by following [Keycloak Installation Guide](https://www.keycloak.org/docs/latest/server_installation/#installing-the-software).

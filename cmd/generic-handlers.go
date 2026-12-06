@@ -72,12 +72,10 @@ const (
 
 // containsReservedMetadata returns true if the http.Header contains
 // keys which are treated as metadata but are reserved for internal use
-// and must not set by clients
+// and must not be set by clients. Server-side replication uses
+// X-Minio-Replication-* wire headers instead of internal metadata keys.
 func containsReservedMetadata(header http.Header) bool {
 	for key := range header {
-		if _, ok := validSSEReplicationHeaders[key]; ok {
-			return false
-		}
 		if stringsHasPrefixFold(key, ReservedMetadataPrefix) {
 			return true
 		}

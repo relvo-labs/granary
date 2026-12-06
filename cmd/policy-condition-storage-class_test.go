@@ -15,6 +15,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,7 +237,7 @@ func TestAPIPolicyConditionStorageClassSources(t *testing.T) {
 							// applies to entries only).
 							allowed = allowed && pol.allowed(v.header.Get(xhttp.AmzStorageClass))
 						}
-						if got := rec.Code == http.StatusOK; got != allowed {
+						if got := rec.Code == http.StatusOK; got != allowed || (!allowed && rec.Code != http.StatusForbidden) {
 							t.Fatalf("HTTP %d %q, want allowed=%t (effective storage class %q)", rec.Code, rec.Body.String(), allowed, v.effective)
 						}
 						if !allowed || v.api == "multipart" {
@@ -331,24 +332,34 @@ func storageClassPostRequest(t *testing.T, bucket, prefix string, cred auth.Cred
 }
 
 // A browser POST upload writes the storage class from its multipart form (or,
-// for fan-out, from each entry's metadata), never from the HTTP header or URL
-// query. IAM conditions must evaluate the value that is written. POST uploads
-// are always signed, so only IAM users apply (no anonymous bucket policy path).
+// for fan-out, from each entry's metadata as fanOutEntryMetadata normalizes it),
+// never from the HTTP header or URL query. IAM conditions must evaluate the
+// value that is written. POST uploads are always signed, so only IAM users
+// apply (no anonymous bucket policy path).
 func TestPostPolicyStorageClassCondition(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
 		user := newTaggingTestUser(t)
 		const rrs = storageclass.RRS
-		for _, pol := range storageClassPolicies {
+		policies := append(slices.Clone(storageClassPolicies), struct {
+			name, statements string
+			allowed          func(effective string) bool
+		}{
+			name:       "allow-standard",
+			statements: `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%[1]s/*"},{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:x-amz-storage-class":"STANDARD"}}}`,
+			allowed:    func(effective string) bool { return effective == storageclass.STANDARD },
+		})
+		for _, pol := range policies {
 			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(pol.statements, bucket)+
 				fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObjectFanOut","Resource":"arn:aws:s3:::%s/*"}`, bucket))
 			for index, tc := range []struct {
-				name        string
-				form        string // x-amz-storage-class form field
-				header      string // X-Amz-Storage-Class HTTP header
-				query       string
-				fanOutClass *string // fan-out entry metadata storage class
-				effective   string
+				name       string
+				form       string // x-amz-storage-class form field
+				header     string // X-Amz-Storage-Class HTTP header
+				query      string
+				fanOut     bool
+				fanOutMeta map[string]string // fan-out entry metadata
+				effective  string
 			}{
 				{name: "form-rrs", form: rrs, effective: rrs},
 				{name: "form-standard", form: "STANDARD", effective: "STANDARD"},
@@ -357,9 +368,17 @@ func TestPostPolicyStorageClassCondition(t *testing.T) {
 				{name: "query-only", query: "x-amz-storage-class=" + rrs},
 				{name: "header-standard-form-rrs", header: "STANDARD", form: rrs, effective: rrs},
 				{name: "header-rrs-form-standard", header: rrs, form: "STANDARD", effective: "STANDARD"},
-				{name: "fanout-entry-rrs", fanOutClass: new(rrs), effective: rrs},
-				{name: "fanout-entry-unset-header-rrs", fanOutClass: new(""), header: rrs},
-				{name: "fanout-form-ignored", fanOutClass: new(""), form: rrs},
+				{name: "fanout-entry-rrs", fanOut: true, fanOutMeta: map[string]string{xhttp.AmzStorageClass: rrs}, effective: rrs},
+				{name: "fanout-entry-standard", fanOut: true, fanOutMeta: map[string]string{xhttp.AmzStorageClass: "STANDARD"}, effective: "STANDARD"},
+				// fanOutEntryMetadata stores any case of the key under the
+				// metadata key x-amz-storage-class, so these are written too.
+				{name: "fanout-entry-canonical-key-rrs", fanOut: true, fanOutMeta: map[string]string{"X-Amz-Storage-Class": rrs}, effective: rrs},
+				{name: "fanout-entry-upper-key-rrs", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": rrs}, effective: rrs},
+				{name: "fanout-entry-case-variants", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": "STANDARD", "X-Amz-Storage-Class": rrs}, effective: rrs},
+				{name: "fanout-entry-case-variants-reversed", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": rrs, "X-Amz-Storage-Class": "STANDARD"}, effective: "STANDARD"},
+				{name: "fanout-entry-case-variants-lower", fanOut: true, fanOutMeta: map[string]string{"X-Amz-Storage-Class": "STANDARD", "x-amz-storage-class": rrs}, effective: rrs},
+				{name: "fanout-entry-unset-header-rrs", fanOut: true, header: rrs},
+				{name: "fanout-form-ignored", fanOut: true, form: rrs},
 			} {
 				t.Run(fmt.Sprintf("%s/%s/%s", instance, pol.name, tc.name), func(t *testing.T) {
 					prefix := fmt.Sprintf("%s-%d", pol.name, index)
@@ -368,10 +387,10 @@ func TestPostPolicyStorageClassCondition(t *testing.T) {
 						fields = append(fields, fanOutAuthField{"x-amz-storage-class", tc.form})
 					}
 					object := prefix + "/upload.txt"
-					if tc.fanOutClass != nil {
+					if tc.fanOut {
 						entry := map[string]any{"key": prefix + "/fanout"}
-						if *tc.fanOutClass != "" {
-							entry["metadata"] = map[string]string{xhttp.AmzStorageClass: *tc.fanOutClass}
+						if tc.fanOutMeta != nil {
+							entry["metadata"] = tc.fanOutMeta
 						}
 						line, err := json.Marshal(entry)
 						if err != nil {
@@ -388,7 +407,7 @@ func TestPostPolicyStorageClassCondition(t *testing.T) {
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					allowed := pol.allowed(tc.effective)
-					if got := rec.Code == http.StatusNoContent || rec.Code == http.StatusOK; got != allowed {
+					if got := rec.Code == http.StatusNoContent || rec.Code == http.StatusOK; got != allowed || (!allowed && rec.Code != http.StatusForbidden) {
 						t.Fatalf("HTTP %d %q, want allowed=%t (effective storage class %q)", rec.Code, rec.Body.String(), allowed, tc.effective)
 					}
 					if !allowed {

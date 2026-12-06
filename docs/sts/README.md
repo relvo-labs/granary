@@ -33,6 +33,12 @@ The id_token received is a signed JSON Web Token (JWT). Use a JWT decoder to dec
 |:----------:|:-------------------------------------------------:|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------:|
 | policy     | _string_ or _[]string_ or _comma_separated_value_ | Canned policy name to be applied for STS credentials. (Mandatory) - This can be configured to any desired value such as `roles` or `groups` by setting the environment variable `MINIO_IDENTITY_OPENID_CLAIM_NAME` |
 
+## Issuer validation / upgrade note
+
+Granary, the unofficial MinIO fork, requires a nonempty token `iss` exactly matching the selected discovery document's `issuer` in both single-provider and multiple-provider deployments (CVE-2026-55802 / MSA-2026-003). Before upgrading, follow the [issuer checks and provider-specific migration notes](web-identity.md#issuer-validation--upgrade-note); there is no expected-issuer override or single-provider exemption.
+
+The localhost Keycloak URLs below are local examples. For separate internal and external hostnames, pin the external issuer URL and use its discovery endpoint from both the server and clients; compare discovery `issuer` and token `iss` before upgrading.
+
 ## Get started
 
 In this document we will explain in detail on how to configure all the prerequisites.

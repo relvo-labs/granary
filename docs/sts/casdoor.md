@@ -2,6 +2,12 @@
 
 Casdoor is a UI-first centralized authentication / Single-Sign-On (SSO) platform supporting OAuth 2.0, OIDC and SAML, integrated with Casbin RBAC and ABAC permission management. This document covers configuring Casdoor identity provider support with MinIO.
 
+## Issuer validation / upgrade note
+
+Granary, the unofficial MinIO fork, requires a nonempty token `iss` exactly matching the selected discovery document's `issuer` in both single-provider and multiple-provider deployments (CVE-2026-55802 / MSA-2026-003). Before upgrading, follow the [issuer checks and provider-specific migration notes](web-identity.md#issuer-validation--upgrade-note); there is no expected-issuer override or single-provider exemption.
+
+When replacing `CASDOOR_ENDPOINT` below, check the issuer advertised through the server's discovery URL against a token obtained through the client-facing URL.
+
 ## Prerequisites
 
 Configure and install casdoor server by following [Casdoor Server Installation](https://casdoor.org/docs/basic/server-installation).

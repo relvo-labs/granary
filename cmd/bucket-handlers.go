@@ -50,6 +50,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/minio/pkg/v3/sync/errgroup"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	sse "github.com/relvo-labs/granary/internal/bucket/encryption"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
@@ -1231,29 +1232,50 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if len(fanOutEntries) > 0 {
 		// Fan-out capability does not replace permission to write each object.
 		actions = []policy.Action{policy.PutObjectFanOutAction, policy.PutObjectAction}
+	} else if strings.Join(formValues.Values(xhttp.AmzBucketReplicationStatus), ",") == replication.Replica.String() {
+		// Form fields become the object's metadata, joined as below by
+		// extractMetadataFromMime. Recording a replica requires
+		// s3:ReplicateObject, as for PutObject (CVE-2026-55800, #138).
+		actions = append(actions, policy.ReplicateObjectAction)
 	}
-	for _, target := range authTargets {
+	for i, target := range authTargets {
 		authReq := r.Clone(r.Context())
+		var entryMetadata map[string]string
+		var lockHeaders http.Header
 		// The written storage class comes from the form (extractMetadataFromMime
-		// below) or, for fan-out, from each entry's metadata; never from the
-		// HTTP header or URL query.
+		// below) or, for fan-out, from the entry metadata fanOutEntryMetadata
+		// returns and the write stores; never from the HTTP header or URL query.
 		var storageClass []string
 		if len(fanOutEntries) > 0 {
-			if class, ok := target.UserMetadata[xhttp.AmzStorageClass]; ok {
+			var code APIErrorCode
+			entryMetadata, lockHeaders, code = fanOutEntryMetadata(ctx, target.UserMetadata)
+			if code != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+			if class, ok := entryMetadata[xhttp.AmzStorageClass]; ok {
 				storageClass = []string{class}
 			}
-		} else if class, ok := mimeStorageClass(formValues); ok {
-			storageClass = []string{class}
-		}
-		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
-		if len(fanOutEntries) > 0 {
+			// Only entry fields control the lock state being authorized. Outer
+			// HTTP headers must not supply conditions for different lock values.
+			for key := range authReq.Header {
+				if stringsHasPrefixFold(key, "X-Amz-Object-Lock-") {
+					delete(authReq.Header, key)
+				}
+			}
+			for key, values := range lockHeaders {
+				authReq.Header[key] = values
+			}
 			requestTags, parseErr := tags.NewTags(target.UserTags, true)
 			if parseErr != nil {
 				writeErrorResponse(ctx, w, toAPIError(ctx, parseErr), r.URL)
 				return
 			}
 			setRequestObjectTags(authReq, requestTags.String())
+		} else if class, ok := mimeStorageClass(formValues); ok {
+			storageClass = []string{class}
 		}
+		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
 		conditionValues := getConditionValues(authReq, "", cred)
 		if len(fanOutEntries) > 0 {
@@ -1290,6 +1312,39 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 			return
+		}
+		if len(fanOutEntries) > 0 {
+			retPerms, holdPerms := ErrNone, ErrNone
+			if objectlock.IsObjectLockRetentionRequested(lockHeaders) {
+				args.Action = policy.PutObjectRetentionAction
+				if !globalIAMSys.IsAllowed(args) {
+					retPerms = ErrAccessDenied
+				}
+			}
+			if objectlock.IsObjectLockLegalHoldRequested(lockHeaders) {
+				args.Action = policy.PutObjectLegalHoldAction
+				if !globalIAMSys.IsAllowed(args) {
+					holdPerms = ErrAccessDenied
+				}
+			}
+			// A fan-out PUT creates a new version; it never targets a retained
+			// version or inherits replication headers from the outer request.
+			lockReq := authReq.Clone(r.Context())
+			lockReq.Header = lockHeaders
+			lockReq.Form = nil
+			mode, date, hold, code := checkPutObjectLockAllowed(ctx, lockReq, bucket, target.Key, objectAPI.GetObjectInfo, retPerms, holdPerms)
+			if code != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+			if mode.Valid() {
+				entryMetadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(mode)
+				entryMetadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(date.UTC())
+			}
+			if hold.Status.Valid() {
+				entryMetadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(hold.Status)
+			}
+			fanOutEntries[i].UserMetadata = entryMetadata
 		}
 	}
 
