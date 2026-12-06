@@ -1042,9 +1042,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 				// while the array contains values
 				for dec.More() {
-					var m minio.PutObjectFanOutEntry
-					if err := dec.Decode(&m); err != nil {
+					m, err := decodeStorageClassFanOutEntry(dec)
+					if err != nil {
 						part.Close()
+						if errors.Is(err, errInvalidStorageClass) {
+							writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+							return
+						}
 						apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 						apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
 						writeErrorResponse(ctx, w, apiErr, r.URL)
@@ -1170,6 +1174,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 	}
 
+	if _, err := validatedStorageClass(r.Header, r.URL.Query(), formValues); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	// Verify policy signature.
 	cred, errCode := doesPolicySignatureMatch(formValues)
 	if errCode != ErrNone {
@@ -1265,6 +1274,15 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return
 			}
 			setRequestObjectTags(authReq, requestTags.String())
+		}
+		// Authorize the class this destination stores, using a clone so that
+		// HTTP and query metadata cannot substitute for form or entry values.
+		class, present := formValues[http.CanonicalHeaderKey(xhttp.AmzStorageClass)]
+		if len(fanOutEntries) > 0 {
+			value, ok := entryMetadata[xhttp.AmzStorageClass]
+			authReq = storageClassAuthRequest(authReq, value, ok)
+		} else {
+			authReq = storageClassAuthRequest(authReq, formValues.Get(xhttp.AmzStorageClass), present && len(class) > 0)
 		}
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
 		conditionValues := getConditionValues(authReq, "", cred)

@@ -1201,6 +1201,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -1269,12 +1275,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Validate storage class metadata if present
 	dstSc := r.Header.Get(xhttp.AmzStorageClass)
-	if dstSc != "" && !storageclass.IsValid(dstSc) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-		return
-	}
 
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(dstBucket)
@@ -1902,12 +1903,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Validate storage class metadata if present
-	if sc := r.Header.Get(xhttp.AmzStorageClass); sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
 	}
 
 	clientETag, err := etag.FromContentMD5(r.Header)
@@ -2326,14 +2325,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Validate storage class metadata if present
-	sc := r.Header.Get(xhttp.AmzStorageClass)
-	if sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
 	}
+	sc := r.Header.Get(xhttp.AmzStorageClass)
+	requestedClass, hasRequestedClass := sc, len(r.Header.Values(xhttp.AmzStorageClass)) > 0
 
 	clientETag, err := etag.FromContentMD5(r.Header)
 	if err != nil {
@@ -2385,7 +2383,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.prefixAll = trimLeadingSlash(pathJoin(opts.prefixAll, slashSeparator))
 	}
 	// Check if put is allow for specified prefix.
-	if s3Err = isPutActionAllowed(ctx, rAuthType, bucket, opts.prefixAll, r, policy.PutObjectAction); s3Err != ErrNone {
+	prefixAuthReq := storageClassAuthRequest(r, requestedClass, hasRequestedClass)
+	if s3Err = isPutActionAllowed(ctx, rAuthType, bucket, opts.prefixAll, prefixAuthReq, policy.PutObjectAction); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
@@ -2455,11 +2454,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		sc = storageclass.STANDARD
 	}
 
+	var invalidStorageClass atomic.Bool
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		size := info.Size()
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc, // save same storage-class as incoming stream.
 		}
+
+		entryClass, entryHasClass := requestedClass, hasRequestedClass
 
 		actualSize := size
 		var idxCb func() []byte
@@ -2504,20 +2506,31 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 				}
 				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
 					k = after
-					hdrs.Set(k, v)
+					if strings.EqualFold(k, xhttp.AmzStorageClass) {
+						hdrs.Add(k, v)
+					} else {
+						hdrs.Set(k, v)
+					}
 				}
+			}
+			if _, err := validatedStorageClass(hdrs); err != nil {
+				invalidStorageClass.Store(true)
+				return err
 			}
 			m, err := extractMetadata(ctx, textproto.MIMEHeader(hdrs))
 			if err != nil {
 				return err
 			}
 			maps.Copy(metadata, m)
+			if class, ok := m[xhttp.AmzStorageClass]; ok {
+				entryClass, entryHasClass = class, true
+			}
 		} else {
 			versionID = r.Form.Get(xhttp.VersionID)
 			hdrs = r.Header
 		}
 
-		authReq := r.Clone(r.Context())
+		authReq := storageClassAuthRequest(r, entryClass, entryHasClass)
 		setExistingObjectTagsForVersion(authReq, "", versionID)
 		existing, tagErr := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
 		if tagErr == nil {
@@ -2655,7 +2668,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return nil
 	}
 
-	if err = untar(ctx, hreader, putObjectTar, opts); err != nil {
+	err = untar(ctx, hreader, putObjectTar, opts)
+	// Ignore-errors applies to ordinary extraction failures, never to invalid
+	// storage classes. Small entries can be processed concurrently by untar.
+	if invalidStorageClass.Load() {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+	if err != nil {
 		apiErr := errorCodes.ToAPIErr(s3Err)
 		// If not set, convert or use BadRequest
 		if s3Err == ErrNone {
