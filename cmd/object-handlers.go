@@ -2495,11 +2495,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			hdrs = r.Header
 		}
 
-		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata)
-		if err != nil {
-			return err
-		}
-
 		authReq := r.Clone(r.Context())
 		setExistingObjectTagsForVersion(authReq, "", versionID)
 		existing, tagErr := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
@@ -2521,6 +2516,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tagErr != nil && !isErrObjectNotFound(tagErr) && !isErrVersionNotFound(tagErr) &&
 			(!existing.DeleteMarker || !isErrMethodNotAllowed(tagErr)) {
 			return tagErr
+		}
+		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata, isAuthorizedReplicationRequest(ctx, authReq, bucket, object))
+		if err != nil {
+			return err
 		}
 		retPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectRetentionAction)
 		holdPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectLegalHoldAction)

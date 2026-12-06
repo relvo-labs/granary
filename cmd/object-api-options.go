@@ -319,10 +319,10 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 
 // get ObjectOptions for PUT calls from encryption headers and metadata
 func putOptsFromReq(ctx context.Context, r *http.Request, bucket, object string, metadata map[string]string) (opts ObjectOptions, err error) {
-	return putOpts(ctx, bucket, object, r.Form.Get(xhttp.VersionID), r.Header, metadata)
+	return putOpts(ctx, bucket, object, r.Form.Get(xhttp.VersionID), r.Header, metadata, isAuthorizedReplicationRequest(ctx, r, bucket, object))
 }
 
-func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, metadata map[string]string) (opts ObjectOptions, err error) {
+func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, metadata map[string]string, authorizedReplication bool) (opts ObjectOptions, err error) {
 	versioned := globalBucketVersioningSys.PrefixEnabled(bucket, object)
 	versionSuspended := globalBucketVersioningSys.PrefixSuspended(bucket, object)
 
@@ -344,7 +344,7 @@ func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, 
 			}
 		}
 	}
-	opts, err = putOptsFromHeaders(ctx, hdrs, metadata)
+	opts, err = putOptsFromHeaders(ctx, hdrs, metadata, authorizedReplication)
 	if err != nil {
 		return opts, InvalidArgument{
 			Bucket: bucket,
@@ -365,8 +365,15 @@ func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, 
 	return opts, nil
 }
 
-func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[string]string) (opts ObjectOptions, err error) {
-	mtimeStr := strings.TrimSpace(hdr.Get(xhttp.MinIOSourceMTime))
+func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[string]string, authorizedReplication bool) (opts ObjectOptions, err error) {
+	// Source identity and metadata timestamps are replication-only inputs.
+	// Ignore them before parsing unless the request passed ReplicateObject
+	// authorization; the source replication header alone is not sufficient.
+	sourceHeaders := hdr
+	if !authorizedReplication {
+		sourceHeaders = nil
+	}
+	mtimeStr := strings.TrimSpace(sourceHeaders.Get(xhttp.MinIOSourceMTime))
 	var mtime time.Time
 	if mtimeStr != "" {
 		mtime, err = time.Parse(time.RFC3339Nano, mtimeStr)
@@ -374,7 +381,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 			return opts, fmt.Errorf("Unable to parse %s, failed with %w", xhttp.MinIOSourceMTime, err)
 		}
 	}
-	retaintimeStr := strings.TrimSpace(hdr.Get(xhttp.MinIOSourceObjectRetentionTimestamp))
+	retaintimeStr := strings.TrimSpace(sourceHeaders.Get(xhttp.MinIOSourceObjectRetentionTimestamp))
 	var retaintimestmp time.Time
 	if retaintimeStr != "" {
 		retaintimestmp, err = time.Parse(time.RFC3339, retaintimeStr)
@@ -383,7 +390,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 		}
 	}
 
-	lholdtimeStr := strings.TrimSpace(hdr.Get(xhttp.MinIOSourceObjectLegalHoldTimestamp))
+	lholdtimeStr := strings.TrimSpace(sourceHeaders.Get(xhttp.MinIOSourceObjectLegalHoldTimestamp))
 	var lholdtimestmp time.Time
 	if lholdtimeStr != "" {
 		lholdtimestmp, err = time.Parse(time.RFC3339, lholdtimeStr)
@@ -391,7 +398,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 			return opts, fmt.Errorf("Unable to parse %s, failed with %w", xhttp.MinIOSourceObjectLegalHoldTimestamp, err)
 		}
 	}
-	tagtimeStr := strings.TrimSpace(hdr.Get(xhttp.MinIOSourceTaggingTimestamp))
+	tagtimeStr := strings.TrimSpace(sourceHeaders.Get(xhttp.MinIOSourceTaggingTimestamp))
 	var taggingtimestmp time.Time
 	if tagtimeStr != "" {
 		taggingtimestmp, err = time.Parse(time.RFC3339, tagtimeStr)
@@ -404,7 +411,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 		metadata = make(map[string]string)
 	}
 
-	etag := strings.TrimSpace(hdr.Get(xhttp.MinIOSourceETag))
+	etag := strings.TrimSpace(sourceHeaders.Get(xhttp.MinIOSourceETag))
 	if crypto.S3KMS.IsRequested(hdr) {
 		keyID, context, err := crypto.S3KMS.ParseHTTP(hdr)
 		if err != nil {
@@ -456,7 +463,11 @@ func copySrcOpts(ctx context.Context, r *http.Request, bucket, object string) (O
 
 // get ObjectOptions for CompleteMultipart calls
 func completeMultipartOpts(ctx context.Context, r *http.Request, bucket, object string) (opts ObjectOptions, err error) {
-	mtimeStr := strings.TrimSpace(r.Header.Get(xhttp.MinIOSourceMTime))
+	authorizedReplication := isAuthorizedReplicationRequest(ctx, r, bucket, object)
+	var mtimeStr string
+	if authorizedReplication {
+		mtimeStr = strings.TrimSpace(r.Header.Get(xhttp.MinIOSourceMTime))
+	}
 	var mtime time.Time
 	if mtimeStr != "" {
 		mtime, err = time.Parse(time.RFC3339Nano, mtimeStr)
@@ -489,7 +500,7 @@ func completeMultipartOpts(ctx context.Context, r *http.Request, bucket, object 
 		opts.ReplicationRequest = true
 		// The replicated size and SSE-C checksum become internal metadata,
 		// so only an authorized replication request may supply them.
-		if isAuthorizedReplicationRequest(ctx, r, bucket, object) {
+		if authorizedReplication {
 			opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] = r.Header.Get(xhttp.MinIOReplicationActualObjectSize)
 			if r.Header.Get(ReplicationSsecChecksumHeader) != "" {
 				opts.UserDefined[ReplicationSsecChecksumHeader] = r.Header.Get(ReplicationSsecChecksumHeader)
