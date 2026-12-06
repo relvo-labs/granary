@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -48,11 +49,36 @@ func validateRequestStorageClass(r *http.Request) error {
 	return err
 }
 
+type storageClassConditionKey struct{}
+
+type effectiveStorageClassCondition struct {
+	class   string
+	present bool
+}
+
+// applyEffectiveStorageClassCondition runs after request inputs have been
+// imported. getRequestAuthType can reparse the signed URL into Form, so clearing
+// Header/Form alone cannot exclude query metadata that this entry does not use.
+func applyEffectiveStorageClassCondition(r *http.Request, values map[string][]string) {
+	effective, ok := r.Context().Value(storageClassConditionKey{}).(effectiveStorageClassCondition)
+	if !ok {
+		return
+	}
+	for key := range values {
+		if strings.EqualFold(key, xhttp.AmzStorageClass) {
+			delete(values, key)
+		}
+	}
+	if effective.present {
+		values[xhttp.AmzStorageClass] = []string{effective.class}
+	}
+}
+
 // storageClassAuthRequest exposes an entry's effective class to authorization
 // without changing the original signed HTTP request. POST and Extract can take
 // metadata from a different source than their outer headers and query.
 func storageClassAuthRequest(r *http.Request, class string, present bool) *http.Request {
-	authReq := r.Clone(r.Context())
+	authReq := r.Clone(context.WithValue(r.Context(), storageClassConditionKey{}, effectiveStorageClassCondition{class, present}))
 	authReq.Form = maps.Clone(r.Form)
 	for key := range authReq.Header {
 		if strings.EqualFold(key, xhttp.AmzStorageClass) {

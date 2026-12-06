@@ -2500,13 +2500,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
 			versionID = tarHdrs.PAXRecords["minio.versionId"]
 			hdrs = make(http.Header)
-			// archive/tar parses PAX records into a map: identical keys within one
-			// header use the last value. Those duplicates are already collapsed here
-			// and do not cause a 400 solely for repetition (owner-accepted #147
-			// limitation). We validate and write the surviving value and pass that
-			// same value to policy conditions below, so this does not bypass
-			// authorization. Distinct storage-class keys, including case aliases,
-			// survive in the map; Add preserves them for rejection as multiple values.
+			// archive/tar collapses identical PAX keys within one header to the last
+			// value, and consecutive extended headers replace the earlier PAX map.
+			// Records lost before this map is returned do not cause a 400 solely
+			// for repetition (owner-accepted #147 exception b; no raw PAX scanner).
+			// We validate and write the surviving value and pass that same value
+			// to policy conditions, so this does not bypass authorization. Only
+			// distinct storage-class keys within the surviving map, including case
+			// aliases, can be preserved by Add for multi-value rejection here.
 			for k, v := range tarHdrs.PAXRecords {
 				if k == "minio.versionId" {
 					continue
@@ -2520,7 +2521,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 					}
 				}
 			}
-			if _, err := validatedStorageClass(hdrs); err != nil {
+			// Outer headers and PAX are sources for the same entry. Even empty
+			// or identical values in both sources are multiple values, not overrides.
+			if _, err := validatedStorageClass(r.Header, hdrs); err != nil {
 				invalidStorageClass.Store(true)
 				return err
 			}

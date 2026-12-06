@@ -349,6 +349,7 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		}
 	}
 
+	applyEffectiveStorageClassCondition(r, args)
 	return args
 }
 

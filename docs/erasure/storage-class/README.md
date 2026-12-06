@@ -15,12 +15,16 @@ saving the object in specific number of data and parity drives.
 
 Granary, an unofficial fork derived from MinIO, rejects ambiguous or invalid storage-class values with HTTP 400
 `InvalidStorageClass` before writing the affected object (#147). Snowball auto-extract has one owner-accepted limitation:
-Go's `archive/tar` parses PAX records into a map, so identical keys such as `minio.metadata.X-Amz-Storage-Class`
-repeated within the same PAX header use the last value. Repetition alone does not cause a 400 in this case; the
-surviving value must still be valid (or empty for the default). The written storage class and the policy condition
-value are the same surviving value, so this does not bypass authorization. Distinct entry metadata keys that map to
-storage class, including case aliases, remain subject to multi-value rejection. Granary does not scan raw PAX records
-to detect identical keys before the standard library merges them.
+Go's `archive/tar` parses PAX records into a map. Identical keys such as `minio.metadata.X-Amz-Storage-Class`
+repeated within one header use the last value; consecutive PAX extended headers replace the earlier header's entire
+map with the later one. Records merged or replaced before Granary receives that map do not cause a 400 solely for
+repetition. The surviving value must still be valid (or empty for the default). The written storage class and policy
+condition value use the same surviving value, so this does not bypass authorization. Multiple storage-class keys,
+including case aliases, are rejected when they coexist within the surviving PAX map. An outer storage-class header
+and an entry's PAX storage-class value also count as multiple values and return 400, even if identical or empty.
+Granary does not scan raw PAX records before standard-library parsing. POST and Extract query parameters do not
+select the stored class and cannot supply its policy condition; only the effective form/entry or Extract outer-header
+value does. PUT and multipart initialization continue to support valid query metadata.
 
 ## Storage usage
 
