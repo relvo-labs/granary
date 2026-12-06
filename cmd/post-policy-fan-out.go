@@ -21,6 +21,9 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"net/http"
+	"net/textproto"
+	"strings"
 	"sync"
 
 	"github.com/minio/minio-go/v7"
@@ -38,6 +41,37 @@ type fanOutOptions struct {
 	KmsCtx   kms.Context
 	Checksum *hash.Checksum
 	MD5Hex   string
+}
+
+// fanOutEntryMetadata separates writable metadata from Object Lock inputs. The
+// latter must be validated and authorized before any destination is written.
+func fanOutEntryMetadata(ctx context.Context, metadata map[string]string) (map[string]string, http.Header, APIErrorCode) {
+	headers := make(textproto.MIMEHeader, len(metadata))
+	lockHeaders := make(http.Header)
+	for key, value := range metadata {
+		// Fan-out is not a replication transport. Reject internal state even
+		// when a key is one of the SSE replication aliases.
+		if stringsHasPrefixFold(key, ReservedMetadataPrefix) ||
+			stringsHasPrefixFold(key, "X-Minio-Replication-") ||
+			strings.EqualFold(key, xhttp.MinIOSourceReplicationRequest) ||
+			strings.EqualFold(key, xhttp.AmzBucketReplicationStatus) {
+			return nil, nil, ErrInvalidArgument
+		}
+		canonical := http.CanonicalHeaderKey(key)
+		switch canonical {
+		case xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate, xhttp.AmzObjectLockLegalHold:
+			if _, exists := lockHeaders[canonical]; exists {
+				return nil, nil, ErrInvalidArgument
+			}
+			lockHeaders.Set(canonical, value)
+		}
+		headers[key] = []string{value}
+	}
+	filtered, err := extractMetadata(ctx, headers)
+	if err != nil {
+		return nil, nil, toAPIErrorCode(ctx, err)
+	}
+	return filtered, lockHeaders, ErrNone
 }
 
 // fanOutPutObject takes an input source reader and fans out multiple PUT operations
