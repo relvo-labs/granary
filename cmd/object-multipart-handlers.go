@@ -42,7 +42,6 @@ import (
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/config/dns"
-	"github.com/relvo-labs/granary/internal/config/storageclass"
 	"github.com/relvo-labs/granary/internal/crypto"
 	"github.com/relvo-labs/granary/internal/etag"
 	"github.com/relvo-labs/granary/internal/event"
@@ -80,6 +79,12 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		return
 	}
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -95,14 +100,6 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
 		AutoEncrypt: globalAutoEncryption,
 	})
-
-	// Validate storage class metadata if present
-	if sc := r.Header.Get(xhttp.AmzStorageClass); sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
-	}
 
 	// Extract metadata that needs to be saved.
 	metadata, err := extractMetadataFromReq(ctx, r)

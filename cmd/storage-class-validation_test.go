@@ -1,0 +1,771 @@
+// Copyright (c) 2026 Granary contributors.
+//
+// This file is part of Granary, an unofficial fork derived from MinIO.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package cmd
+
+import (
+	"archive/tar"
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
+
+	"github.com/relvo-labs/granary/internal/auth"
+	xhttp "github.com/relvo-labs/granary/internal/http"
+	xioutil "github.com/relvo-labs/granary/internal/ioutil"
+)
+
+func storageClassRequest(t *testing.T, router http.Handler, method, target string, body []byte, headers http.Header, cred auth.Credentials) *httptest.ResponseRecorder {
+	t.Helper()
+	req, err := newTestRequest(method, target, int64(len(body)), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, values := range headers {
+		req.Header[http.CanonicalHeaderKey(key)] = values
+	}
+	if cred.AccessKey != "" {
+		if err = signRequestV4(req, cred.AccessKey, cred.SecretKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func storageClassArchive(t *testing.T, metadata map[string]string, sizes ...int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	size := 4
+	if len(sizes) > 0 {
+		size = sizes[0]
+	}
+	pax := make(map[string]string)
+	for key, value := range metadata {
+		pax["minio.metadata."+key] = value
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "entry", Mode: 0o600, Size: int64(size), PAXRecords: pax}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(bytes.Repeat([]byte("d"), size)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func assertStorageClassResponse(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Errorf("HTTP %d, want %d: %s", rec.Code, want, rec.Body.String())
+	}
+	if want == http.StatusBadRequest || want == http.StatusForbidden {
+		code := "InvalidStorageClass"
+		if want == http.StatusForbidden {
+			code = "AccessDenied"
+		}
+		var response APIErrorResponse
+		if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Code != code {
+			t.Errorf("want %s, got %s", code, rec.Body.String())
+		}
+	}
+}
+
+func TestStorageClassWriteValidation(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		if _, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name, query string
+			values      []string
+			valid       bool
+		}{
+			{name: "repeated-header", values: []string{"STANDARD", "REDUCED_REDUNDANCY"}},
+			{name: "repeated-identical", values: []string{"STANDARD", "STANDARD"}},
+			{name: "repeated-empty", values: []string{"", ""}},
+			{name: "comma-header", values: []string{"STANDARD,REDUCED_REDUNDANCY"}},
+			{name: "invalid-header", values: []string{"GLACIER"}},
+			{name: "space-header", values: []string{" REDUCED_REDUNDANCY"}},
+			{name: "lower-value", values: []string{"standard"}},
+			{name: "invalid-query", query: "X-Amz-Storage-Class=GLACIER"},
+			{name: "encoded-space-query", query: "X-Amz-Storage-Class=%20REDUCED_REDUNDANCY"},
+			{name: "trailing-space-query", query: "X-Amz-Storage-Class=REDUCED_REDUNDANCY%20"},
+			{name: "duplicate-query", query: "X-Amz-Storage-Class=STANDARD&X-Amz-Storage-Class=STANDARD"},
+			{name: "alias-query", query: "X-Amz-Storage-Class=STANDARD&x-amz-storage-class=REDUCED_REDUNDANCY"},
+			{name: "encoded-alias-query", query: "X-Amz-Storage-Class=STANDARD&%58-Amz-Storage-Class=STANDARD"},
+			{name: "comma-query", query: "X-Amz-Storage-Class=STANDARD%2CREDUCED_REDUNDANCY"},
+			{name: "header-and-query", values: []string{"STANDARD"}, query: "X-Amz-Storage-Class=STANDARD"},
+			{name: "standard", values: []string{"STANDARD"}, valid: true},
+			{name: "rrs", values: []string{"REDUCED_REDUNDANCY"}, valid: true},
+			{name: "empty", values: []string{""}, valid: true},
+			{name: "default", valid: true},
+			{name: "query-rrs", query: "X-Amz-Storage-Class=REDUCED_REDUNDANCY", valid: true},
+			{name: "query-lower-key", query: "x-amz-storage-class=REDUCED_REDUNDANCY", valid: true},
+		}
+		for _, path := range []string{"put", "multipart", "copy", "copy-replace", "extract"} {
+			for i, tc := range cases {
+				t.Run(instance+"/"+path+"/"+tc.name, func(t *testing.T) {
+					key := fmt.Sprintf("sc-%s-%d", path, i)
+					target, method, body := "/"+bucket+"/"+key, http.MethodPut, []byte("data")
+					headers := make(http.Header)
+					if tc.values != nil {
+						headers[xhttp.AmzStorageClass] = tc.values
+					}
+					query := tc.query
+					want := http.StatusOK
+					switch path {
+					case "multipart":
+						method = http.MethodPost
+						query += "&uploads="
+					case "copy", "copy-replace":
+						headers.Set(xhttp.AmzCopySource, "/"+bucket+"/source")
+						if path == "copy-replace" {
+							headers.Set(xhttp.AmzMetadataDirective, "REPLACE")
+						}
+					case "extract":
+						headers.Set(xhttp.AmzSnowballExtract, "true")
+						headers.Set(xhttp.MinIOSnowballPrefix, key)
+						body = storageClassArchive(t, nil)
+					}
+					if query != "" {
+						target += "?" + query
+					}
+					if !tc.valid {
+						want = http.StatusBadRequest
+					}
+					rec := storageClassRequest(t, router, method, target, body, headers, cred)
+					assertStorageClassResponse(t, rec, want)
+					if path == "extract" {
+						key += "/entry"
+					}
+					if path == "multipart" {
+						uploads, err := obj.ListMultipartUploads(t.Context(), bucket, key, "", "", "", 100)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !tc.valid && len(uploads.Uploads) != 0 {
+							t.Error("rejected request created multipart upload")
+						}
+						if tc.valid && len(uploads.Uploads) != 1 {
+							t.Error("valid multipart upload missing")
+						}
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+					if !tc.valid || path == "multipart" {
+						if !isErrObjectNotFound(err) {
+							t.Errorf("unexpected object, err=%v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Extract historically ignores query metadata; preserve its default class.
+					queryApplies := path != "extract" && (path != "copy" || tc.name == "query-lower-key")
+					rrs := (len(tc.values) == 1 && tc.values[0] == "REDUCED_REDUNDANCY") || (queryApplies && strings.Contains(tc.query, "REDUCED_REDUNDANCY"))
+					if rrs && info.StorageClass != "REDUCED_REDUNDANCY" {
+						t.Errorf("stored class %q, want RRS", info.StorageClass)
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassExtractPAXValidation(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		for _, size := range []int{4, xioutil.MediumBlock + 1} {
+			for i, tc := range []struct {
+				name     string
+				metadata map[string]string
+				valid    bool
+				ignore   bool
+			}{
+				{"aliases", map[string]string{"X-Amz-Storage-Class": "STANDARD", "x-amz-storage-class": "REDUCED_REDUNDANCY"}, false, false},
+				{"comma", map[string]string{"X-Amz-Storage-Class": "STANDARD,STANDARD"}, false, false},
+				{"invalid", map[string]string{"X-Amz-Storage-Class": "GLACIER"}, false, false},
+				{"whitespace", map[string]string{"X-Amz-Storage-Class": " REDUCED_REDUNDANCY"}, false, false},
+				{"standard", map[string]string{"X-Amz-Storage-Class": "STANDARD"}, false, false},
+				{"rrs", map[string]string{"x-amz-storage-class": "REDUCED_REDUNDANCY"}, false, false},
+				{"empty", map[string]string{"X-Amz-Storage-Class": ""}, false, false},
+				{"whitespace-ignore-errors", map[string]string{"X-Amz-Storage-Class": " REDUCED_REDUNDANCY"}, false, true},
+				{"rrs-ignore-errors", map[string]string{"X-Amz-Storage-Class": "REDUCED_REDUNDANCY"}, false, true},
+			} {
+				t.Run(fmt.Sprintf("%s/%d/%s", instance, size, tc.name), func(t *testing.T) {
+					prefix := fmt.Sprintf("pax-sc-%d-%d", size, i)
+					headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}, xhttp.AmzStorageClass: {"STANDARD"}}
+					if tc.ignore {
+						headers.Set(xhttp.MinIOSnowballIgnoreErrors, "true")
+					}
+					want := http.StatusBadRequest
+					if tc.valid {
+						want = http.StatusOK
+					}
+					rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+prefix, storageClassArchive(t, tc.metadata, size), headers, cred)
+					assertStorageClassResponse(t, rec, want)
+					info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/entry", ObjectOptions{})
+					if !tc.valid {
+						if !isErrObjectNotFound(err) {
+							t.Errorf("invalid PAX wrote object: %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.HasPrefix(tc.name, "rrs") && info.StorageClass != "REDUCED_REDUNDANCY" {
+						t.Errorf("lost PAX class %q", info.StorageClass)
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassPostValidation(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		for _, fanout := range []bool{false, true} {
+			for i, tc := range []struct {
+				name, raw string
+				values    []string
+				valid     bool
+			}{
+				{name: "aliases", values: []string{"STANDARD", "REDUCED_REDUNDANCY"}, raw: `"X-Amz-Storage-Class":"STANDARD","x-amz-storage-class":"REDUCED_REDUNDANCY"`},
+				{name: "duplicate", values: []string{"STANDARD", "STANDARD"}, raw: `"X-Amz-Storage-Class":"STANDARD","X-Amz-Storage-Class":"STANDARD"`},
+				{name: "comma", values: []string{"STANDARD,STANDARD"}, raw: `"X-Amz-Storage-Class":"STANDARD,STANDARD"`},
+				{name: "invalid", values: []string{"GLACIER"}, raw: `"X-Amz-Storage-Class":"GLACIER"`},
+				{name: "whitespace", values: []string{" REDUCED_REDUNDANCY"}, raw: `"X-Amz-Storage-Class":" REDUCED_REDUNDANCY"`},
+				{name: "standard", values: []string{"STANDARD"}, raw: `"X-Amz-Storage-Class":"STANDARD"`, valid: true},
+				{name: "rrs", values: []string{"REDUCED_REDUNDANCY"}, raw: `"x-amz-storage-class":"REDUCED_REDUNDANCY"`, valid: true},
+				{name: "empty", values: []string{""}, raw: `"X-Amz-Storage-Class":""`, valid: true},
+			} {
+				t.Run(fmt.Sprintf("%s/fanout=%v/%s", instance, fanout, tc.name), func(t *testing.T) {
+					prefix := fmt.Sprintf("post-sc-%v-%d", fanout, i)
+					keys := []string{prefix + "/upload.txt"}
+					var req *http.Request
+					if fanout {
+						keys = []string{prefix + "/first", prefix + "/last"}
+						list := fmt.Sprintf(`{"key":%q}`+"\n"+`{"key":%q,"metadata":{%s}}`, keys[0], keys[1], tc.raw)
+						req = fanOutAuthRequest(t, bucket, prefix, "v4", cred, []fanOutAuthField{{"x-minio-fanout-list", list}})
+					} else {
+						fields := make([][2]string, 0, len(tc.values))
+						for j, value := range tc.values {
+							name := `name="X-Amz-Storage-Class"`
+							if j == 1 && tc.name == "aliases" {
+								name = `name="x-amz-storage-class"`
+							}
+							fields = append(fields, [2]string{name, value})
+						}
+						req = postReplicaRequest(t, bucket, keys[0], cred, []string{`["starts-with", "$x-amz-storage-class", ""]`}, fields)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					want := http.StatusBadRequest
+					if tc.valid {
+						want = http.StatusNoContent
+						if fanout {
+							want = http.StatusOK
+						}
+					}
+					assertStorageClassResponse(t, rec, want)
+					for _, key := range keys {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if !tc.valid {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("invalid batch wrote %s: %v", key, err)
+							}
+							continue
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if tc.name == "rrs" && key == keys[len(keys)-1] && info.StorageClass != "REDUCED_REDUNDANCY" {
+							t.Errorf("lost POST class %q", info.StorageClass)
+						}
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassPolicyWhitespaceBypass(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::%s/*"},{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, bucket, bucket))
+		for _, principal := range []struct {
+			name string
+			cred auth.Credentials
+		}{{"iam", user}, {"anonymous", auth.AnonymousCredentials}} {
+			for i, query := range []string{"X-Amz-Storage-Class=%20REDUCED_REDUNDANCY", "x-amz-storage-class=REDUCED_REDUNDANCY%20", "X-Amz-Storage-Class=REDUCED_REDUNDANCY", "X-Amz-Storage-Class=STANDARD"} {
+				t.Run(fmt.Sprintf("%s/%s/%d", instance, principal.name, i), func(t *testing.T) {
+					key := fmt.Sprintf("policy-sc-%s-%d", principal.name, i)
+					rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+key+"?"+query, []byte("data"), nil, principal.cred)
+					want := http.StatusBadRequest
+					if i == 2 {
+						want = http.StatusForbidden
+					}
+					if i == 3 {
+						want = http.StatusOK
+					}
+					assertStorageClassResponse(t, rec, want)
+					_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+					if i != 3 && !isErrObjectNotFound(err) {
+						t.Errorf("policy bypass wrote object: %v", err)
+					}
+					if i == 3 && err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassEffectivePolicy(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::%s/*"},{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, bucket, bucket))
+		for _, path := range []string{"pax-iam", "pax-anonymous", "post", "fanout"} {
+			for i, value := range []string{"REDUCED_REDUNDANCY", "STANDARD", " REDUCED_REDUNDANCY"} {
+				t.Run(fmt.Sprintf("%s/%s/%d", instance, path, i), func(t *testing.T) {
+					prefix := fmt.Sprintf("effective-sc-%s-%d", path, i)
+					keys := []string{prefix + "/upload.txt"}
+					var rec *httptest.ResponseRecorder
+					switch path {
+					case "post":
+						req := postReplicaRequest(t, bucket, keys[0], user, []string{`["starts-with", "$x-amz-storage-class", ""]`}, [][2]string{{`name="x-amz-storage-class"`, value}})
+						rec = httptest.NewRecorder()
+						router.ServeHTTP(rec, req)
+					case "fanout":
+						keys = []string{prefix + "/first", prefix + "/last"}
+						list := fmt.Sprintf(`{"key":%q}`+"\n"+`{"key":%q,"metadata":{"x-amz-storage-class":%q}}`, keys[0], keys[1], value)
+						req := fanOutAuthRequest(t, bucket, prefix, "v4", user, []fanOutAuthField{{"x-minio-fanout-list", list}})
+						rec = httptest.NewRecorder()
+						router.ServeHTTP(rec, req)
+					default:
+						keys = []string{prefix + "/entry"}
+						cred := user
+						if path == "pax-anonymous" {
+							cred = auth.AnonymousCredentials
+						}
+						headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
+						rec = storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+prefix, storageClassArchive(t, map[string]string{xhttp.AmzStorageClass: value}), headers, cred)
+					}
+					want := http.StatusForbidden
+					if i == 1 {
+						want = http.StatusOK
+						if path == "post" {
+							want = http.StatusNoContent
+						}
+					}
+					if i == 2 {
+						want = http.StatusBadRequest
+					}
+					assertStorageClassResponse(t, rec, want)
+					for _, key := range keys {
+						_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if i != 1 && !isErrObjectNotFound(err) {
+							t.Errorf("policy bypass wrote %s: %v", key, err)
+						}
+						if i == 1 && err != nil {
+							t.Fatal(err)
+						}
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassReplicationCompatibility(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		cred := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:GetObject", "s3:ReplicateObject")
+		if _, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"put", "multipart", "copy", "extract"} {
+			for i, value := range []string{"", "STANDARD", "REDUCED_REDUNDANCY"} {
+				t.Run(fmt.Sprintf("%s/%s/%d", instance, path, i), func(t *testing.T) {
+					key := fmt.Sprintf("replica-sc-%s-%d", path, i)
+					target, method, body := "/"+bucket+"/"+key, http.MethodPut, []byte("data")
+					headers := http.Header{xhttp.AmzStorageClass: {value}, xhttp.AmzBucketReplicationStatus: {"REPLICA"}, xhttp.MinIOSourceReplicationRequest: {"true"}}
+					switch path {
+					case "multipart":
+						method = http.MethodPost
+						target += "?uploads="
+					case "copy":
+						headers.Set(xhttp.AmzCopySource, "/"+bucket+"/source")
+					case "extract":
+						headers.Set(xhttp.AmzSnowballExtract, "true")
+						headers.Set(xhttp.MinIOSnowballPrefix, key)
+						body = storageClassArchive(t, nil)
+					}
+					rec := storageClassRequest(t, router, method, target, body, headers, cred)
+					assertStorageClassResponse(t, rec, http.StatusOK)
+					if path == "multipart" {
+						return
+					}
+					if path == "extract" {
+						key += "/entry"
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if string(info.ReplicationStatus) != "REPLICA" {
+						t.Errorf("lost replica status %q", info.ReplicationStatus)
+					}
+					if value == "REDUCED_REDUNDANCY" && info.StorageClass != value {
+						t.Errorf("lost replica class %q", info.StorageClass)
+					}
+				})
+			}
+		}
+	}})
+}
+
+// Build raw PAX records in order: tar.Writer and a metadata map would hide
+// identical keys before they could reach the reader under test.
+func storageClassRawPAXArchive(values ...string) []byte {
+	records := make([][2]string, 0, len(values))
+	for _, value := range values {
+		records = append(records, [2]string{"minio.metadata.X-Amz-Storage-Class", value})
+	}
+	return storageClassRawPAXHeaders(records)
+}
+
+func storageClassRawPAXHeaders(headers ...[][2]string) []byte {
+	var archive bytes.Buffer
+	appendMember := func(name string, kind byte, body []byte) {
+		header := make([]byte, 512)
+		copy(header[:100], name)
+		copy(header[100:108], "0000600\x00")
+		copy(header[108:116], "0000000\x00")
+		copy(header[116:124], "0000000\x00")
+		copy(header[124:136], fmt.Sprintf("%011o\x00", len(body)))
+		copy(header[136:148], "00000000000\x00")
+		copy(header[148:156], "        ")
+		header[156] = kind
+		copy(header[257:263], "ustar\x00")
+		copy(header[263:265], "00")
+		checksum := 0
+		for _, b := range header {
+			checksum += int(b)
+		}
+		copy(header[148:156], fmt.Sprintf("%06o\x00 ", checksum))
+		archive.Write(header)
+		archive.Write(body)
+		archive.Write(make([]byte, (512-len(body)%512)%512))
+	}
+	for _, records := range headers {
+		var pax bytes.Buffer
+		for _, record := range records {
+			payload := record[0] + "=" + record[1] + "\n"
+			length := len(payload) + 2
+			for {
+				encoded := fmt.Sprintf("%d %s", length, payload)
+				if len(encoded) == length {
+					pax.WriteString(encoded)
+					break
+				}
+				length = len(encoded)
+			}
+		}
+		appendMember("pax", tar.TypeXHeader, pax.Bytes())
+	}
+	appendMember("entry", tar.TypeReg, []byte("data"))
+	archive.Write(make([]byte, 1024))
+	return archive.Bytes()
+}
+
+func TestStorageClassExtractPAXLastValueWins(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		for i, values := range [][2]string{{"STANDARD", "REDUCED_REDUNDANCY"}, {"REDUCED_REDUNDANCY", "STANDARD"}} {
+			prefix := fmt.Sprintf("pax-last-%d", i)
+			// These entry-only Denies require the last value and forbid the first.
+			// A 200 therefore proves the policy condition sees the last value alone,
+			// while the stored object below must have that same storage class.
+			resource := fmt.Sprintf("arn:aws:s3:::%s/%s/*/entry", bucket, prefix)
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"},
+{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringNotEquals":{"s3:x-amz-storage-class":%q}}},
+{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":%q}}}`, bucket, resource, values[1], resource, values[0]))
+			for _, principal := range []struct {
+				name string
+				cred auth.Credentials
+			}{{"iam", user}, {"anonymous", auth.AnonymousCredentials}} {
+				t.Run(fmt.Sprintf("%s/%s/%s", instance, principal.name, values[1]), func(t *testing.T) {
+					destination := prefix + "/" + principal.name
+					headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {destination}}
+					rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+destination, storageClassRawPAXArchive(values[0], values[1]), headers, principal.cred)
+					assertStorageClassResponse(t, rec, http.StatusOK)
+					info, err := obj.GetObjectInfo(t.Context(), bucket, destination+"/entry", ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.StorageClass != values[1] {
+						t.Errorf("stored class=%q, want policy-required last value %q", info.StorageClass, values[1])
+					}
+				})
+			}
+		}
+	}})
+}
+
+func TestStorageClassAuthRequestConditions(t *testing.T) {
+	for _, value := range []struct {
+		class   string
+		present bool
+	}{{"", false}, {"", true}, {"STANDARD", true}, {"REDUCED_REDUNDANCY", true}} {
+		t.Run(fmt.Sprintf("%s/present=%v", value.class, value.present), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/bucket/key?X-Amz-Storage-Class=REDUCED_REDUNDANCY&%78-amz-storage-class=STANDARD&keep=signed", nil)
+			req.Header.Set(xhttp.AmzStorageClass, "REDUCED_REDUNDANCY")
+			rawQuery := req.URL.RawQuery
+			authReq := storageClassAuthRequest(req, value.class, value.present)
+			conditions := getConditionValues(authReq, "", auth.AnonymousCredentials)
+			count := 0
+			for key, values := range conditions {
+				if strings.EqualFold(key, xhttp.AmzStorageClass) {
+					count++
+					if !value.present || len(values) != 1 || values[0] != value.class {
+						t.Errorf("untrusted condition %s=%q, want effective %q (present=%v)", key, values, value.class, value.present)
+					}
+				}
+			}
+			want := 0
+			if value.present {
+				want = 1
+			}
+			if count != want {
+				t.Errorf("condition keys=%d, want %d", count, want)
+			}
+			if req.URL.RawQuery != rawQuery || authReq.URL.RawQuery != rawQuery || req.Header.Get(xhttp.AmzStorageClass) != "REDUCED_REDUNDANCY" {
+				t.Error("authorization changed signed request inputs")
+			}
+		})
+	}
+}
+
+func TestStorageClassQueryEffectivePolicy(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		for _, path := range []string{"post", "fanout", "extract", "extract-presigned"} {
+			for _, mode := range []string{"allow-rrs", "deny-rrs"} {
+				for i, tc := range []struct{ name, query, class string }{
+					{"query-only", "X-Amz-Storage-Class=REDUCED_REDUNDANCY", ""},
+					{"query-only-alias", "%78-amz-storage-class=REDUCED_REDUNDANCY", ""},
+					{"opposite-standard", "X-Amz-Storage-Class=REDUCED_REDUNDANCY", "STANDARD"},
+					{"opposite-rrs", "x-amz-storage-class=STANDARD", "REDUCED_REDUNDANCY"},
+				} {
+					t.Run(instance+"/"+path+"/"+mode+"/"+tc.name, func(t *testing.T) {
+						prefix := fmt.Sprintf("query-effective-%s-%s-%d", path, mode, i)
+						key := prefix + "/entry"
+						resource := "arn:aws:s3:::" + bucket + "/" + key
+						actions := `"s3:PutObject"`
+						statement := fmt.Sprintf(`{"Effect":"Allow","Action":%s,"Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, actions, resource)
+						if mode == "deny-rrs" {
+							statement = fmt.Sprintf(`{"Effect":"Allow","Action":%s,"Resource":%q},{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, actions, resource, resource)
+						}
+						if path == "fanout" {
+							// PutObjectFanOut does not support this condition key;
+							// the entry's PutObject permission carries the condition.
+							statement += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObjectFanOut","Resource":%q}`, resource)
+						}
+						if strings.HasPrefix(path, "extract") {
+							// Prefix authorization has no entry metadata yet; only the entry
+							// resource is subject to the storage-class policy under test.
+							statement += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":[%q,%q]}`, "arn:aws:s3:::"+bucket+"/"+prefix, "arn:aws:s3:::"+bucket+"/"+prefix+"/")
+						}
+						setTaggingTestPolicy(t, bucket, user, statement)
+						var req *http.Request
+						wantOK := http.StatusOK
+						switch path {
+						case "post":
+							var fields [][2]string
+							var conditions []string
+							if tc.class != "" {
+								fields = [][2]string{{`name="x-amz-storage-class"`, tc.class}}
+								conditions = []string{`["starts-with", "$x-amz-storage-class", ""]`}
+							}
+							req = postReplicaRequest(t, bucket, key, user, conditions, fields)
+							wantOK = http.StatusNoContent
+						case "fanout":
+							metadata := ""
+							if tc.class != "" {
+								metadata = fmt.Sprintf(`,"metadata":{"x-amz-storage-class":%q}`, tc.class)
+							}
+							list := fmt.Sprintf(`{"key":%q%s}`, key, metadata)
+							req = fanOutAuthRequest(t, bucket, prefix, "v4", user, []fanOutAuthField{{"x-minio-fanout-list", list}})
+						default:
+							metadata := map[string]string{}
+							if tc.class != "" {
+								metadata[xhttp.AmzStorageClass] = tc.class
+							}
+							body := storageClassArchive(t, metadata)
+							req = mustNewRequest(http.MethodPut, "/"+bucket+"/"+prefix, int64(len(body)), bytes.NewReader(body), t)
+							req.Header.Set(xhttp.AmzSnowballExtract, "true")
+							req.Header.Set(xhttp.MinIOSnowballPrefix, prefix)
+						}
+						req.URL.RawQuery = tc.query
+						if strings.HasPrefix(path, "extract") {
+							var err error
+							if path == "extract-presigned" {
+								// Unlike the host-only preSignV4 test helper, sign all
+								// received x-amz-* headers, including auto-extract.
+								req.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+								req = signer.PreSignV4(*req, user.AccessKey, user.SecretKey, "", globalSite.Region(), 600)
+							} else {
+								err = signRequestV4(req, user.AccessKey, user.SecretKey)
+							}
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						rec := httptest.NewRecorder()
+						router.ServeHTTP(rec, req)
+						want := wantOK
+						if (mode == "allow-rrs") != (tc.class == "REDUCED_REDUNDANCY") {
+							want = http.StatusForbidden
+						}
+						// POST's query+form multi-value validation precedes authorization.
+						if path == "post" && tc.class != "" {
+							want = http.StatusBadRequest
+						}
+						assertStorageClassResponse(t, rec, want)
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						switch {
+						case want != wantOK:
+							if !isErrObjectNotFound(err) {
+								t.Errorf("rejected request wrote entry: %v", err)
+							}
+						case err != nil:
+							t.Fatal(err)
+						default:
+							wantClass := tc.class
+							if wantClass == "" {
+								wantClass = "STANDARD"
+							}
+							if info.StorageClass != wantClass {
+								t.Errorf("stored %q, want effective %q", info.StorageClass, wantClass)
+							}
+						}
+					})
+				}
+			}
+		}
+	}})
+}
+
+func TestStorageClassExtractOuterPAXValidation(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		for i, tc := range []struct {
+			name       string
+			outer, pax []string
+			valid      bool
+			class      string
+		}{
+			{"different", []string{"STANDARD"}, []string{"REDUCED_REDUNDANCY"}, false, ""},
+			{"same", []string{"STANDARD"}, []string{"STANDARD"}, false, ""},
+			{"empty", []string{""}, []string{""}, false, ""},
+			{"outer-empty", []string{""}, []string{"REDUCED_REDUNDANCY"}, false, ""},
+			{"pax-only-rrs", nil, []string{"REDUCED_REDUNDANCY"}, true, "REDUCED_REDUNDANCY"},
+			{"outer-only-rrs", []string{"REDUCED_REDUNDANCY"}, nil, true, "REDUCED_REDUNDANCY"},
+			{"pax-only-standard", nil, []string{"STANDARD"}, true, "STANDARD"},
+			{"pax-only-empty", nil, []string{""}, true, ""},
+		} {
+			t.Run(instance+"/"+tc.name, func(t *testing.T) {
+				prefix := fmt.Sprintf("outer-pax-%d", i)
+				headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
+				if tc.outer != nil {
+					headers[xhttp.AmzStorageClass] = tc.outer
+				}
+				body := storageClassArchive(t, nil)
+				if tc.pax != nil {
+					body = storageClassRawPAXArchive(tc.pax...)
+				}
+				rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+prefix, body, headers, cred)
+				want := http.StatusBadRequest
+				if tc.valid {
+					want = http.StatusOK
+				}
+				assertStorageClassResponse(t, rec, want)
+				info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/entry", ObjectOptions{})
+				switch {
+				case !tc.valid:
+					if !isErrObjectNotFound(err) {
+						t.Errorf("multiple sources wrote entry: %v", err)
+					}
+				case err != nil:
+					t.Fatal(err)
+				default:
+					if info.StorageClass != tc.class {
+						t.Errorf("stored class=%q, want %q", info.StorageClass, tc.class)
+					}
+				}
+			})
+		}
+	}})
+}
+
+func TestStorageClassExtractConsecutivePAX(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		for _, mode := range []string{"allow-rrs", "deny-rrs", "outer-and-pax", "same-map-aliases"} {
+			t.Run(instance+"/"+mode, func(t *testing.T) {
+				prefix := "consecutive-" + mode
+				resource := "arn:aws:s3:::" + bucket + "/" + prefix + "/entry"
+				statement := fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, resource)
+				if mode == "deny-rrs" {
+					statement = fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":%q},{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}}`, resource, resource)
+				}
+				statement += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":[%q,%q]}`, "arn:aws:s3:::"+bucket+"/"+prefix, "arn:aws:s3:::"+bucket+"/"+prefix+"/")
+				setTaggingTestPolicy(t, bucket, user, statement)
+				body := storageClassRawPAXHeaders([][2]string{{"minio.metadata.X-Amz-Storage-Class", "STANDARD"}}, [][2]string{{"minio.metadata.x-amz-storage-class", "REDUCED_REDUNDANCY"}})
+				if mode == "same-map-aliases" {
+					// These aliases coexist in one surviving PAX map and must
+					// be rejected independently of any outer storage class.
+					body = storageClassRawPAXHeaders([][2]string{{"minio.metadata.X-Amz-Storage-Class", "STANDARD"}, {"minio.metadata.x-amz-storage-class", "REDUCED_REDUNDANCY"}})
+				}
+				headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
+				if mode == "outer-and-pax" {
+					headers[xhttp.AmzStorageClass] = []string{"STANDARD"}
+				}
+				rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+prefix, body, headers, user)
+				want := http.StatusOK
+				if mode == "deny-rrs" {
+					want = http.StatusForbidden
+				}
+				if mode == "outer-and-pax" || mode == "same-map-aliases" {
+					want = http.StatusBadRequest
+				}
+				assertStorageClassResponse(t, rec, want)
+				info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/entry", ObjectOptions{})
+				switch {
+				case want != http.StatusOK:
+					if !isErrObjectNotFound(err) {
+						t.Errorf("rejected entry exists: %v", err)
+					}
+				case err != nil:
+					t.Fatal(err)
+				default:
+					if info.StorageClass != "REDUCED_REDUNDANCY" {
+						t.Errorf("stored class=%q", info.StorageClass)
+					}
+				}
+			})
+		}
+	}})
+}
