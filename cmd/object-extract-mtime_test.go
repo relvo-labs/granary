@@ -118,7 +118,7 @@ func testAPIExtractMTime(obj ObjectLayer, instance, bucket string, router http.H
 				query := ""
 				// Source-mtime variants use a historical tar time and a
 				// future source time, so a stored future time would show
-				// that the source time was honoured.
+				// that the source time was used.
 				sourceTime := future.Format(time.RFC3339Nano)
 				switch variant {
 				case "future-pax":
