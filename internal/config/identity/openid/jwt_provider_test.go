@@ -76,7 +76,7 @@ func providerTestConfig(t *testing.T, providers map[arn.ARN]*providerTestIDP) *C
 	t.Helper()
 	cfg := &Config{
 		Enabled:            true,
-		pubKeys:            publicKeys{RWMutex: &sync.RWMutex{}, pkMap: map[string]any{}},
+		pubKeys:            publicKeys{RWMutex: &sync.RWMutex{}, pkMap: map[arn.ARN]map[string]any{}},
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{},
 		closeRespFn:        func(rc io.ReadCloser) { rc.Close() },
 	}
@@ -173,7 +173,8 @@ func TestValidateProviderIssuer(t *testing.T) {
 			valid  bool
 		}{
 			{"exact", issuer, true},
-			{"missing", nil, false}, {"empty", "", false},
+			{"missing", nil, false},
+			{"empty", "", false},
 			{"wrong", "https://other.example.invalid/tenant", false},
 			{"case", strings.ToUpper(issuer), false},
 			{"encoded", "https://issuer.example.invalid/%74enant", false},

@@ -116,9 +116,9 @@ func TestJWTHMACType(t *testing.T) {
 
 	pubKeys := publicKeys{
 		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]any{},
+		pkMap:   map[arn.ARN]map[string]any{},
 	}
-	pubKeys.add("76b95ae5-33ef-4283-97b7-d2a85dc2d8f4", []byte("WNGvKVyyNmXq0TraSvjaDN9CtpFgx35IXtGEffMCPR0"))
+	pubKeys.add(DummyRoleARN, "76b95ae5-33ef-4283-97b7-d2a85dc2d8f4", []byte("WNGvKVyyNmXq0TraSvjaDN9CtpFgx35IXtGEffMCPR0"))
 
 	if len(pubKeys.pkMap) != 1 {
 		t.Fatalf("Expected 1 keys, got %d", len(pubKeys.pkMap))
@@ -165,9 +165,9 @@ func TestJWT(t *testing.T) {
 
 	pubKeys := publicKeys{
 		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]any{},
+		pkMap:   map[arn.ARN]map[string]any{},
 	}
-	err := pubKeys.parseAndAdd(bytes.NewBuffer([]byte(jsonkey)))
+	err := pubKeys.parseAndAdd(DummyRoleARN, bytes.NewBuffer([]byte(jsonkey)))
 	if err != nil {
 		t.Fatal("Error loading pubkeys:", err)
 	}
