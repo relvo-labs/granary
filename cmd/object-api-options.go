@@ -297,9 +297,25 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 		opts.VersionID = nullVersionID
 	}
 
+	// The source delete marker flag and mtime are applied only after
+	// authorization, by setDeleteReplicationSourceOpts.
+	opts.DeleteMarker = false
+	return opts, nil
+}
+
+// setDeleteReplicationSourceOpts applies the replication-only source fields of
+// a DELETE: the modification time of the version it writes and whether a
+// delete marker is forced at the requested version ID. Like the PUT source
+// headers (#129), they are ignored before parsing unless r is authorized
+// delete replication; r must be the handler's authorization request, which
+// carries the existing object tags.
+func setDeleteReplicationSourceOpts(ctx context.Context, r *http.Request, bucket, object string, opts *ObjectOptions) error {
+	if !isAuthorizedReplicationDeleteRequest(ctx, r) {
+		return nil
+	}
 	delMarker, err := parseBoolHeader(bucket, object, r.Header, xhttp.MinIOSourceDeleteMarker)
 	if err != nil {
-		return opts, err
+		return err
 	}
 	opts.DeleteMarker = delMarker
 
@@ -307,14 +323,14 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 	if mtime != "" {
 		opts.MTime, err = time.Parse(time.RFC3339Nano, mtime)
 		if err != nil {
-			return opts, InvalidArgument{
+			return InvalidArgument{
 				Bucket: bucket,
 				Object: object,
 				Err:    fmt.Errorf("Unable to parse %s, failed with %w", xhttp.MinIOSourceMTime, err),
 			}
 		}
 	}
-	return opts, nil
+	return nil
 }
 
 // get ObjectOptions for PUT calls from encryption headers and metadata

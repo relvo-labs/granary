@@ -2721,6 +2721,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			return
 		}
 	}
+	// The source mtime and forced delete marker choose the identity of the
+	// version this DELETE writes; only authorized delete replication may
+	// supply them (#129).
+	if serr := setDeleteReplicationSourceOpts(ctx, authReq, bucket, object, &opts); serr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, serr), r.URL)
+		return
+	}
 
 	if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) && (!authInfo.DeleteMarker || !isErrMethodNotAllowed(err)) {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
