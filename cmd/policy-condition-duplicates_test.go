@@ -95,13 +95,15 @@ func TestPolicyConditionSingleHandlerValue(t *testing.T) {
 		{name: "copy-source/query-only", key: condition.S3XAmzCopySource, query: "X-Amz-Copy-Source=bucket%2Fpublic"},
 		{name: "metadata-directive/duplicate", key: condition.S3XAmzMetadataDirective, header: [][2]string{{xhttp.AmzMetadataDirective, "REPLACE"}, {xhttp.AmzMetadataDirective, "COPY"}}, want: []string{"REPLACE"}},
 
-		// Storage class: header first value; CopyObject falls back to the
-		// lower-case query parameter when the header is empty or absent.
+		// Storage class: the value PutObject and NewMultipartUpload store
+		// (extractMetadataFromReq): the header's values joined with ",", else
+		// those of the query parameter whose name canonicalizes to it.
+		// TestStorageClassConditionMatchesStoredMetadata cross-checks this.
 		{name: "storage-class/single", key: condition.S3XAmzStorageClass, header: [][2]string{{xhttp.AmzStorageClass, "REDUCED_REDUNDANCY"}}, want: []string{"REDUCED_REDUNDANCY"}},
-		{name: "storage-class/duplicate", key: condition.S3XAmzStorageClass, header: [][2]string{{xhttp.AmzStorageClass, "STANDARD"}, {xhttp.AmzStorageClass, "REDUCED_REDUNDANCY"}}, want: []string{"STANDARD"}},
+		{name: "storage-class/duplicate", key: condition.S3XAmzStorageClass, header: [][2]string{{xhttp.AmzStorageClass, "STANDARD"}, {xhttp.AmzStorageClass, "REDUCED_REDUNDANCY"}}, want: []string{"STANDARD,REDUCED_REDUNDANCY"}},
 		{name: "storage-class/header-over-query", key: condition.S3XAmzStorageClass, query: "x-amz-storage-class=REDUCED_REDUNDANCY", header: [][2]string{{xhttp.AmzStorageClass, "STANDARD"}}, want: []string{"STANDARD"}},
-		{name: "storage-class/query-fallback", key: condition.S3XAmzStorageClass, query: "x-amz-storage-class=STANDARD&x-amz-storage-class=REDUCED_REDUNDANCY", want: []string{"STANDARD"}},
-		{name: "storage-class/query-case-alias", key: condition.S3XAmzStorageClass, query: "X-Amz-Storage-Class=REDUCED_REDUNDANCY"},
+		{name: "storage-class/query-fallback", key: condition.S3XAmzStorageClass, query: "x-amz-storage-class=STANDARD&x-amz-storage-class=REDUCED_REDUNDANCY", want: []string{"STANDARD,REDUCED_REDUNDANCY"}},
+		{name: "storage-class/query-case-alias", key: condition.S3XAmzStorageClass, query: "X-Amz-Storage-Class=REDUCED_REDUNDANCY", want: []string{"REDUCED_REDUNDANCY"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := conditionTestRequest(tc.query, tc.header)
