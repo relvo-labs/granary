@@ -1231,6 +1231,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if len(fanOutEntries) > 0 {
 		// Fan-out capability does not replace permission to write each object.
 		actions = []policy.Action{policy.PutObjectFanOutAction, policy.PutObjectAction}
+	} else if strings.Join(formValues.Values(xhttp.AmzBucketReplicationStatus), ",") == replication.Replica.String() {
+		// Form fields become the object's metadata, joined as below by
+		// extractMetadataFromMime. Recording a replica requires
+		// s3:ReplicateObject, as for PutObject (CVE-2026-55800, #138).
+		actions = append(actions, policy.ReplicateObjectAction)
 	}
 	for _, target := range authTargets {
 		authReq := r.Clone(r.Context())
