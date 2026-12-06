@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	xhttp "github.com/relvo-labs/granary/internal/http"
+	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 )
 
 // Use the HTTP parser so header casing and repeated fields match wire requests.
@@ -170,56 +172,57 @@ func testAPIPutObjectExtractReplicaAuthorization(obj ObjectLayer, instance, buck
 		}{
 			{"regular", regular}, {"replicator", replicator},
 		} {
-			t.Run(instance+"/"+principal.name+"/"+tc.name, func(t *testing.T) {
-				prefix := "extract-replica-" + principal.name + "-" + tc.name
-				var archive bytes.Buffer
-				tw := tar.NewWriter(&archive)
-				for _, entry := range []string{"first", "second"} {
+			// One entry per archive: untar writes small entries concurrently
+			// and shares the request between them, which is racy on its own.
+			// Cover the async (small) and sync (large) write paths separately.
+			for _, size := range []int{7, xioutil.MediumBlock + 1} {
+				t.Run(fmt.Sprintf("%s/%s/%s/%d", instance, principal.name, tc.name, size), func(t *testing.T) {
+					prefix := fmt.Sprintf("extract-replica-%s-%s-%d", principal.name, tc.name, size)
+					var archive bytes.Buffer
+					tw := tar.NewWriter(&archive)
 					pax := map[string]string{"minio.metadata.X-Amz-Meta-Archive": "archive-value"}
 					if tc.paxKey != "" {
 						pax["minio.metadata."+tc.paxKey] = "REPLICA"
 					}
-					if err := tw.WriteHeader(&tar.Header{Name: entry, Mode: 0o600, Size: 7, PAXRecords: pax}); err != nil {
+					if err := tw.WriteHeader(&tar.Header{Name: "entry", Mode: 0o600, Size: int64(size), PAXRecords: pax}); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := tw.Write([]byte("content")); err != nil {
+					if _, err := tw.Write(bytes.Repeat([]byte("c"), size)); err != nil {
 						t.Fatal(err)
 					}
-				}
-				if err := tw.Close(); err != nil {
-					t.Fatal(err)
-				}
-				header := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
-				if tc.header != "" {
-					header.Set(xhttp.AmzBucketReplicationStatus, tc.header)
-				}
-				rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, prefix)+"?"+tc.query, archive.Bytes(), header, principal.cred)
-				replica := tc.paxKey != "" || tc.header == "REPLICA"
-				denied := replica && principal.name == "regular"
-				if denied {
-					assertQueryReplicaDenied(t, rec)
-				} else if rec.Code != http.StatusOK {
-					t.Fatalf("extract HTTP %d: %s", rec.Code, rec.Body.String())
-				}
-				for _, entry := range []string{"first", "second"} {
-					oi, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/"+entry, ObjectOptions{})
+					if err := tw.Close(); err != nil {
+						t.Fatal(err)
+					}
+					header := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
+					if tc.header != "" {
+						header.Set(xhttp.AmzBucketReplicationStatus, tc.header)
+					}
+					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, prefix)+"?"+tc.query, archive.Bytes(), header, principal.cred)
+					replica := tc.paxKey != "" || tc.header == "REPLICA"
+					denied := replica && principal.name == "regular"
+					if denied {
+						assertQueryReplicaDenied(t, rec)
+					} else if rec.Code != http.StatusOK {
+						t.Fatalf("extract HTTP %d: %s", rec.Code, rec.Body.String())
+					}
+					oi, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/entry", ObjectOptions{})
 					if denied {
 						if !isErrObjectNotFound(err) {
-							t.Errorf("rejected extract wrote %s: %v", entry, err)
+							t.Errorf("rejected extract wrote the entry: %v", err)
 						}
-						continue
+						return
 					}
 					if err != nil {
 						t.Fatal(err)
 					}
 					if got := oi.ReplicationStatus == replication.Replica; got != replica {
-						t.Errorf("%s replica = %v, want %v", entry, got, replica)
+						t.Errorf("replica = %v, want %v", got, replica)
 					}
 					if got, _ := sseReplTestLookup(oi.UserDefined, "X-Amz-Meta-Archive"); got != "archive-value" {
 						t.Errorf("archive user metadata = %q", got)
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }
