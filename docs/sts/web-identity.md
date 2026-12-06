@@ -34,6 +34,34 @@ MINIO_IDENTITY_OPENID_REDIRECT_URI_DYNAMIC  (on|off)    Enable 'Host' header bas
 MINIO_IDENTITY_OPENID_COMMENT               (sentence)  optionally add a comment to this setting
 ```
 
+### Issuer validation / upgrade note
+
+Granary, the unofficial fork derived from MinIO, requires the token's `iss` claim to be a nonempty string exactly equal to the selected provider's discovery document `issuer`. This check addresses CVE-2026-55802 / [MSA-2026-003](https://dl.min.io/security/advisories/MSA-2026-003), together with provider-scoped signing keys. It applies to **single-provider and multiple-provider deployments**, with both role policies and claim-based policies, for WebIdentity and ClientGrants.
+
+Comparison is character-for-character: case, trailing slashes, scheme, explicit port and URL encoding must all match. A missing `iss` is rejected. There is no per-provider expected-issuer override, normalization or single-provider exemption. The expected value comes from the discovery document, not from the discovery URL itself.
+
+#### Before upgrading
+
+1. For each configured provider, fetch the discovery document from its actual `config_url` (or `MINIO_IDENTITY_OPENID_CONFIG_URL`, including any named-provider suffix) using the same network path as the server. Read its `issuer`, for example:
+
+   ```sh
+   curl --fail --silent --show-error '<config_url>' | jq -er '.issuer'
+   ```
+
+2. Obtain a representative token from each login flow used by your clients. Decode its JWT payload locally (the second, base64url-encoded segment) and inspect `iss`. Decoding is only inspection; it does not verify the signature. Avoid uploading tokens to public decoders or including them in logs.
+3. Compare the two strings exactly, including scheme, hostname case, port, path and trailing slash. Fix any mismatch at the identity provider or its discovery configuration before upgrading, then obtain a new token and repeat the check. Confirm both console and STS client login flows; an existing single-provider setup can also stop accepting tokens after this security fix.
+
+Check these deployment cases in particular:
+
+- **Keycloak with different internal and external URLs:** a dynamic frontend URL can produce different issuers for discovery fetched internally and tokens obtained through a public hostname. Pin the external URL with `KC_HOSTNAME` (or the frontend URL setting appropriate to your Keycloak version), including scheme, port and path, and configure Granary's `config_url` to use that same external URL's discovery endpoint. Make it reachable from the server, using internal DNS or routing if needed. See [Keycloak hostname configuration](https://www.keycloak.org/server/hostname).
+- **Azure AD / Microsoft Entra ID tenant-independent discovery:** `common` and `organizations` metadata can advertise an issuer template containing `{tenantid}`. Granary does not substitute token claims into that template. Use tenant-specific discovery for each intended tenant, for example `https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration` for v2 tokens. See [Microsoft issuer validation guidance](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens#validate-the-issuer).
+- **Entra ID v1 and v2 token mixing:** v1 access tokens can carry `https://sts.windows.net/<tenant-id>/`, which differs from the v2 discovery issuer. Align the resource application's `accessTokenAcceptedVersion` (now `api.requestedAccessTokenVersion` in the Microsoft Graph manifest) with the discovery version, or use an ID token from the matching tenant-specific flow for WebIdentity. Requesting a token from a v2 endpoint alone does not force a v2 access token. Recheck `iss` and the configured client ID audience after changing the flow. See [token versions](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens#token-formats) and [manifest field names](https://learn.microsoft.com/en-us/entra/identity-platform/azure-active-directory-graph-app-manifest-deprecation#attribute-differences-between-azure-ad-graph-and-microsoft-graph-formats).
+- **Legacy Google issuer without a scheme:** Google's documented legacy `iss` value `accounts.google.com` does not match a discovery issuer of `https://accounts.google.com`. Use a token flow that issues the exact advertised issuer and check a fresh token before upgrading; Granary does not add a scheme or accept both forms automatically. See [Google's OpenID Connect reference](https://developers.google.com/identity/openid-connect/reference).
+
+#### Release note (draft)
+
+The CVE-2026-55802 / MSA-2026-003 fix isolates OpenID signing keys per provider and requires an exact, nonempty token issuer match in all deployments, including single-provider setups, with no issuer override setting. Before upgrading, compare each provider's discovery `issuer` with tokens from actual login flows and resolve Keycloak internal/external URL differences, Entra tenant or token-version mismatches, and legacy Google issuer forms.
+
 ### Access Control Configuration Variables
 
 Either `MINIO_IDENTITY_OPENID_ROLE_POLICY` (recommended) or `MINIO_IDENTITY_OPENID_CLAIM_NAME` must be specified but not both. See the section Access Control Policies to understand the differences between the two.
@@ -262,6 +290,8 @@ mc admin service restart myminio
 Sample URLs for Keycloak are
 
 `config_url` - `http://localhost:8080/auth/realms/demo/.well-known/openid-configuration`
+
+This localhost URL is a local example. If clients reach Keycloak through a different external hostname (split-horizon DNS or a proxy), pin Keycloak's external URL and use its discovery endpoint for `config_url`; verify the returned `issuer` matches the token `iss` as described in the [upgrade note](#issuer-validation--upgrade-note).
 
 JWT token returned by the Identity Provider should include a custom claim for the policy, this is required to create a STS user in MinIO. The name of the custom claim could be either `policy` or `<NAMESPACE_PREFIX>policy`.  If there is no namespace then `claim_prefix` can be ignored. For example if the custom claim name is `https://min.io/policy` then, `claim_prefix` should be set as `https://min.io/`.
 

@@ -8,6 +8,12 @@ Calling AssumeRoleWithClientGrants does not require the use of MinIO default cre
 
 By default, the temporary security credentials created by AssumeRoleWithClientGrants last for one hour. However, use the optional DurationSeconds parameter to specify the duration of the credentials. This value varies from 900 seconds (15 minutes) up to the maximum session duration of 365 days.
 
+## Issuer validation / upgrade note
+
+Granary, the unofficial MinIO fork, requires a nonempty token `iss` exactly matching the selected discovery document's `issuer` in both single-provider and multiple-provider deployments (CVE-2026-55802 / MSA-2026-003). Before upgrading, follow the [issuer checks and provider-specific migration notes](web-identity.md#issuer-validation--upgrade-note); there is no expected-issuer override or single-provider exemption.
+
+This also applies to access tokens submitted to ClientGrants. The localhost Keycloak example below must use a stable external issuer URL when clients and the server reach Keycloak through different hostnames.
+
 ## API Request Parameters
 
 ### Token
