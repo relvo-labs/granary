@@ -11,6 +11,17 @@ set before starting MinIO server. After the data and parity drives for each stor
 you can set the storage class of an object via request metadata field `x-amz-storage-class`. MinIO server then honors the storage class by
 saving the object in specific number of data and parity drives.
 
+### Request validation in Granary
+
+Granary, an unofficial fork derived from MinIO, rejects ambiguous or invalid storage-class values with HTTP 400
+`InvalidStorageClass` before writing the affected object (#147). Snowball auto-extract has one owner-accepted limitation:
+Go's `archive/tar` parses PAX records into a map, so identical keys such as `minio.metadata.X-Amz-Storage-Class`
+repeated within the same PAX header use the last value. Repetition alone does not cause a 400 in this case; the
+surviving value must still be valid (or empty for the default). The written storage class and the policy condition
+value are the same surviving value, so this does not bypass authorization. Distinct entry metadata keys that map to
+storage class, including case aliases, remain subject to multi-value rejection. Granary does not scan raw PAX records
+to detect identical keys before the standard library merges them.
+
 ## Storage usage
 
 The selection of varying data and parity drives has a direct impact on the drive space usage. With storage class, you can optimize for high

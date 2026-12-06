@@ -434,3 +434,80 @@ func TestStorageClassReplicationCompatibility(t *testing.T) {
 		}
 	}})
 }
+
+// Build raw PAX records in order: tar.Writer and a metadata map would hide
+// identical keys before they could reach the reader under test.
+func storageClassRawPAXArchive(values ...string) []byte {
+	var archive, pax bytes.Buffer
+	for _, value := range values {
+		record := "minio.metadata.X-Amz-Storage-Class=" + value + "\n"
+		length := len(record) + 2
+		for {
+			encoded := fmt.Sprintf("%d %s", length, record)
+			if len(encoded) == length {
+				pax.WriteString(encoded)
+				break
+			}
+			length = len(encoded)
+		}
+	}
+	appendMember := func(name string, kind byte, body []byte) {
+		header := make([]byte, 512)
+		copy(header[:100], name)
+		copy(header[100:108], "0000600\x00")
+		copy(header[108:116], "0000000\x00")
+		copy(header[116:124], "0000000\x00")
+		copy(header[124:136], fmt.Sprintf("%011o\x00", len(body)))
+		copy(header[136:148], "00000000000\x00")
+		copy(header[148:156], "        ")
+		header[156] = kind
+		copy(header[257:263], "ustar\x00")
+		copy(header[263:265], "00")
+		checksum := 0
+		for _, b := range header {
+			checksum += int(b)
+		}
+		copy(header[148:156], fmt.Sprintf("%06o\x00 ", checksum))
+		archive.Write(header)
+		archive.Write(body)
+		archive.Write(make([]byte, (512-len(body)%512)%512))
+	}
+	appendMember("pax", tar.TypeXHeader, pax.Bytes())
+	appendMember("entry", tar.TypeReg, []byte("data"))
+	archive.Write(make([]byte, 1024))
+	return archive.Bytes()
+}
+
+func TestStorageClassExtractPAXLastValueWins(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		for i, values := range [][2]string{{"STANDARD", "REDUCED_REDUNDANCY"}, {"REDUCED_REDUNDANCY", "STANDARD"}} {
+			prefix := fmt.Sprintf("pax-last-%d", i)
+			// These entry-only Denies require the last value and forbid the first.
+			// A 200 therefore proves the policy condition sees the last value alone,
+			// while the stored object below must have that same storage class.
+			resource := fmt.Sprintf("arn:aws:s3:::%s/%s/*/entry", bucket, prefix)
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"},
+{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringNotEquals":{"s3:x-amz-storage-class":%q}}},
+{"Effect":"Deny","Action":"s3:PutObject","Resource":%q,"Condition":{"StringEquals":{"s3:x-amz-storage-class":%q}}}`, bucket, resource, values[1], resource, values[0]))
+			for _, principal := range []struct {
+				name string
+				cred auth.Credentials
+			}{{"iam", user}, {"anonymous", auth.AnonymousCredentials}} {
+				t.Run(fmt.Sprintf("%s/%s/%s", instance, principal.name, values[1]), func(t *testing.T) {
+					destination := prefix + "/" + principal.name
+					headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {destination}}
+					rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+destination, storageClassRawPAXArchive(values[0], values[1]), headers, principal.cred)
+					assertStorageClassResponse(t, rec, http.StatusOK)
+					info, err := obj.GetObjectInfo(t.Context(), bucket, destination+"/entry", ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.StorageClass != values[1] {
+						t.Errorf("stored class=%q, want policy-required last value %q", info.StorageClass, values[1])
+					}
+				})
+			}
+		}
+	}})
+}

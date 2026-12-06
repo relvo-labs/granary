@@ -2500,6 +2500,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
 			versionID = tarHdrs.PAXRecords["minio.versionId"]
 			hdrs = make(http.Header)
+			// archive/tar parses PAX records into a map: identical keys within one
+			// header use the last value. Those duplicates are already collapsed here
+			// and do not cause a 400 solely for repetition (owner-accepted #147
+			// limitation). We validate and write the surviving value and pass that
+			// same value to policy conditions below, so this does not bypass
+			// authorization. Distinct storage-class keys, including case aliases,
+			// survive in the map; Add preserves them for rejection as multiple values.
 			for k, v := range tarHdrs.PAXRecords {
 				if k == "minio.versionId" {
 					continue
