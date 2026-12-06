@@ -28,6 +28,8 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/tags"
+	"github.com/relvo-labs/granary/internal/amztime"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/crypto"
 	"github.com/relvo-labs/granary/internal/hash"
 	xhttp "github.com/relvo-labs/granary/internal/http"
@@ -48,6 +50,7 @@ type fanOutOptions struct {
 func fanOutEntryMetadata(ctx context.Context, metadata map[string]string) (map[string]string, http.Header, APIErrorCode) {
 	headers := make(textproto.MIMEHeader, len(metadata))
 	lockHeaders := make(http.Header)
+	hasContentType := false
 	for key, value := range metadata {
 		// Fan-out is not a replication transport. Reject internal state even
 		// when a key is one of the SSE replication aliases.
@@ -56,6 +59,9 @@ func fanOutEntryMetadata(ctx context.Context, metadata map[string]string) (map[s
 			strings.EqualFold(key, xhttp.MinIOSourceReplicationRequest) ||
 			strings.EqualFold(key, xhttp.AmzBucketReplicationStatus) {
 			return nil, nil, ErrInvalidArgument
+		}
+		if strings.EqualFold(key, xhttp.ContentType) {
+			hasContentType = true
 		}
 		canonical := http.CanonicalHeaderKey(key)
 		switch canonical {
@@ -70,6 +76,28 @@ func fanOutEntryMetadata(ctx context.Context, metadata map[string]string) (map[s
 	filtered, err := extractMetadata(ctx, headers)
 	if err != nil {
 		return nil, nil, toAPIErrorCode(ctx, err)
+	}
+	if !hasContentType {
+		// Preserve POST fan-out's extension-based content type inference in
+		// the object layer instead of extractMetadata's ordinary PUT default.
+		delete(filtered, strings.ToLower(xhttp.ContentType))
+	}
+	// IAM conditions must use the same canonical values that the PUT lock
+	// validator will store, including Unicode case folding and date precision.
+	if objectlock.IsObjectLockLegalHoldRequested(lockHeaders) {
+		hold, err := objectlock.ParseObjectLockLegalHoldHeaders(lockHeaders)
+		if err != nil {
+			return nil, nil, toAPIErrorCode(ctx, err)
+		}
+		lockHeaders.Set(xhttp.AmzObjectLockLegalHold, string(hold.Status))
+	}
+	if objectlock.IsObjectLockRetentionRequested(lockHeaders) {
+		mode, date, err := objectlock.ParseObjectLockRetentionHeaders(lockHeaders)
+		if err != nil {
+			return nil, nil, toAPIErrorCode(ctx, err)
+		}
+		lockHeaders.Set(xhttp.AmzObjectLockMode, string(mode))
+		lockHeaders.Set(xhttp.AmzObjectLockRetainUntilDate, amztime.ISO8601Format(date.UTC()))
 	}
 	return filtered, lockHeaders, ErrNone
 }

@@ -277,3 +277,168 @@ func TestPostPolicyFanOutEntryLockVersions(t *testing.T) {
 		}
 	}})
 }
+
+func TestPostPolicyFanOutEntryContentTypes(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectFanOut"],"Resource":"arn:aws:s3:::%s/*"}`, bucket))
+		for _, signature := range []string{"v2", "v4"} {
+			t.Run(instance+"/"+signature, func(t *testing.T) {
+				cases := []struct {
+					key, contentType string
+					metadata         map[string]string
+				}{
+					{key: "x.json", contentType: "application/json"},
+					{key: "a.png", contentType: "image/png"},
+					{key: "user.json", contentType: "application/json", metadata: map[string]string{"X-Amz-Meta-Project": "retained", "X-Minio-Meta-Project": "also-retained", "project": "discarded"}},
+					{key: "explicit.json", contentType: "text/plain", metadata: map[string]string{"Content-Type": "text/plain"}},
+					{key: "mixed.png", contentType: "image/custom", metadata: map[string]string{"cOnTeNt-TyPe": "image/custom"}},
+					{key: "binary.json", contentType: "binary/octet-stream", metadata: map[string]string{"content-type": "binary/octet-stream"}},
+				}
+				prefix := "content-type-" + signature
+				var list strings.Builder
+				for _, tc := range cases {
+					data, err := json.Marshal(minio.PutObjectFanOutEntry{Key: prefix + "/" + tc.key, UserMetadata: tc.metadata})
+					if err != nil {
+						t.Fatal(err)
+					}
+					list.Write(data)
+					list.WriteByte('\n')
+				}
+				req := fanOutAuthRequest(t, bucket, prefix, signature, user, []fanOutAuthField{{"x-minio-fanout-list", list.String()}})
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("HTTP %d, want 200: %s", rec.Code, rec.Body.String())
+				}
+				for _, tc := range cases {
+					info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/"+tc.key, ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.ContentType != tc.contentType {
+						t.Errorf("%s Content-Type %q, want %q", tc.key, info.ContentType, tc.contentType)
+					}
+					if tc.key == "user.json" {
+						for key := range info.UserDefined {
+							if strings.EqualFold(key, "project") {
+								t.Errorf("unprefixed metadata key %q persisted", key)
+							}
+						}
+						if info.UserDefined["X-Amz-Meta-Project"] != "retained" || info.UserDefined["X-Minio-Meta-Project"] != "also-retained" {
+							t.Error("prefixed user metadata was lost")
+						}
+					}
+				}
+			})
+		}
+	}})
+}
+
+func TestPostPolicyFanOutEntryLockConditionNormalization(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		meta := newBucketMetadata(bucket)
+		meta.objectLockConfig = &objectlock.Config{ObjectLockEnabled: objectlock.Enabled}
+		meta.versioningConfig = &versioning.Versioning{Status: versioning.Enabled}
+		globalBucketMetadataSys.Set(bucket, meta)
+		user := newTaggingTestUser(t)
+		type conditionCase struct {
+			name, operator, conditionKey, conditionValue, action string
+			mode, date, hold                                     string
+			allow                                                bool
+		}
+		var cases []conditionCase
+		for _, operator := range []string{"StringEquals", "StringEqualsIgnoreCase"} {
+			for _, mode := range []string{"COMPLIANCE", "compliance", "complıance"} {
+				cases = append(cases, conditionCase{name: operator + "/" + mode, operator: operator, conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: mode, date: "2099-01-01T00:00:00Z"})
+			}
+		}
+		cases = append(cases,
+			conditionCase{name: "allow-lowercase-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "compliance", date: "2099-01-01T00:00:00Z", allow: true},
+			conditionCase{name: "allow-dotless-i-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "complıance", date: "2099-01-01T00:00:00Z", allow: true},
+			conditionCase{name: "deny-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on"},
+			conditionCase{name: "allow-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on", allow: true},
+			conditionCase{name: "deny-offset-date", operator: "StringEquals", conditionKey: "s3:object-lock-retain-until-date", conditionValue: "2099-01-01T00:00:00.000Z", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: "2099-01-01T08:00:00+08:00"},
+			conditionCase{name: "allow-offset-date", operator: "StringEquals", conditionKey: "s3:object-lock-retain-until-date", conditionValue: "2099-01-01T00:00:00.000Z", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: "2099-01-01T08:00:00+08:00", allow: true},
+			conditionCase{name: "deny-fractional-date", operator: "StringEquals", conditionKey: "s3:object-lock-retain-until-date", conditionValue: "2099-01-01T00:00:00.123Z", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: "2099-01-01T00:00:00.123999Z"},
+		)
+		for _, signature := range []string{"v2", "v4"} {
+			for i, tc := range cases {
+				t.Run(instance+"/"+signature+"/"+tc.name, func(t *testing.T) {
+					prefix := fmt.Sprintf("normalized-%s-%d", signature, i)
+					resource := fmt.Sprintf("arn:aws:s3:::%s/%s/*", bucket, prefix)
+					statement := fmt.Sprintf(`{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectFanOut"],"Resource":%q}`, resource)
+					effect := "Deny"
+					if tc.allow {
+						effect = "Allow"
+					} else {
+						statement += fmt.Sprintf(`,{"Effect":"Allow","Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],"Resource":%q}`, resource)
+					}
+					// Only the entry's explicit lock request needs the condition-bound action.
+					statement += fmt.Sprintf(`,{"Effect":%q,"Action":%q,"Resource":%q,"Condition":{%q:{%q:%q}}}`, effect, tc.action, resource, tc.operator, tc.conditionKey, tc.conditionValue)
+					setTaggingTestPolicy(t, bucket, user, statement)
+					metadata := make(map[string]string)
+					if tc.mode != "" {
+						metadata[xhttp.AmzObjectLockMode] = tc.mode
+						metadata[xhttp.AmzObjectLockRetainUntilDate] = tc.date
+					}
+					if tc.hold != "" {
+						metadata[xhttp.AmzObjectLockLegalHold] = tc.hold
+					}
+					entries := []minio.PutObjectFanOutEntry{{Key: prefix + "/first"}, {Key: prefix + "/last", UserMetadata: metadata}}
+					var list strings.Builder
+					for _, entry := range entries {
+						data, err := json.Marshal(entry)
+						if err != nil {
+							t.Fatal(err)
+						}
+						list.Write(data)
+						list.WriteByte('\n')
+					}
+					req := fanOutAuthRequest(t, bucket, prefix, signature, user, []fanOutAuthField{{"x-minio-fanout-list", list.String()}})
+					req.Header[xhttp.AmzObjectLockMode] = []string{"GOVERNANCE", "GOVERNANCE"}
+					req.URL.RawQuery = "object-lock-mode=GOVERNANCE&%6fbject-lock-mode=GOVERNANCE&object-lock-legal-hold=OFF&object-lock-legal-hold=OFF"
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					want := http.StatusForbidden
+					if tc.allow {
+						want = http.StatusOK
+					}
+					if rec.Code != want {
+						t.Errorf("HTTP %d, want %d: %s", rec.Code, want, rec.Body.String())
+					}
+					if !tc.allow {
+						assertFanOutAccessDenied(t, rec)
+					}
+					for index, entry := range entries {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, entry.Key, ObjectOptions{})
+						if !tc.allow {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("denied batch wrote %s: %v", entry.Key, err)
+							}
+							continue
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if index == 0 {
+							continue
+						}
+						if tc.mode != "" {
+							if info.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] != "COMPLIANCE" {
+								t.Error("stored mode is not canonical COMPLIANCE")
+							}
+							if info.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] != "2099-01-01T00:00:00.000Z" {
+								t.Error("stored retention date is not canonical UTC")
+							}
+						}
+						if tc.hold != "" && info.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] != "ON" {
+							t.Error("stored legal hold is not canonical ON")
+						}
+					}
+				})
+			}
+		}
+	}})
+}
