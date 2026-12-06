@@ -2513,11 +2513,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			hdrs = r.Header
 		}
 
-		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata)
-		if err != nil {
-			return err
-		}
-
 		authReq := r.Clone(r.Context())
 		setExistingObjectTagsForVersion(authReq, "", versionID)
 		existing, tagErr := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
@@ -2539,6 +2534,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tagErr != nil && !isErrObjectNotFound(tagErr) && !isErrVersionNotFound(tagErr) &&
 			(!existing.DeleteMarker || !isErrMethodNotAllowed(tagErr)) {
 			return tagErr
+		}
+		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata, isAuthorizedReplicationRequest(ctx, authReq, bucket, object))
+		if err != nil {
+			return err
 		}
 		retPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectRetentionAction)
 		holdPerms := isPutActionAllowed(ctx, getRequestAuthType(authReq), bucket, object, authReq, policy.PutObjectLegalHoldAction)
@@ -2739,6 +2738,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
 		}
+	}
+	// The source mtime and forced delete marker choose the identity of the
+	// version this DELETE writes; only authorized delete replication may
+	// supply them (#129).
+	if serr := setDeleteReplicationSourceOpts(ctx, authReq, bucket, object, &opts); serr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, serr), r.URL)
+		return
 	}
 
 	if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) && (!authInfo.DeleteMarker || !isErrMethodNotAllowed(err)) {
