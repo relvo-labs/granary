@@ -104,6 +104,26 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		}
 	}
 
+	// Extract metadata that needs to be saved.
+	metadata, err := extractMetadataFromReq(ctx, r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
+	// A replica is excluded from outbound replication and from the bucket
+	// default retention, so recording one requires s3:ReplicateObject, as for
+	// PutObject (CVE-2026-55800). Check the extracted value too, because
+	// metadata extraction also accepts the status as a query parameter.
+	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() ||
+		metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String()
+	if replica {
+		if s3Error := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.ReplicateObjectAction); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
+		}
+	}
+
 	// Replication-only SSE headers are honored only for authorized replication requests.
 	sseReplication := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() &&
 		isAuthorizedReplicationRequest(ctx, r, bucket, object)
@@ -149,12 +169,6 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		encMetadata[ReservedMetadataPrefix+"Encrypted-Multipart"] = ""
 	}
 
-	// Extract metadata that needs to be saved.
-	metadata, err := extractMetadataFromReq(ctx, r)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
 	if sseReplication {
 		extractSSEReplicationMetadata(r.Header, metadata)
 	}
@@ -167,7 +181,7 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 
 		metadata[xhttp.AmzObjectTagging] = objTags
 	}
-	if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() {
+	if replica {
 		metadata[ReservedMetadataPrefixLower+ReplicaStatus] = replication.Replica.String()
 		metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
 	}
@@ -831,11 +845,17 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	pReader := NewPutObjReader(hashReader)
 
 	_, isEncrypted := crypto.IsEncrypted(mi.UserDefined)
-	_, replicationStatus := mi.UserDefined[xhttp.AmzBucketReplicationStatus]
 	_, sourceReplReq := r.Header[xhttp.MinIOSourceReplicationRequest]
+	// Replication sends SSE-C parts as ciphertext without the customer key.
+	// Store them as received only in uploads that authorized replication
+	// created (the server-written replica status) and only when this request
+	// may replicate too; client headers alone must not skip encryption.
+	ssecReplicaPart := isEncrypted && crypto.SSEC.IsEncrypted(mi.UserDefined) &&
+		mi.UserDefined[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String() &&
+		isAuthorizedReplicationRequest(ctx, r, bucket, object)
 	var objectEncryptionKey crypto.ObjectKey
 	if isEncrypted {
-		if !crypto.SSEC.IsRequested(r.Header) && crypto.SSEC.IsEncrypted(mi.UserDefined) && !replicationStatus {
+		if !crypto.SSEC.IsRequested(r.Header) && crypto.SSEC.IsEncrypted(mi.UserDefined) && !ssecReplicaPart {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSSEMultipartEncrypted), r.URL)
 			return
 		}
@@ -855,7 +875,7 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 			}
 		}
 
-		if !sourceReplReq || !crypto.SSEC.IsEncrypted(mi.UserDefined) {
+		if !ssecReplicaPart {
 			// Calculating object encryption key
 			key, err = decryptObjectMeta(key, bucket, object, mi.UserDefined)
 			if err != nil {
