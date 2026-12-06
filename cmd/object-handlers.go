@@ -2023,12 +2023,16 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() {
+	// Recording a replica requires s3:ReplicateObject (CVE-2026-55800). Metadata
+	// extraction also accepts the status as a query parameter, so check the
+	// value that will be stored as well as the header (#138).
+	headerReplica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	if headerReplica || metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String() {
 		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.ReplicateObjectAction); s3Err != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 			return
 		}
-		if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
+		if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok && headerReplica {
 			// Replicated SSE metadata is accepted only after the ReplicateObject check above.
 			extractSSEReplicationMetadata(r.Header, metadata)
 		}
@@ -2523,7 +2527,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 		}
-		if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() {
+		// Archive entries can carry the status in PAX records, so check the
+		// value that will be stored as well as the header (#138).
+		if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() ||
+			metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String() {
 			if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.ReplicateObjectAction); s3Err != ErrNone {
 				return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 			}
