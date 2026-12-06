@@ -2296,11 +2296,16 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 // extractObjectModTime preserves valid historical entry times, but prevents
 // future-dated versions from hiding subsequent writes (#151).
+//
+// Tar (PAX/GNU) mtimes can exceed time.Time's internal range, where After
+// misreports them as past and UnixNano wraps to an arbitrary instant, so the
+// checks use the exact Unix seconds and the stored UnixNano value.
 func extractObjectModTime(mtime, now time.Time) time.Time {
-	if mtime.Unix() <= 0 || mtime.After(now) {
+	sec, ns := mtime.Unix(), mtime.UnixNano()
+	if sec <= 0 || sec > now.Unix() || ns <= 0 || ns > now.UnixNano() {
 		return now
 	}
-	return mtime
+	return time.Unix(0, ns).UTC()
 }
 
 // PutObjectExtractHandler - PUT Object extract is an extended API
