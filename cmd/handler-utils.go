@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/textproto"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -189,6 +191,27 @@ func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (
 	return metadata, nil
 }
 
+// mimeValues returns the values extractMetadataFromMime uses for name: those of
+// the name in v that canonicalizes to it, the last one in sorted order when
+// several differ only in case.
+func mimeValues(v map[string][]string, name string) (values []string, ok bool) {
+	name = http.CanonicalHeaderKey(name)
+	var selected string
+	for key, kv := range v {
+		if http.CanonicalHeaderKey(key) == name && (!ok || key > selected) {
+			selected, values, ok = key, kv, true
+		}
+	}
+	return values, ok
+}
+
+// mimeStorageClass returns the storage class extractMetadataFromMime stores
+// from v, and whether v sets one.
+func mimeStorageClass(v map[string][]string) (string, bool) {
+	values, ok := mimeValues(v, xhttp.AmzStorageClass)
+	return strings.Join(values, ","), ok
+}
+
 // extractMetadata extracts metadata from map values.
 func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[string]string) error {
 	if v == nil {
@@ -197,9 +220,11 @@ func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[
 	}
 
 	nv := make(textproto.MIMEHeader, len(v))
-	for k, kv := range v {
-		// Canonicalize all headers, to remove any duplicates.
-		nv[http.CanonicalHeaderKey(k)] = kv
+	// Canonicalize all headers, to remove any duplicates. Visit the names in
+	// sorted order so that names differing only in case (possible in a query
+	// string) always resolve to the same one, as mimeValues does.
+	for _, k := range slices.Sorted(maps.Keys(v)) {
+		nv[http.CanonicalHeaderKey(k)] = v[k]
 	}
 
 	// Save all supported headers.

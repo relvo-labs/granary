@@ -80,6 +80,45 @@ func TestStorageClassConditionMatchesStoredMetadata(t *testing.T) {
 	}
 }
 
+// CopyObject's condition must match the storage class getCpObjMetadataFromHeader
+// writes from the request (none: the source's class is kept).
+func TestCopyObjectStorageClassConditionMatchesMetadata(t *testing.T) {
+	const rrs = storageclass.RRS
+	replace := [2]string{xhttp.AmzMetadataDirective, "REPLACE"}
+	for _, tc := range []struct {
+		name   string
+		query  string
+		header [][2]string
+	}{
+		{name: "none"},
+		{name: "header", header: [][2]string{{xhttp.AmzStorageClass, rrs}}},
+		{name: "header-duplicate", header: [][2]string{{xhttp.AmzStorageClass, rrs}, {xhttp.AmzStorageClass, "STANDARD"}}},
+		{name: "query-lower", query: "x-amz-storage-class=" + rrs},
+		{name: "query-canonical", query: "X-Amz-Storage-Class=" + rrs},
+		{name: "query-canonical-replace", query: "X-Amz-Storage-Class=" + rrs, header: [][2]string{replace}},
+		{name: "query-case-variants-replace", query: "X-Amz-Storage-Class=STANDARD&x-amz-storage-class=&X-AMZ-STORAGE-CLASS=" + rrs, header: [][2]string{replace}},
+		{name: "empty-header-replace", header: [][2]string{{xhttp.AmzStorageClass, ""}, replace}},
+		{name: "empty-header-query-lower", query: "x-amz-storage-class=" + rrs, header: [][2]string{{xhttp.AmzStorageClass, ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := conditionTestRequest(tc.query, tc.header)
+			setStorageClassCondition(req, copyObjectStorageClassCondition)
+			got := conditionLookup(getConditionValues(req, "", auth.AnonymousCredentials), condition.S3XAmzStorageClass)
+			metadata, err := getCpObjMetadataFromHeader(t.Context(), req, map[string]string{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if value, ok := metadata[xhttp.AmzStorageClass]; ok {
+				want = []string{value}
+			}
+			if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
+				t.Errorf("s3:x-amz-storage-class = %q, CopyObject writes %q", got, want)
+			}
+		})
+	}
+}
+
 // storageClassPolicies are installed both as IAM policy (signed user) and as
 // bucket policy (anonymous). Each one decides on the storage class only.
 var storageClassPolicies = []struct {
@@ -258,14 +297,17 @@ func storageClassPostRequest(t *testing.T, bucket, prefix string, cred auth.Cred
 		t.Fatal(err)
 	}
 	encoded := base64.StdEncoding.EncodeToString(raw)
-	form := append([]fanOutAuthField{
-		{"key", prefix + "/upload.txt"}, {"policy", encoded},
+	form := []fanOutAuthField{
+		{"key", prefix + "/upload.txt"},
+		{"policy", encoded},
 		{"x-amz-credential", getCredentialString(cred.AccessKey, "us-east-1", now)},
 		{"x-amz-signature", postPresignSignatureV4(encoded, now, cred.SecretKey, "us-east-1")},
 		{"x-amz-date", now.Format(iso8601DateFormat)},
 		{"x-amz-algorithm", "AWS4-HMAC-SHA256"},
-		{"x-amz-meta-uuid", "1234"}, {"Content-Encoding", "gzip"},
-	}, fields...)
+		{"x-amz-meta-uuid", "1234"},
+		{"Content-Encoding", "gzip"},
+	}
+	form = append(form, fields...)
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	for _, field := range form {

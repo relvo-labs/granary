@@ -1234,6 +1234,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 	for _, target := range authTargets {
 		authReq := r.Clone(r.Context())
+		// The written storage class comes from the form (extractMetadataFromMime
+		// below) or, for fan-out, from each entry's metadata; never from the
+		// HTTP header or URL query.
+		var storageClass []string
+		if len(fanOutEntries) > 0 {
+			if class, ok := target.UserMetadata[xhttp.AmzStorageClass]; ok {
+				storageClass = []string{class}
+			}
+		} else if class, ok := mimeStorageClass(formValues); ok {
+			storageClass = []string{class}
+		}
+		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
 		if len(fanOutEntries) > 0 {
 			requestTags, parseErr := tags.NewTags(target.UserTags, true)
 			if parseErr != nil {

@@ -136,6 +136,8 @@ func reservedTagCondition(name string) bool {
 // Importing every repeated value, or a differently cased, encoded or
 // header/query alias, would let a value the handler ignores satisfy a
 // condition (issue #90). Policies evaluate "any value matches".
+// s3:x-amz-storage-class is likewise reserved and set from the value the
+// write applies (requestStorageClass, setStorageClassCondition).
 var (
 	singleValueConditionHeaders = []string{
 		xhttp.AmzCopySource,
@@ -143,10 +145,35 @@ var (
 		xhttp.AmzServerSideEncryptionCustomerAlgorithm,
 		xhttp.AmzServerSideEncryptionKmsID,
 		xhttp.AmzMetadataDirective,
-		xhttp.AmzStorageClass,
 	}
 	singleValueConditionQueries = []string{"prefix", "delimiter", "max-keys"}
 )
+
+// storageClassConditionKey holds a storageClassResolver for handlers that do not
+// apply the storage class requestStorageClass returns.
+type storageClassConditionKey struct{}
+
+// storageClassResolver returns the s3:x-amz-storage-class values for a request:
+// the storage class the handler applies, or nil when the request sets none.
+type storageClassResolver func(r *http.Request) []string
+
+// setStorageClassCondition makes s3:x-amz-storage-class evaluate resolve(r)
+// instead of requestStorageClass. resolve runs when conditions are built, after
+// r.Form holds the parsed query.
+func setStorageClassCondition(r *http.Request, resolve storageClassResolver) {
+	*r = *r.WithContext(context.WithValue(r.Context(), storageClassConditionKey{}, resolve))
+}
+
+// requestStorageClass returns the storage class PutObject and
+// NewMultipartUpload store (extractMetadataFromReq): the header values joined
+// with ",", otherwise those of the query parameter whose name canonicalizes to
+// X-Amz-Storage-Class.
+func requestStorageClass(r *http.Request) (string, bool) {
+	if class, ok := mimeStorageClass(r.Header); ok {
+		return class, true
+	}
+	return mimeStorageClass(r.Form)
+}
 
 var reservedConditionNames = func() map[string]bool {
 	names := map[string]bool{
@@ -157,6 +184,7 @@ var reservedConditionNames = func() map[string]bool {
 	for _, key := range condition.CommonKeys {
 		names[reservedConditionName(key.Name())] = true
 	}
+	names[reservedConditionName(xhttp.AmzStorageClass)] = true
 	for _, list := range [][]string{singleValueConditionHeaders, singleValueConditionQueries} {
 		for _, name := range list {
 			names[reservedConditionName(name)] = true
@@ -174,12 +202,14 @@ func singleValueConditionValues(r *http.Request) map[string][]string {
 			args[http.CanonicalHeaderKey(name)] = []string{values[0]}
 		}
 	}
-	// CopyObject reads the storage class from the query when the header is
-	// empty or absent (getCpObjMetadataFromHeader).
-	if r.Header.Get(xhttp.AmzStorageClass) == "" {
-		if values := r.Form[xhttp.AmzStorageClass]; len(values) > 0 {
-			args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = []string{values[0]}
+	// The storage class the write applies; see requestStorageClass and
+	// setStorageClassCondition.
+	if resolve, ok := r.Context().Value(storageClassConditionKey{}).(storageClassResolver); ok {
+		if values := resolve(r); values != nil {
+			args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = values
 		}
+	} else if class, ok := requestStorageClass(r); ok {
+		args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = []string{class}
 	}
 	for _, name := range singleValueConditionQueries {
 		if values := r.Form[name]; len(values) > 0 {

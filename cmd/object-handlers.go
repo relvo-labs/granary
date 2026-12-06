@@ -1062,6 +1062,32 @@ func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// copyObjectRequestedStorageClass returns the storage class a CopyObject
+// request sets for any metadata directive: the header, else the lower-case
+// query parameter.
+func copyObjectRequestedStorageClass(r *http.Request) string {
+	sc := r.Header.Get(xhttp.AmzStorageClass)
+	if sc == "" {
+		sc = r.Form.Get(xhttp.AmzStorageClass)
+	}
+	return sc
+}
+
+// copyObjectStorageClassCondition returns the storage class CopyObject applies
+// from the request (getCpObjMetadataFromHeader), or nil when the destination
+// keeps the source's storage class.
+func copyObjectStorageClassCondition(r *http.Request) []string {
+	if sc := copyObjectRequestedStorageClass(r); sc != "" {
+		return []string{sc}
+	}
+	if isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) {
+		if sc, ok := requestStorageClass(r); ok {
+			return []string{sc}
+		}
+	}
+	return nil
+}
+
 // Extract metadata relevant for an CopyObject operation based on conditional
 // header values specified in X-Amz-Metadata-Directive.
 func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta map[string]string) (map[string]string, error) {
@@ -1083,10 +1109,7 @@ func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta m
 	// Storage class is special, it can be replaced regardless of the
 	// metadata directive, if set should be preserved and replaced
 	// to the destination metadata.
-	sc := r.Header.Get(xhttp.AmzStorageClass)
-	if sc == "" {
-		sc = r.Form.Get(xhttp.AmzStorageClass)
-	}
+	sc := copyObjectRequestedStorageClass(r)
 
 	// if x-amz-metadata-directive says REPLACE then
 	// we extract metadata from the input headers.
@@ -1201,6 +1224,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	setStorageClassCondition(r, copyObjectStorageClassCondition)
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -2311,6 +2335,11 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
 			return
 		}
+		requested := []string{sc}
+		setStorageClassCondition(r, func(*http.Request) []string { return requested })
+	} else {
+		// Entries get the default storage class; the query is not read.
+		setStorageClassCondition(r, func(*http.Request) []string { return nil })
 	}
 
 	clientETag, err := etag.FromContentMD5(r.Header)
@@ -2469,8 +2498,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		pReader := NewPutObjReader(rawReader)
 
 		var (
-			versionID string
-			hdrs      http.Header
+			versionID  string
+			hdrs       http.Header
+			entryClass []string // storage class set by the entry's PAX metadata
 		)
 
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
@@ -2490,6 +2520,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 				return err
 			}
 			maps.Copy(metadata, m)
+			if class, ok := m[xhttp.AmzStorageClass]; ok {
+				entryClass = []string{class}
+			}
 		} else {
 			versionID = r.Form.Get(xhttp.VersionID)
 			hdrs = r.Header
@@ -2501,6 +2534,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		authReq := r.Clone(r.Context())
+		if entryClass != nil {
+			setStorageClassCondition(authReq, func(*http.Request) []string { return entryClass })
+		}
 		setExistingObjectTagsForVersion(authReq, "", versionID)
 		existing, tagErr := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
 		if tagErr == nil {
