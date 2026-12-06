@@ -130,6 +130,24 @@ func reservedTagCondition(name string) bool {
 		name == "requestobjecttagkeys"
 }
 
+// Request condition keys whose handlers read a single value from one source:
+// the first value of the header (http.Header.Get) or of the exact query
+// parameter (url.Values.Get). getConditionValues imports exactly that value.
+// Importing every repeated value, or a differently cased, encoded or
+// header/query alias, would let a value the handler ignores satisfy a
+// condition (issue #90). Policies evaluate "any value matches".
+var (
+	singleValueConditionHeaders = []string{
+		xhttp.AmzCopySource,
+		xhttp.AmzServerSideEncryption,
+		xhttp.AmzServerSideEncryptionCustomerAlgorithm,
+		xhttp.AmzServerSideEncryptionKmsID,
+		xhttp.AmzMetadataDirective,
+		xhttp.AmzStorageClass,
+	}
+	singleValueConditionQueries = []string{"prefix", "delimiter", "max-keys"}
+)
+
 var reservedConditionNames = func() map[string]bool {
 	names := map[string]bool{
 		"versionid": true, "object-lock-mode": true, "object-lock-legal-hold": true,
@@ -139,8 +157,50 @@ var reservedConditionNames = func() map[string]bool {
 	for _, key := range condition.CommonKeys {
 		names[reservedConditionName(key.Name())] = true
 	}
+	for _, list := range [][]string{singleValueConditionHeaders, singleValueConditionQueries} {
+		for _, name := range list {
+			names[reservedConditionName(name)] = true
+		}
+	}
 	return names
 }()
+
+// singleValueConditionValues returns the request condition values that the
+// handlers actually read; see singleValueConditionHeaders.
+func singleValueConditionValues(r *http.Request) map[string][]string {
+	args := make(map[string][]string)
+	for _, name := range singleValueConditionHeaders {
+		if values := r.Header.Values(name); len(values) > 0 {
+			args[http.CanonicalHeaderKey(name)] = []string{values[0]}
+		}
+	}
+	// CopyObject reads the storage class from the query when the header is
+	// empty or absent (getCpObjMetadataFromHeader).
+	if r.Header.Get(xhttp.AmzStorageClass) == "" {
+		if values := r.Form[xhttp.AmzStorageClass]; len(values) > 0 {
+			args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = []string{values[0]}
+		}
+	}
+	for _, name := range singleValueConditionQueries {
+		if values := r.Form[name]; len(values) > 0 {
+			args[name] = []string{values[0]}
+		}
+	}
+	// Object lock parsers use the first header value. Use the lower-case
+	// condition name, which isPutRetentionAllowed overrides with the mode and
+	// date it applies (e.g. from a PutObjectRetention body); a canonical
+	// "Object-Lock-Mode" entry would take precedence in lookup.
+	for _, name := range []string{
+		xhttp.AmzObjectLockMode,
+		xhttp.AmzObjectLockLegalHold,
+		xhttp.AmzObjectLockRetainUntilDate,
+	} {
+		if values := r.Header.Values(name); len(values) > 0 {
+			args[strings.ToLower(strings.TrimPrefix(name, "X-Amz-"))] = []string{values[0]}
+		}
+	}
+	return args
+}
 
 func reservedConditionInput(name string, claims map[string]any) bool {
 	if reservedTagCondition(name) || reservedConditionNames[reservedConditionName(name)] {
@@ -257,14 +317,13 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		args["x-amz-content-sha256"] = values
 	}
 
+	// The raw import below skips these keys (reserved names) and their aliases.
+	maps.Copy(args, singleValueConditionValues(r))
 	for _, objLock := range []string{
 		xhttp.AmzObjectLockMode,
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
-		}
 		cloneHeader.Del(objLock)
 	}
 
