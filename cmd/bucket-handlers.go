@@ -1242,12 +1242,19 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		authReq := r.Clone(r.Context())
 		var entryMetadata map[string]string
 		var lockHeaders http.Header
+		// The written storage class comes from the form (extractMetadataFromMime
+		// below) or, for fan-out, from the entry metadata fanOutEntryMetadata
+		// returns and the write stores; never from the HTTP header or URL query.
+		var storageClass []string
 		if len(fanOutEntries) > 0 {
 			var code APIErrorCode
 			entryMetadata, lockHeaders, code = fanOutEntryMetadata(ctx, target.UserMetadata)
 			if code != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 				return
+			}
+			if class, ok := entryMetadata[xhttp.AmzStorageClass]; ok {
+				storageClass = []string{class}
 			}
 			// Only entry fields control the lock state being authorized. Outer
 			// HTTP headers must not supply conditions for different lock values.
@@ -1265,7 +1272,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return
 			}
 			setRequestObjectTags(authReq, requestTags.String())
+		} else if class, ok := mimeStorageClass(formValues); ok {
+			storageClass = []string{class}
 		}
+		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
 		conditionValues := getConditionValues(authReq, "", cred)
 		if len(fanOutEntries) > 0 {

@@ -130,6 +130,51 @@ func reservedTagCondition(name string) bool {
 		name == "requestobjecttagkeys"
 }
 
+// Request condition keys whose handlers read a single value from one source:
+// the first value of the header (http.Header.Get) or of the exact query
+// parameter (url.Values.Get). getConditionValues imports exactly that value.
+// Importing every repeated value, or a differently cased, encoded or
+// header/query alias, would let a value the handler ignores satisfy a
+// condition (issue #90). Policies evaluate "any value matches".
+// s3:x-amz-storage-class is likewise reserved and set from the value the
+// write applies (requestStorageClass, setStorageClassCondition).
+var (
+	singleValueConditionHeaders = []string{
+		xhttp.AmzCopySource,
+		xhttp.AmzServerSideEncryption,
+		xhttp.AmzServerSideEncryptionCustomerAlgorithm,
+		xhttp.AmzServerSideEncryptionKmsID,
+		xhttp.AmzMetadataDirective,
+	}
+	singleValueConditionQueries = []string{"prefix", "delimiter", "max-keys"}
+)
+
+// storageClassConditionKey holds a storageClassResolver for handlers that do not
+// apply the storage class requestStorageClass returns.
+type storageClassConditionKey struct{}
+
+// storageClassResolver returns the s3:x-amz-storage-class values for a request:
+// the storage class the handler applies, or nil when the request sets none.
+type storageClassResolver func(r *http.Request) []string
+
+// setStorageClassCondition makes s3:x-amz-storage-class evaluate resolve(r)
+// instead of requestStorageClass. resolve runs when conditions are built, after
+// r.Form holds the parsed query.
+func setStorageClassCondition(r *http.Request, resolve storageClassResolver) {
+	*r = *r.WithContext(context.WithValue(r.Context(), storageClassConditionKey{}, resolve))
+}
+
+// requestStorageClass returns the storage class PutObject and
+// NewMultipartUpload store (extractMetadataFromReq): the header values joined
+// with ",", otherwise those of the query parameter whose name canonicalizes to
+// X-Amz-Storage-Class.
+func requestStorageClass(r *http.Request) (string, bool) {
+	if class, ok := mimeStorageClass(r.Header); ok {
+		return class, true
+	}
+	return mimeStorageClass(r.Form)
+}
+
 var reservedConditionNames = func() map[string]bool {
 	names := map[string]bool{
 		"versionid": true, "object-lock-mode": true, "object-lock-legal-hold": true,
@@ -139,8 +184,53 @@ var reservedConditionNames = func() map[string]bool {
 	for _, key := range condition.CommonKeys {
 		names[reservedConditionName(key.Name())] = true
 	}
+	names[reservedConditionName(xhttp.AmzStorageClass)] = true
+	for _, list := range [][]string{singleValueConditionHeaders, singleValueConditionQueries} {
+		for _, name := range list {
+			names[reservedConditionName(name)] = true
+		}
+	}
 	return names
 }()
+
+// singleValueConditionValues returns the request condition values that the
+// handlers actually read; see singleValueConditionHeaders.
+func singleValueConditionValues(r *http.Request) map[string][]string {
+	args := make(map[string][]string)
+	for _, name := range singleValueConditionHeaders {
+		if values := r.Header.Values(name); len(values) > 0 {
+			args[http.CanonicalHeaderKey(name)] = []string{values[0]}
+		}
+	}
+	// The storage class the write applies; see requestStorageClass and
+	// setStorageClassCondition.
+	if resolve, ok := r.Context().Value(storageClassConditionKey{}).(storageClassResolver); ok {
+		if values := resolve(r); values != nil {
+			args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = values
+		}
+	} else if class, ok := requestStorageClass(r); ok {
+		args[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = []string{class}
+	}
+	for _, name := range singleValueConditionQueries {
+		if values := r.Form[name]; len(values) > 0 {
+			args[name] = []string{values[0]}
+		}
+	}
+	// Object lock parsers use the first header value. Use the lower-case
+	// condition name, which isPutRetentionAllowed overrides with the mode and
+	// date it applies (e.g. from a PutObjectRetention body); a canonical
+	// "Object-Lock-Mode" entry would take precedence in lookup.
+	for _, name := range []string{
+		xhttp.AmzObjectLockMode,
+		xhttp.AmzObjectLockLegalHold,
+		xhttp.AmzObjectLockRetainUntilDate,
+	} {
+		if values := r.Header.Values(name); len(values) > 0 {
+			args[strings.ToLower(strings.TrimPrefix(name, "X-Amz-"))] = []string{values[0]}
+		}
+	}
+	return args
+}
 
 func reservedConditionInput(name string, claims map[string]any) bool {
 	if reservedTagCondition(name) || reservedConditionNames[reservedConditionName(name)] {
@@ -257,14 +347,13 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		args["x-amz-content-sha256"] = values
 	}
 
+	// The raw import below skips these keys (reserved names) and their aliases.
+	maps.Copy(args, singleValueConditionValues(r))
 	for _, objLock := range []string{
 		xhttp.AmzObjectLockMode,
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
-		}
 		cloneHeader.Del(objLock)
 	}
 
