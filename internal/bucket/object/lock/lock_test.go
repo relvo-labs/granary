@@ -678,3 +678,50 @@ func TestToString(t *testing.T) {
 		}
 	}
 }
+
+// Request headers match the canonical values case-insensitively for ASCII
+// letters only. Unicode case mapping must not turn a value into a valid one
+// (U+0131 upper-cases to 'I', U+017F to 'S'), or a policy condition on the raw
+// value would differ from the mode or status that is stored (issue #143).
+func TestParseObjectLockHeadersASCIIOnly(t *testing.T) {
+	future := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	for _, tc := range []struct {
+		mode string
+		want RetMode
+		err  error
+	}{
+		{"GOVERNANCE", RetGovernance, nil},
+		{"COMPLIANCE", RetCompliance, nil},
+		{"compliance", RetCompliance, nil},
+		{"gOvErNaNcE", RetGovernance, nil},
+		{"complıance", "", ErrUnknownWORMModeDirective},
+		{"COMPLıANCE", "", ErrUnknownWORMModeDirective},
+		{"ＣOMPLIANCE", "", ErrUnknownWORMModeDirective},
+		{"COMPLIANCE​", "", ErrUnknownWORMModeDirective},
+		{"COMPLIANCE ", "", ErrUnknownWORMModeDirective},
+		{"", "", ErrObjectLockInvalidHeaders},
+	} {
+		h := http.Header{AmzObjectLockMode: {tc.mode}, AmzObjectLockRetainUntilDate: {future}}
+		mode, _, err := ParseObjectLockRetentionHeaders(h)
+		if !errors.Is(err, tc.err) || (err == nil && mode != tc.want) {
+			t.Errorf("mode %q: got (%q, %v), want (%q, %v)", tc.mode, mode, err, tc.want, tc.err)
+		}
+	}
+	for _, tc := range []struct {
+		hold string
+		want LegalHoldStatus
+		err  error
+	}{
+		{"ON", LegalHoldOn, nil},
+		{"on", LegalHoldOn, nil},
+		{"oFf", LegalHoldOff, nil},
+		{"ＯN", "", ErrUnknownWORMModeDirective},
+		{"Oɴ", "", ErrUnknownWORMModeDirective},
+		{"ON\u0000", "", ErrUnknownWORMModeDirective},
+	} {
+		hold, err := ParseObjectLockLegalHoldHeaders(http.Header{AmzObjectLockLegalHold: {tc.hold}})
+		if !errors.Is(err, tc.err) || (err == nil && hold.Status != tc.want) {
+			t.Errorf("legal hold %q: got (%q, %v), want (%q, %v)", tc.hold, hold.Status, err, tc.want, tc.err)
+		}
+	}
+}
