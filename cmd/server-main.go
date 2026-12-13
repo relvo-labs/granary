@@ -49,7 +49,6 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/bandwidth"
 	"github.com/relvo-labs/granary/internal/color"
 	"github.com/relvo-labs/granary/internal/config"
-	"github.com/relvo-labs/granary/internal/config/api"
 	"github.com/relvo-labs/granary/internal/handlers"
 	"github.com/relvo-labs/granary/internal/hash/sha256"
 	xhttp "github.com/relvo-labs/granary/internal/http"
@@ -808,18 +807,11 @@ func serverMain(ctx *cli.Context) {
 	// Load the root credentials from the shell environment or from
 	// the config file if not defined, set the default one.
 	bootstrapTrace("rootCredentials", func() {
-		cred := loadRootCredentials()
-		if !cred.IsValid() && (env.Get(api.EnvAPIRootAccess, config.EnableOn) == config.EnableOff) {
-			// Generate KMS based credentials if root access is disabled
-			// and no ENV is set.
-			cred = autoGenerateRootCredentials()
+		cred, err := bootstrapRootCredentials()
+		if err != nil {
+			logger.Fatal(err, "Unable to start the server")
 		}
 
-		if !cred.IsValid() {
-			cred = auth.DefaultCredentials
-		}
-
-		var err error
 		globalNodeAuthToken, err = authenticateNode(cred.AccessKey, cred.SecretKey)
 		if err != nil {
 			logger.Fatal(err, "Unable to generate internode credentials")
@@ -984,6 +976,16 @@ func serverMain(ctx *cli.Context) {
 			warnings = append(warnings, color.YellowBold("Strict AWS S3 compatible incoming PUT, POST content payload validation is turned off, caution is advised do not use in production"))
 		}
 	})
+	if err == nil {
+		// Root access may also be turned off by the persisted 'api'
+		// configuration, which is only known after the config is loaded.
+		globalServerConfigMu.RLock()
+		cerr := validateRootCredentialsForConfig(globalActiveCred, globalServerConfig)
+		globalServerConfigMu.RUnlock()
+		if cerr != nil {
+			logger.Fatal(cerr, "Unable to start the server")
+		}
+	}
 	if globalActiveCred.Equal(auth.DefaultCredentials) {
 		msg := fmt.Sprintf("Detected default credentials '%s', we recommend that you change these values with 'MINIO_ROOT_USER' and 'MINIO_ROOT_PASSWORD' environment variables",
 			globalActiveCred)

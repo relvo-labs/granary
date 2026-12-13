@@ -1,0 +1,292 @@
+// Copyright (c) 2026 Granary contributors.
+//
+// This file is part of Granary, an unofficial fork derived from MinIO.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package cmd
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/relvo-labs/granary/internal/auth"
+	"github.com/relvo-labs/granary/internal/config"
+	"github.com/relvo-labs/granary/internal/config/api"
+	"github.com/relvo-labs/granary/internal/kms"
+)
+
+// Issue #161: the root secret also signs internode (storage, peer, lock and
+// grid) and STS tokens. With root API access turned off and no root
+// credentials configured, the server used to start with the public default
+// credentials, so anyone reaching the API port could mint internode tokens.
+
+// Synthetic test-only values; not used by any deployment.
+const (
+	testStrongRootUser     = "granary-test-root"
+	testStrongRootPassword = "test-only-root-secret-0123456789"
+)
+
+// setupRootCredentialBootstrap clears every source of root credentials and
+// restores the process state touched by bootstrapRootCredentials.
+func setupRootCredentialBootstrap(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		config.EnvRootUser, config.EnvRootPassword,
+		config.EnvAccessKey, config.EnvSecretKey,
+		api.EnvAPIRootAccess,
+	} {
+		t.Setenv(key, "")
+	}
+	prevKMS, prevCred, prevViaEnv := GlobalKMS, globalActiveCred, globalCredViaEnv
+	prevUser, prevPwd := globalServerCtxt.RootUser, globalServerCtxt.RootPwd
+	t.Cleanup(func() {
+		GlobalKMS, globalActiveCred, globalCredViaEnv = prevKMS, prevCred, prevViaEnv
+		globalServerCtxt.RootUser, globalServerCtxt.RootPwd = prevUser, prevPwd
+	})
+	// Bootstrap runs before any root credential is active.
+	GlobalKMS, globalActiveCred = nil, auth.Credentials{}
+	globalServerCtxt.RootUser, globalServerCtxt.RootPwd = "", ""
+}
+
+func newTestBuiltinKMS(t *testing.T) *kms.KMS {
+	t.Helper()
+	k, err := kms.NewBuiltin("root-credentials-test-key", bytes.Repeat([]byte{0x2a}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// defaultCredentialTokenAccepted reports whether an internode token signed
+// with the public default credentials authenticates when cred is active.
+func defaultCredentialTokenAccepted(t *testing.T, cred auth.Credentials) bool {
+	t.Helper()
+	prev := globalActiveCred
+	defer func() { globalActiveCred = prev }()
+	globalActiveCred = cred
+	token, err := authenticateNode(auth.DefaultAccessKey, auth.DefaultSecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return validateStorageRequestToken(token) == nil
+}
+
+// rootAccessDisabledAtRuntime mirrors how the running server interprets
+// MINIO_API_ROOT_ACCESS: only the exact value "on" keeps root access.
+func rootAccessDisabledAtRuntime(t *testing.T) bool {
+	t.Helper()
+	cfg, err := api.LookupConfig(api.DefaultKVS.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return !cfg.RootAccess
+}
+
+func assertRefusedDefaultRootCredentials(t *testing.T, cred auth.Credentials, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("startup accepted root credentials equal to the public defaults while root access is disabled (forged internode token accepted: %v)",
+			defaultCredentialTokenAccepted(t, cred))
+	}
+	var cerr config.Err
+	if !errors.As(err, &cerr) {
+		t.Fatalf("expected a config.Err, got %T: %v", err, err)
+	}
+	msg := err.Error()
+	for _, want := range []string{config.EnvRootUser, config.EnvRootPassword} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not mention %s", msg, want)
+		}
+	}
+	if strings.Contains(msg, auth.DefaultSecretKey) {
+		t.Errorf("error %q must not contain the secret value", msg)
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesDefaultsWhenRootDisabled(t *testing.T) {
+	// Every value except the exact "on" turns root access off at runtime.
+	for _, value := range []string{"off", "OFF", "Off", " off ", "false", "no", "0", "disable", "ON", "On"} {
+		t.Run("MINIO_API_ROOT_ACCESS="+value, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			t.Setenv(api.EnvAPIRootAccess, value)
+			if !rootAccessDisabledAtRuntime(t) {
+				t.Fatalf("test assumption: %q must disable root access at runtime", value)
+			}
+			cred, err := bootstrapRootCredentials()
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesExplicitDefaultsWhenRootDisabled(t *testing.T) {
+	cases := map[string][2]string{
+		"root":   {config.EnvRootUser, config.EnvRootPassword},
+		"legacy": {config.EnvAccessKey, config.EnvSecretKey},
+	}
+	for name, keys := range cases {
+		t.Run(name, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+			t.Setenv(keys[0], auth.DefaultAccessKey)
+			t.Setenv(keys[1], auth.DefaultSecretKey)
+			cred, err := bootstrapRootCredentials()
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesPartialEnvWhenRootDisabled(t *testing.T) {
+	// A lone user or password is not a configured credential.
+	for _, key := range []string{config.EnvRootUser, config.EnvRootPassword} {
+		t.Run(key, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+			t.Setenv(key, testStrongRootPassword)
+			cred, err := bootstrapRootCredentials()
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesWhenKMSNotDerivingRootDisabled(t *testing.T) {
+	// KMS derivation is only attempted for the documented value "off";
+	// other disabling values must not fall back to the defaults either.
+	setupRootCredentialBootstrap(t)
+	GlobalKMS = newTestBuiltinKMS(t)
+	t.Setenv(api.EnvAPIRootAccess, "OFF")
+	cred, err := bootstrapRootCredentials()
+	assertRefusedDefaultRootCredentials(t, cred, err)
+}
+
+func TestBootstrapRootCredentialsRootEnabledKeepsDefaults(t *testing.T) {
+	for _, value := range []string{"", config.EnableOn} {
+		t.Run("MINIO_API_ROOT_ACCESS="+value, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			t.Setenv(api.EnvAPIRootAccess, value)
+			cred, err := bootstrapRootCredentials()
+			if err != nil {
+				t.Fatalf("root access enabled must keep starting with default credentials: %v", err)
+			}
+			if !cred.Equal(auth.DefaultCredentials) {
+				t.Fatalf("expected default credentials, got access key %q", cred.AccessKey)
+			}
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRootDisabledWithConfiguredCredentials(t *testing.T) {
+	cases := map[string]func(t *testing.T){
+		"root env": func(t *testing.T) {
+			t.Setenv(config.EnvRootUser, testStrongRootUser)
+			t.Setenv(config.EnvRootPassword, testStrongRootPassword)
+		},
+		"legacy env": func(t *testing.T) {
+			t.Setenv(config.EnvAccessKey, testStrongRootUser)
+			t.Setenv(config.EnvSecretKey, testStrongRootPassword)
+		},
+		"config file": func(_ *testing.T) {
+			globalServerCtxt.RootUser, globalServerCtxt.RootPwd = testStrongRootUser, testStrongRootPassword
+		},
+	}
+	for name, configure := range cases {
+		for _, value := range []string{config.EnableOff, "OFF"} {
+			t.Run(name+"/"+value, func(t *testing.T) {
+				setupRootCredentialBootstrap(t)
+				t.Setenv(api.EnvAPIRootAccess, value)
+				configure(t)
+				cred, err := bootstrapRootCredentials()
+				if err != nil {
+					t.Fatalf("configured root credentials must start: %v", err)
+				}
+				if cred.AccessKey != testStrongRootUser || cred.SecretKey != testStrongRootPassword {
+					t.Fatalf("unexpected root access key %q", cred.AccessKey)
+				}
+				if defaultCredentialTokenAccepted(t, cred) {
+					t.Fatal("token signed with default credentials accepted")
+				}
+			})
+		}
+	}
+}
+
+func TestBootstrapRootCredentialsRootDisabledWithKMSDerivedCredentials(t *testing.T) {
+	setupRootCredentialBootstrap(t)
+	GlobalKMS = newTestBuiltinKMS(t)
+	t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+	cred, err := bootstrapRootCredentials()
+	if err != nil {
+		t.Fatalf("KMS derived root credentials must start: %v", err)
+	}
+	if !cred.IsValid() || cred.Equal(auth.DefaultCredentials) {
+		t.Fatal("expected valid, non-default KMS derived credentials")
+	}
+	again, err := bootstrapRootCredentials()
+	if err != nil || !again.Equal(cred) {
+		t.Fatal("KMS derived credentials must be deterministic across nodes")
+	}
+	if defaultCredentialTokenAccepted(t, cred) {
+		t.Fatal("token signed with default credentials accepted")
+	}
+}
+
+func TestBootstrapRootCredentialsConfiguredCredentialsWinOverKMS(t *testing.T) {
+	setupRootCredentialBootstrap(t)
+	GlobalKMS = newTestBuiltinKMS(t)
+	t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+	t.Setenv(config.EnvRootUser, testStrongRootUser)
+	t.Setenv(config.EnvRootPassword, testStrongRootPassword)
+	cred, err := bootstrapRootCredentials()
+	if err != nil || cred.AccessKey != testStrongRootUser {
+		t.Fatalf("configured credentials must be used: %v", err)
+	}
+}
+
+func testServerConfigWithRootAccess(value string) config.Config {
+	kvs := api.DefaultKVS.Clone()
+	if value != "" {
+		kvs.Set("root_access", value)
+	}
+	return config.Config{config.APISubSys: map[string]config.KVS{config.Default: kvs}}
+}
+
+func TestValidateRootCredentialsForConfig(t *testing.T) {
+	strong := auth.Credentials{AccessKey: testStrongRootUser, SecretKey: testStrongRootPassword}
+	cases := []struct {
+		name      string
+		envValue  string
+		cfgValue  string
+		cred      auth.Credentials
+		wantError bool
+	}{
+		{name: "config off, default creds", cfgValue: config.EnableOff, cred: auth.DefaultCredentials, wantError: true},
+		{name: "config OFF, default creds", cfgValue: "OFF", cred: auth.DefaultCredentials, wantError: true},
+		{name: "config on, env off, default creds", envValue: config.EnableOff, cfgValue: config.EnableOn, cred: auth.DefaultCredentials, wantError: true},
+		{name: "config default, default creds", cred: auth.DefaultCredentials},
+		{name: "config on, default creds", cfgValue: config.EnableOn, cred: auth.DefaultCredentials},
+		{name: "config off, env on, default creds", envValue: config.EnableOn, cfgValue: config.EnableOff, cred: auth.DefaultCredentials},
+		{name: "config off, strong creds", cfgValue: config.EnableOff, cred: strong},
+		{name: "env off, strong creds", envValue: config.EnableOff, cred: strong},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(api.EnvAPIRootAccess, tc.envValue)
+			err := validateRootCredentialsForConfig(tc.cred, testServerConfigWithRootAccess(tc.cfgValue))
+			if tc.wantError {
+				assertRefusedDefaultRootCredentials(t, tc.cred, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRootCredentialsForConfigWithoutConfig(t *testing.T) {
+	t.Setenv(api.EnvAPIRootAccess, "")
+	if err := validateRootCredentialsForConfig(auth.DefaultCredentials, nil); err != nil {
+		t.Fatalf("missing config must not refuse startup: %v", err)
+	}
+}
