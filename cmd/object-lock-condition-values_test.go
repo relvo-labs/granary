@@ -97,6 +97,9 @@ func TestAPIObjectLockConditionValuesMatchStored(t *testing.T) {
 			{name: "duplicate-first-denied", header: mode("compliance", "GOVERNANCE"), want: http.StatusForbidden},
 			{name: "dotless-i", header: mode("complıance"), want: http.StatusBadRequest},
 			{name: "dotless-i-upper", header: mode("COMPLıANCE"), want: http.StatusBadRequest},
+			// Header values are not URL-decoded or split on commas.
+			{name: "url-encoded", header: mode("%43OMPLIANCE"), want: http.StatusBadRequest},
+			{name: "comma-joined", header: mode("COMPLIANCE,GOVERNANCE"), want: http.StatusBadRequest},
 			{name: "duplicate-first-allowed", header: mode("GOVERNANCE", "COMPLIANCE"), want: http.StatusOK, mode: "GOVERNANCE", date: untilNorm},
 			{name: "governance-lower", header: mode("governance"), want: http.StatusOK, mode: "GOVERNANCE", date: untilNorm},
 		}
@@ -106,6 +109,8 @@ func TestAPIObjectLockConditionValuesMatchStored(t *testing.T) {
 			{name: "mixed", header: hold("On"), want: http.StatusForbidden},
 			{name: "duplicate-first-denied", header: hold("on", "OFF"), want: http.StatusForbidden},
 			{name: "fullwidth", header: hold("ＯＮ"), want: http.StatusBadRequest},
+			{name: "url-encoded", header: hold("%4FN"), want: http.StatusBadRequest},
+			{name: "comma-joined", header: hold("ON,OFF"), want: http.StatusBadRequest},
 			{name: "off-lower", header: hold("off"), want: http.StatusOK, hold: "OFF"},
 		}
 		dateCases := []lockCase{
