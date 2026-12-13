@@ -44,7 +44,7 @@ The server binds only to loopback; the browser console is disabled for this test
 
 Prerequisites: Linux, Git, a Go toolchain, Python 3 (port check and random
 credentials), and curl. [go.mod](go.mod) declares minimum language **Go 1.26.0**
-and preferred toolchain **Go 1.27.4**. Use Go 1.27.4 on `PATH` for this example.
+and preferred toolchain **Go 1.27.5**. Use Go 1.27.5 on `PATH` for this example.
 The build uses two Go processors and a 3 GiB Go memory target; these are runtime
 tuning values, not a hard memory cap or deployment sizing guidance.
 
@@ -168,7 +168,7 @@ you can remove the disposable checkout separately after finishing evaluation.
 ## Inherited references
 
 The root [Dockerfile](Dockerfile) builds `granary` from this checkout with Go
-1.27.4. To inspect the published release, use its version tag and index digest:
+1.27.5. To inspect the published release, use its version tag and index digest:
 
 ```sh
 docker pull docker.io/neil0628/granary:v2026.11.22@sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9
