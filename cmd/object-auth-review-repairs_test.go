@@ -177,7 +177,7 @@ func TestReservedConditionValuesRetained(t *testing.T) {
 		condition.S3VersionID:                 "v1",
 		condition.S3ObjectLockMode:            "GOVERNANCE",
 		condition.S3ObjectLockLegalHold:       "ON",
-		condition.S3ObjectLockRetainUntilDate: until,
+		condition.S3ObjectLockRetainUntilDate: "2030-01-01T00:00:00.000Z", // as stored (#143)
 		condition.S3XAmzContentSha256:         emptySHA256,
 		condition.S3SignatureAge:              "42",
 		condition.S3LocationConstraint:        "us-east-1",

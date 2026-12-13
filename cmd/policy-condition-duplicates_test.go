@@ -74,13 +74,14 @@ func TestPolicyConditionSingleHandlerValue(t *testing.T) {
 		{name: "max-keys/duplicate", key: condition.S3MaxKeys, query: "max-keys=1000&max-keys=10", want: []string{"1000"}},
 		{name: "max-keys/header-alias", key: condition.S3MaxKeys, query: "max-keys=1000", header: [][2]string{{"Max-Keys", "10"}}, want: []string{"1000"}},
 
-		// Object lock headers: http.Header.Get / h[key][0].
+		// Object lock headers: http.Header.Get / h[key][0], as the write
+		// stores it (the retain-until date in milliseconds, #143).
 		{name: "lock-mode/single", key: condition.S3ObjectLockMode, header: [][2]string{{xhttp.AmzObjectLockMode, "GOVERNANCE"}}, want: []string{"GOVERNANCE"}},
 		{name: "lock-mode/duplicate", key: condition.S3ObjectLockMode, header: [][2]string{{xhttp.AmzObjectLockMode, "COMPLIANCE"}, {xhttp.AmzObjectLockMode, "GOVERNANCE"}}, want: []string{"COMPLIANCE"}},
 		{name: "lock-mode/case-duplicate", key: condition.S3ObjectLockMode, header: [][2]string{{"x-amz-object-lock-mode", "COMPLIANCE"}, {"X-AMZ-OBJECT-LOCK-MODE", "GOVERNANCE"}}, want: []string{"COMPLIANCE"}},
 		{name: "lock-mode/query", key: condition.S3ObjectLockMode, query: "object-lock-mode=GOVERNANCE&X-Amz-Object-Lock-Mode=GOVERNANCE"},
 		{name: "lock-legal-hold/duplicate", key: condition.S3ObjectLockLegalHold, header: [][2]string{{xhttp.AmzObjectLockLegalHold, "ON"}, {xhttp.AmzObjectLockLegalHold, "OFF"}}, want: []string{"ON"}},
-		{name: "lock-retain-until/duplicate", key: condition.S3ObjectLockRetainUntilDate, header: [][2]string{{xhttp.AmzObjectLockRetainUntilDate, "2040-01-01T00:00:00Z"}, {xhttp.AmzObjectLockRetainUntilDate, "2030-01-01T00:00:00Z"}}, want: []string{"2040-01-01T00:00:00Z"}},
+		{name: "lock-retain-until/duplicate", key: condition.S3ObjectLockRetainUntilDate, header: [][2]string{{xhttp.AmzObjectLockRetainUntilDate, "2040-01-01T00:00:00Z"}, {xhttp.AmzObjectLockRetainUntilDate, "2030-01-01T00:00:00Z"}}, want: []string{"2040-01-01T00:00:00.000Z"}},
 
 		// SSE headers: crypto parsers use http.Header.Get and never read the query.
 		{name: "sse/single", key: condition.S3XAmzServerSideEncryption, header: [][2]string{{sse, "AES256"}}, want: []string{"AES256"}},
