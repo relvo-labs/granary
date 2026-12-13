@@ -697,7 +697,7 @@ func TestParseObjectLockHeadersASCIIOnly(t *testing.T) {
 		{"complıance", "", ErrUnknownWORMModeDirective},
 		{"COMPLıANCE", "", ErrUnknownWORMModeDirective},
 		{"ＣOMPLIANCE", "", ErrUnknownWORMModeDirective},
-		{"COMPLIANCE​", "", ErrUnknownWORMModeDirective},
+		{"COMPLIANCE\u200b", "", ErrUnknownWORMModeDirective},
 		{"COMPLIANCE ", "", ErrUnknownWORMModeDirective},
 		{"", "", ErrObjectLockInvalidHeaders},
 	} {
