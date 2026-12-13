@@ -71,3 +71,23 @@ Also:
   them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
+
+## Replication into Object Lock protected versions
+
+Since issue #178, `s3:ReplicateObject` and `X-Amz-Replication-Status: REPLICA`
+do not permit replacing the content of an existing version protected by active
+COMPLIANCE retention or legal hold. Active GOVERNANCE retention requires both
+`X-Amz-Bypass-Governance-Retention: true` and
+`s3:BypassGovernanceRetention`; ordinary replication sends no bypass.
+
+Only metadata-only CopyObject replication within the same bucket, object and
+version may synchronize tags, retention, legal hold and other metadata.
+Copies that rewrite data (including storage class or checksum changes) are
+content writes and are subject to the lock. Missing destination versions and
+unprotected versions continue to accept replica content.
+
+When upgrading, review replication failures and resync or repair workflows
+that previously replaced protected destination content. Such conflicts now
+fail with the existing WORM error and require manual resolution; periodic
+retries do not override the lock. This change adds no configuration or
+storage-format migration.

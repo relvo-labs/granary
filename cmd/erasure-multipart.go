@@ -815,6 +815,7 @@ func (er erasureObjects) GetMultipartInfo(ctx context.Context, bucket, object, u
 		return result, toObjectErr(err, bucket, object, uploadID)
 	}
 
+	result.VersionID = fi.VersionID
 	result.UserDefined = cloneMSS(fi.Metadata)
 	return result, nil
 }

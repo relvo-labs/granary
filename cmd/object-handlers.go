@@ -1302,6 +1302,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(dstBucket)
+	encryptionRequested := crypto.Requested(r.Header)
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
 		AutoEncrypt: globalAutoEncryption,
 	})
@@ -1398,6 +1399,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	defer gr.Close()
 	srcInfo := gr.ObjInfo
 
+	// The replica-status gate above checked ReplicateObject permission.
+	// Metadata replication is a self-copy of the exact destination version.
+	metadataReplication := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() && cpSrcDstSame &&
+		srcOpts.VersionID == dstOpts.VersionID &&
+		(srcInfo.VersionID == dstOpts.VersionID || (srcInfo.VersionID == "" && dstOpts.VersionID == nullVersionID))
+
 	// maximum Upload size for object in a single CopyObject operation.
 	if isMaxObjectSize(srcInfo.Size) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
@@ -1493,6 +1500,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	isSourceEncrypted := sseCopyC || sseCopyS3 || sseCopyKMS
 	isTargetEncrypted := sseC || sseS3 || sseKMS
+	// Bucket defaults apply to content writes, not replication updates to an
+	// existing version's metadata. Explicit encryption changes still rewrite.
+	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy &&
+		!encryptionRequested && !hash.NewChecksumHeader(r.Header).IsSet() {
+		isTargetEncrypted = false
+	}
 
 	if sseC {
 		newKey, err = ParseSSECustomerRequest(r)
@@ -1536,7 +1549,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = true
 		srcInfo.keyRotation = true
 	} else {
-		if isSourceEncrypted || isTargetEncrypted {
+		if isTargetEncrypted || (isSourceEncrypted && !metadataReplication) {
 			// We are not only copying just metadata instead
 			// we are creating a new object at this point, even
 			// if source and destination are same objects.
@@ -1572,7 +1585,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			dstOpts.WantServerSideChecksumType = headerChecksumType.Base()
 			srcInfo.Reader.AddServerSideChecksumHasher(headerChecksumType)
 			dstOpts.WantChecksum = nil
-		} else {
+		} else if !metadataReplication || !srcInfo.metadataOnly {
 			// Check the source object for checksum.
 			// If Checksum is not encrypted, decryptChecksum will be a no-op and return
 			// the already unencrypted value.
@@ -1616,9 +1629,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			reader = etag.Wrap(encReader, srcInfo.Reader)
 		}
 
-		if isSourceEncrypted {
-			// Remove all source encrypted related metadata to
-			// avoid copying them in target object.
+		if isSourceEncrypted && (!srcInfo.metadataOnly || srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet()) {
+			// Remove source encryption metadata only when rewriting content.
+			// A metadata-only replica must retain the keys for its existing data.
 			crypto.RemoveInternalEntries(srcInfo.UserDefined)
 		}
 
@@ -1643,6 +1656,27 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	srcInfo.PutObjReader = pReader
+
+	// Keep the existing self-copy validation rule, which precedes checksum
+	// recalculation, while resolving the final write type for Object Lock.
+	metadataOnlyForCopyValidation := srcInfo.metadataOnly && !srcInfo.Legacy
+	if srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet() {
+		srcInfo.metadataOnly = false
+	}
+
+	// REPLACE drops source metadata. Preserve the encryption metadata needed
+	// to read the unchanged data; copying it onto rewritten data is unsafe.
+	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy {
+		for _, key := range []string{
+			crypto.MetaMultipart, crypto.MetaAlgorithm, crypto.MetaIV,
+			crypto.MetaSealedKeySSEC, crypto.MetaSealedKeyS3, crypto.MetaSealedKeyKMS,
+			crypto.MetaKeyID, crypto.MetaDataEncryptionKey, crypto.MetaSsecCRC, crypto.MetaContext,
+		} {
+			if value, ok := srcInfo.UserDefined[key]; ok {
+				encMetadata[key] = value
+			}
+		}
+	}
 
 	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, srcInfo.UserDefined)
 	if err != nil {
@@ -1685,7 +1719,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	// apply default bucket configuration/governance headers for dest side.
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms)
+	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowedWithOpts(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, dstOpts, metadataReplication && srcInfo.metadataOnly)
 	if s3Err == ErrNone && retentionMode.Valid() {
 		lastretentionTimestamp := srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp]
 		if dstOpts.ReplicationRequest {
@@ -1750,30 +1784,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(srcInfo.UserDefined)
 
-	// If we see legacy source, metadataOnly we have to overwrite the content.
-	if srcInfo.Legacy {
-		srcInfo.metadataOnly = false
-	}
-
 	// Check if x-amz-metadata-directive or x-amz-tagging-directive was not set to REPLACE and source,
 	// destination are same objects. Apply this restriction also when
 	// metadataOnly is true indicating that we are not overwriting the object.
 	// if encryption is enabled we do not need explicit "REPLACE" metadata to
 	// be enabled as well - this is to allow for key-rotation.
 	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) &&
-		srcInfo.metadataOnly && srcOpts.VersionID == "" &&
+		metadataOnlyForCopyValidation && srcOpts.VersionID == "" &&
 		!crypto.Requested(r.Header) &&
 		!crypto.IsSourceEncrypted(srcInfo.UserDefined) {
 		// If x-amz-metadata-directive is not set to REPLACE then we need
 		// to error out if source and destination are same.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidCopyDest), r.URL)
 		return
-	}
-
-	// After we've checked for an invalid copy (above), if a server-side checksum type
-	// is requested, we need to read the source to recompute the checksum.
-	if dstOpts.WantServerSideChecksumType.IsSet() {
-		srcInfo.metadataOnly = false
 	}
 
 	var objInfo ObjectInfo
@@ -2601,7 +2624,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
-		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms)
+		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedWithOpts(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, opts, false)
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
