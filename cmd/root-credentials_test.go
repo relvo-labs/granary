@@ -396,3 +396,74 @@ func TestBootstrapRootCredentialsRefusesCorruptLegacyConfigWhenRootDisabled(t *t
 	cred, err := bootstrapRootCredentials()
 	assertRefusedDefaultRootCredentials(t, cred, err)
 }
+
+func TestBootstrapRootCredentialsRefusesWhitespaceRootAccessEnv(t *testing.T) {
+	// env.Get trims a non-empty value, so whitespace only reads as "" and
+	// the runtime turns root access off.
+	for _, value := range []string{" ", "\t", "\n", " \t\n "} {
+		t.Run("MINIO_API_ROOT_ACCESS="+strings.NewReplacer(" ", "SP", "\t", "TAB", "\n", "LF").Replace(value), func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			t.Setenv(api.EnvAPIRootAccess, value)
+			if !rootAccessDisabledAtRuntime(t) {
+				t.Fatalf("test assumption: %q must disable root access at runtime", value)
+			}
+			cred, err := bootstrapRootCredentials()
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusalMatchesRuntimeRootAccess(t *testing.T) {
+	// With the stored root_access at its default ("on"), startup must
+	// refuse the default credentials exactly when the runtime turns root
+	// access off. The stored setting itself is tracked in issue #185.
+	values := []string{"", " ", "\t", "\n", " \t\n ", "on", " on ", "\ton\n", "ON", "On", "off", "OFF", "true", "1", "enable", "0n"}
+	for _, value := range append([]string{"<unset>"}, values...) {
+		name := strings.NewReplacer(" ", "SP", "\t", "TAB", "\n", "LF").Replace(value)
+		t.Run("MINIO_API_ROOT_ACCESS="+name, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			if value == "<unset>" {
+				os.Unsetenv(api.EnvAPIRootAccess)
+			} else {
+				t.Setenv(api.EnvAPIRootAccess, value)
+			}
+			disabled := rootAccessDisabledAtRuntime(t)
+			cred, err := bootstrapRootCredentials()
+			if disabled {
+				assertRefusedDefaultRootCredentials(t, cred, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("root access is on at runtime, startup must not be refused: %v", err)
+			}
+			if cred.AccessKey != auth.DefaultAccessKey || cred.SecretKey != auth.DefaultSecretKey {
+				t.Fatalf("expected the default credentials, got access key %q", cred.AccessKey)
+			}
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesLegacyDefaultKeysWithExtraFields(t *testing.T) {
+	// Only the access and secret key sign and verify internode tokens, so
+	// a session token or expiration must not hide the default key pair.
+	cases := map[string]string{
+		"session token": `{"accessKey":"` + auth.DefaultAccessKey + `","secretKey":"` + auth.DefaultSecretKey + `","sessionToken":"legacy-test-session-token"}`,
+		"expiration":    `{"accessKey":"` + auth.DefaultAccessKey + `","secretKey":"` + auth.DefaultSecretKey + `","expiration":"2999-01-01T00:00:00Z"}`,
+		"both":          `{"accessKey":"` + auth.DefaultAccessKey + `","secretKey":"` + auth.DefaultSecretKey + `","sessionToken":"legacy-test-session-token","expiration":"2999-01-01T00:00:00Z"}`,
+	}
+	for name, credentialJSON := range cases {
+		t.Run(name, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			writeLegacyConfigFile(t, minioConfigFile, credentialJSON)
+			t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+			cred, err := bootstrapRootCredentials()
+			if err == nil {
+				// The legacy credential must at least be the one in effect.
+				if cred.AccessKey != auth.DefaultAccessKey {
+					t.Fatalf("unexpected access key %q", cred.AccessKey)
+				}
+			}
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
