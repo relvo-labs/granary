@@ -119,14 +119,23 @@ func loadExistingObjectTags(ctx context.Context, r *http.Request, objectAPI Obje
 }
 
 func authorizeObjectTagRequest(ctx context.Context, r *http.Request, objectAPI ObjectLayer, action policy.Action, bucket, object string) APIErrorCode {
-	tagErr := loadExistingObjectTags(ctx, r, objectAPI, bucket, object)
-	if s3Error := authorizeRequest(ctx, r, action); s3Error != ErrNone {
-		return s3Error
+	if action == policy.PutObjectAction {
+		// Ordinary selectors must fail before looking up a selected version.
+		// Replication policies may need its stored tags for authorization.
+		if _, replicationRequest := r.Header[xhttp.MinIOSourceReplicationRequest]; !replicationRequest {
+			if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
+				return ErrInvalidArgument
+			}
+		}
 	}
+	tagErr := loadExistingObjectTags(ctx, r, objectAPI, bucket, object)
 	if action == policy.PutObjectAction {
 		if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
 			return ErrInvalidArgument
 		}
+	}
+	if s3Error := authorizeRequest(ctx, r, action); s3Error != ErrNone {
+		return s3Error
 	}
 	return toAPIErrorCode(ctx, tagErr)
 }
@@ -2030,17 +2039,25 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	setRequestObjectTags(r, r.Header.Get(xhttp.AmzObjectTagging))
+	if _, replicationRequest := r.Header[xhttp.MinIOSourceReplicationRequest]; !replicationRequest {
+		if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+	}
 	tagErr := loadExistingObjectTags(ctx, r, objectAPI, bucket, object)
+	// A forged replication flag must not expose selected-version tags through
+	// the PutObject policy response. Conditional replication still sees tags.
+	if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
 	// Check if put is allowed
 	if s3Err = isPutActionAllowed(ctx, rAuthType, bucket, object, r, policy.PutObjectAction); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
 
-	if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
 	if tagErr != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 		return
@@ -2581,14 +2598,18 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if entryClass != nil {
 			setStorageClassCondition(authReq, func(*http.Request) []string { return entryClass })
 		}
+		if _, replicationRequest := authReq.Header[xhttp.MinIOSourceReplicationRequest]; !replicationRequest {
+			if err := validatePutVersionID(ctx, authReq, bucket, object); err != nil {
+				return err
+			}
+			if versionSet {
+				return InvalidArgument{Bucket: bucket, Object: object}
+			}
+		}
 		setExistingObjectTagsForVersion(authReq, "", versionID)
 		existing, tagErr := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
 		if tagErr == nil {
 			setExistingObjectTagsForVersion(authReq, existing.UserTags, versionID)
-		}
-		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.PutObjectAction); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 		}
 		authorizedReplication := isAuthorizedReplicationRequest(ctx, authReq, bucket, object)
 		if err := validatePutVersionID(ctx, authReq, bucket, object); err != nil {
@@ -2596,6 +2617,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 		if versionSet && !authorizedReplication {
 			return InvalidArgument{Bucket: bucket, Object: object}
+		}
+		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.PutObjectAction); s3Err != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
 		}
 		// Archive entries can carry the status in PAX records, so check the
 		// value that will be stored as well as the header (#138).
@@ -2622,7 +2647,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
-		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedForVersion(ctx, authReq, bucket, object, opts.VersionID, getObjectInfo, retPerms, holdPerms, true)
+		// putOpts synthesizes a null version for directory markers. Only an
+		// explicit entry selector requires the strict overwrite lock check.
+		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedForVersion(ctx, authReq, bucket, object, &versionID, getObjectInfo, retPerms, holdPerms, versionID != "")
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())

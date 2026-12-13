@@ -243,19 +243,16 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 // For objects with legal hold header set, the s3:PutObjectLegalHold permission is expected to be set
 // Both legal hold and retention can be applied independently on an object
 func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
-	opts, err := getOpts(ctx, rq, bucket, object)
-	if err != nil {
-		return "", objectlock.RetentionDate{}, objectlock.ObjectLegalHold{}, toAPIErrorCode(ctx, err)
-	}
-	return checkPutObjectLockAllowedForVersion(ctx, rq, bucket, object, opts.VersionID, getObjectInfoFn, retentionPermErr, legalHoldPermErr, false)
+	return checkPutObjectLockAllowedForVersion(ctx, rq, bucket, object, nil, getObjectInfoFn, retentionPermErr, legalHoldPermErr, false)
 }
 
-// Extract supplies the entry's effective version and enforces its locks even
-// for replicas. Other write handlers retain the base replication lock rules:
+// Extract supplies the entry's explicit selector and enforces its locks even
+// for replicas. A nil selector defers request option parsing until after the
+// bucket lock check. Other write handlers retain the base replication lock rules:
 // authorized REPLICA writes inherit source lock metadata, including metadata
 // copies of already-retained versions. Ordinary destination selectors have
 // already been rejected by the write authorization guard.
-func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, bucket, object, versionID string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, strictVersionLock bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
+func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, bucket, object string, versionID *string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, strictVersionLock bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	var mode objectlock.RetMode
 	var retainDate objectlock.RetentionDate
 	var legalHold objectlock.ObjectLegalHold
@@ -277,7 +274,15 @@ func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, 
 		return mode, retainDate, legalHold, ErrNone
 	}
 
-	opts := ObjectOptions{VersionID: versionID}
+	var opts ObjectOptions
+	if versionID == nil {
+		opts, err = getOpts(ctx, rq, bucket, object)
+		if err != nil {
+			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
+		}
+	} else {
+		opts.VersionID = *versionID
+	}
 
 	// Only authorized replicas may inherit retention from the source instead of
 	// the bucket default, regardless of which write handler called this guard.
