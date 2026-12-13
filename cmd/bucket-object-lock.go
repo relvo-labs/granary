@@ -247,13 +247,15 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	if err != nil {
 		return "", objectlock.RetentionDate{}, objectlock.ObjectLegalHold{}, toAPIErrorCode(ctx, err)
 	}
-	return checkPutObjectLockAllowedForVersion(ctx, rq, bucket, object, opts.VersionID, getObjectInfoFn, retentionPermErr, legalHoldPermErr)
+	return checkPutObjectLockAllowedForVersion(ctx, rq, bucket, object, opts.VersionID, getObjectInfoFn, retentionPermErr, legalHoldPermErr, false)
 }
 
-// Extract supplies the entry's effective version, independently of the outer
-// query. Replication may inherit source retention, but cannot overwrite a
-// protected destination version.
-func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, bucket, object, versionID string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
+// Extract supplies the entry's effective version and enforces its locks even
+// for replicas. Other write handlers retain the base replication lock rules:
+// authorized REPLICA writes inherit source lock metadata, including metadata
+// copies of already-retained versions. Ordinary destination selectors have
+// already been rejected by the write authorization guard.
+func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, bucket, object, versionID string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, strictVersionLock bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	var mode objectlock.RetMode
 	var retainDate objectlock.RetentionDate
 	var legalHold objectlock.ObjectLegalHold
@@ -282,7 +284,7 @@ func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, 
 	replica := rq.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() &&
 		isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.ReplicateObjectAction) == ErrNone
 
-	if opts.VersionID != "" {
+	if opts.VersionID != "" && (strictVersionLock || !replica) {
 		if objInfo, err := getObjectInfoFn(ctx, bucket, object, opts); err == nil {
 			r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
 			t, err := objectlock.UTCNowNTP()
@@ -293,7 +295,7 @@ func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, 
 			if r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(t) {
 				return mode, retainDate, legalHold, ErrObjectLocked
 			}
-			if r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
+			if strictVersionLock && r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
 				if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
 					return mode, retainDate, legalHold, ErrObjectLocked
 				}

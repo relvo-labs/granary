@@ -69,22 +69,41 @@ func TestAPIExtractVersionIDLockEnforcement(t *testing.T) {
 	}})
 }
 
-// The same lock restrictions apply to direct replication PUT, including
-// REPLICA status, which only controls inherited default retention.
-func TestAPIWriteVersionIDLockEnforcement(t *testing.T) {
+// Preserve the base lock boundary for trusted server-side content replication:
+// REPLICA status skips existing-version locks; without that status, COMPLIANCE
+// and legal hold block overwrites while GOVERNANCE retains the base behavior.
+// Extract deliberately has stricter entry-version checks, exercised above.
+func TestAPIWriteVersionIDReplicationContentCompatibility(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 		writeVersionBucket(bucket)
 		user := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
 		for _, lock := range []string{"GOVERNANCE", "COMPLIANCE", "hold"} {
-			t.Run(instance+"/"+lock, func(t *testing.T) {
-				before := writeVersionFixture(t, obj, bucket, "direct-"+strings.ToLower(lock), lock)
-				header := http.Header{xhttp.MinIOSourceReplicationRequest: {"true"}, xhttp.AmzBucketReplicationStatus: {"REPLICA"}}
-				rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, before.Name)+"?versionId="+before.VersionID, []byte("replaced"), header, user)
-				if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
-					t.Errorf("HTTP %d: %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
-				}
-				writeVersionUnchanged(t, obj, bucket, before, 1)
-			})
+			for _, status := range []string{"", "REPLICA"} {
+				name := lock + "/" + status
+				t.Run(instance+"/"+name, func(t *testing.T) {
+					before := writeVersionFixture(t, obj, bucket, "direct-"+strings.ToLower(lock)+"-"+strings.ToLower(status), lock)
+					header := http.Header{xhttp.MinIOSourceReplicationRequest: {"true"}}
+					if status != "" {
+						header.Set(xhttp.AmzBucketReplicationStatus, status)
+					}
+					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, before.Name)+"?versionId="+before.VersionID, []byte("replaced"), header, user)
+					if status == "REPLICA" || lock == "GOVERNANCE" {
+						if rec.Code != http.StatusOK {
+							t.Fatalf("replication HTTP %d: %s", rec.Code, rec.Body.String())
+						}
+						after, err := obj.GetObjectInfo(t.Context(), bucket, before.Name, ObjectOptions{VersionID: before.VersionID})
+						if err != nil || after.VersionID != before.VersionID || after.ETag != getMD5Hash([]byte("replaced")) {
+							t.Fatalf("replication did not preserve content/version behavior: %v", err)
+						}
+						writeVersionUnchanged(t, obj, bucket, after, 1)
+					} else {
+						if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
+							t.Errorf("HTTP %d: %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
+						}
+						writeVersionUnchanged(t, obj, bucket, before, 1)
+					}
+				})
+			}
 		}
 	}})
 }
