@@ -29,6 +29,7 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/beevik/ntp"
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -69,6 +70,8 @@ func (r RetMode) Valid() bool {
 	return false
 }
 
+// parseRetMode parses a stored retention mode. Request headers use
+// ParseRetMode instead.
 func parseRetMode(modeStr string) (mode RetMode) {
 	switch strings.ToUpper(modeStr) {
 	case "GOVERNANCE":
@@ -77,6 +80,17 @@ func parseRetMode(modeStr string) (mode RetMode) {
 		mode = RetCompliance
 	}
 	return mode
+}
+
+// ParseRetMode parses a retention mode from a request header. It returns ""
+// unless the value is GOVERNANCE or COMPLIANCE, ignoring the case of ASCII
+// letters only: Unicode case mapping (U+0131 upper-cases to 'I') must not make
+// a value that a policy condition sees as different store as a valid mode.
+func ParseRetMode(modeStr string) RetMode {
+	if mode := RetMode(asciiUpper(modeStr)); mode.Valid() {
+		return mode
+	}
+	return ""
 }
 
 // LegalHoldStatus - object legal hold status.
@@ -99,6 +113,8 @@ func (l LegalHoldStatus) Valid() bool {
 	return false
 }
 
+// parseLegalHoldStatus parses a stored legal hold status. Request headers use
+// ParseLegalHoldStatus instead.
 func parseLegalHoldStatus(holdStr string) (st LegalHoldStatus) {
 	switch strings.ToUpper(holdStr) {
 	case "ON":
@@ -107,6 +123,33 @@ func parseLegalHoldStatus(holdStr string) (st LegalHoldStatus) {
 		st = LegalHoldOff
 	}
 	return st
+}
+
+// ParseLegalHoldStatus parses a legal hold status from a request header. It
+// returns "" unless the value is ON or OFF, ignoring the case of ASCII letters
+// only (see ParseRetMode).
+func ParseLegalHoldStatus(holdStr string) LegalHoldStatus {
+	if st := LegalHoldStatus(asciiUpper(holdStr)); st.Valid() {
+		return st
+	}
+	return ""
+}
+
+// asciiUpper upper-cases ASCII letters. It returns "" if s contains any
+// non-ASCII byte.
+func asciiUpper(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return ""
+		}
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
 }
 
 // Bypass retention governance header.
@@ -442,7 +485,7 @@ func ParseObjectLockRetentionHeaders(h http.Header) (rmode RetMode, r RetentionD
 		return rmode, r, ErrObjectLockInvalidHeaders
 	}
 
-	rmode = parseRetMode(retMode)
+	rmode = ParseRetMode(retMode)
 	if !rmode.Valid() {
 		return rmode, r, ErrUnknownWORMModeDirective
 	}
@@ -516,7 +559,7 @@ func GetObjectLegalHoldMeta(meta map[string]string) ObjectLegalHold {
 func ParseObjectLockLegalHoldHeaders(h http.Header) (lhold ObjectLegalHold, err error) {
 	holdStatus, ok := h[AmzObjectLockLegalHold]
 	if ok {
-		lh := parseLegalHoldStatus(holdStatus[0])
+		lh := ParseLegalHoldStatus(holdStatus[0])
 		if !lh.Valid() {
 			return lhold, ErrUnknownWORMModeDirective
 		}
