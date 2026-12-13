@@ -333,12 +333,33 @@ func setDeleteReplicationSourceOpts(ctx context.Context, r *http.Request, bucket
 	return nil
 }
 
+// validatePutVersionID rejects selectors without inspecting their values or
+// target versions. Presence matters, including empty and repeated values.
+// Only server-side replication with ReplicateObject permission may select a
+// destination version (#160).
+func validatePutVersionID(ctx context.Context, r *http.Request, bucket, object string) error {
+	for _, values := range []map[string][]string{r.Form, r.URL.Query()} {
+		for key := range values {
+			if strings.EqualFold(key, xhttp.VersionID) && !isAuthorizedReplicationRequest(ctx, r, bucket, object) {
+				return InvalidArgument{Bucket: bucket, Object: object}
+			}
+		}
+	}
+	return nil
+}
+
 // get ObjectOptions for PUT calls from encryption headers and metadata
 func putOptsFromReq(ctx context.Context, r *http.Request, bucket, object string, metadata map[string]string) (opts ObjectOptions, err error) {
+	if err = validatePutVersionID(ctx, r, bucket, object); err != nil {
+		return opts, err
+	}
 	return putOpts(ctx, bucket, object, r.Form.Get(xhttp.VersionID), r.Header, metadata, isAuthorizedReplicationRequest(ctx, r, bucket, object))
 }
 
 func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, metadata map[string]string, authorizedReplication bool) (opts ObjectOptions, err error) {
+	if vid != "" && !authorizedReplication {
+		return opts, InvalidArgument{Bucket: bucket, Object: object}
+	}
 	versioned := globalBucketVersioningSys.PrefixEnabled(bucket, object)
 	versionSuspended := globalBucketVersioningSys.PrefixSuspended(bucket, object)
 
@@ -479,6 +500,9 @@ func copySrcOpts(ctx context.Context, r *http.Request, bucket, object string) (O
 
 // get ObjectOptions for CompleteMultipart calls
 func completeMultipartOpts(ctx context.Context, r *http.Request, bucket, object string) (opts ObjectOptions, err error) {
+	if err = validatePutVersionID(ctx, r, bucket, object); err != nil {
+		return opts, err
+	}
 	authorizedReplication := isAuthorizedReplicationRequest(ctx, r, bucket, object)
 	var mtimeStr string
 	if authorizedReplication {

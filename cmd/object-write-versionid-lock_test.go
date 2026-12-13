@@ -22,7 +22,7 @@ func TestAPIExtractVersionIDLockEnforcement(t *testing.T) {
 		replicator := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
 		bypass := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject", "s3:BypassGovernanceRetention")
 		for _, lock := range []string{"GOVERNANCE", "COMPLIANCE", "hold"} {
-			for _, variant := range []string{"no-bypass", "header-only", "permission-only", "bypass", "replica-status"} {
+			for _, variant := range []string{"no-bypass", "header-only", "permission-only", "bypass", "replica-status", "pax-whitespace"} {
 				t.Run(instance+"/"+lock+"/"+variant, func(t *testing.T) {
 					prefix := "locked-" + lock + "-" + variant
 					before := writeVersionFixture(t, obj, bucket, prefix+"/entry", lock)
@@ -38,7 +38,11 @@ func TestAPIExtractVersionIDLockEnforcement(t *testing.T) {
 					if variant == "replica-status" {
 						header.Set(xhttp.AmzBucketReplicationStatus, "REPLICA")
 					}
-					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, prefix)+"?versionId="+decoy.VersionID, writeVersionArchive(t, map[string]string{"minio.versionId": before.VersionID}), header, cred)
+					versionID := before.VersionID
+					if variant == "pax-whitespace" {
+						versionID = " " + versionID + " "
+					}
+					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, prefix)+"?versionId="+decoy.VersionID, writeVersionArchive(t, map[string]string{"minio.versionId": versionID}), header, cred)
 					allowed := lock == "GOVERNANCE" && variant == "bypass"
 					if allowed {
 						if rec.Code != http.StatusOK {

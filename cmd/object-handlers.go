@@ -123,6 +123,11 @@ func authorizeObjectTagRequest(ctx context.Context, r *http.Request, objectAPI O
 	if s3Error := authorizeRequest(ctx, r, action); s3Error != ErrNone {
 		return s3Error
 	}
+	if action == policy.PutObjectAction {
+		if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
+			return ErrInvalidArgument
+		}
+	}
 	return toAPIErrorCode(ctx, tagErr)
 }
 
@@ -2032,6 +2037,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
 	if tagErr != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 		return
@@ -2535,6 +2544,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 		var (
 			versionID  string
+			versionSet bool
 			hdrs       http.Header
 			entryClass []string // storage class set by the entry's PAX metadata
 		)
@@ -2543,7 +2553,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			versionID = tarHdrs.PAXRecords["minio.versionId"]
 			hdrs = make(http.Header)
 			for k, v := range tarHdrs.PAXRecords {
-				if k == "minio.versionId" {
+				if strings.EqualFold(k, "minio.versionId") {
+					versionSet = true
 					continue
 				}
 				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
@@ -2564,6 +2575,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			hdrs = r.Header
 		}
 
+		// Match putOpts normalization before deriving version-specific policy inputs.
+		versionID = strings.TrimSpace(versionID)
 		authReq := r.Clone(r.Context())
 		if entryClass != nil {
 			setStorageClassCondition(authReq, func(*http.Request) []string { return entryClass })
@@ -2576,6 +2589,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.PutObjectAction); s3Err != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
+		}
+		authorizedReplication := isAuthorizedReplicationRequest(ctx, authReq, bucket, object)
+		if err := validatePutVersionID(ctx, authReq, bucket, object); err != nil {
+			return err
+		}
+		if versionSet && !authorizedReplication {
+			return InvalidArgument{Bucket: bucket, Object: object}
 		}
 		// Archive entries can carry the status in PAX records, so check the
 		// value that will be stored as well as the header (#138).
@@ -2592,7 +2612,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			(!existing.DeleteMarker || !isErrMethodNotAllowed(tagErr)) {
 			return tagErr
 		}
-		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata, isAuthorizedReplicationRequest(ctx, authReq, bucket, object))
+		opts, err := putOpts(ctx, bucket, object, versionID, hdrs, metadata, authorizedReplication)
 		if err != nil {
 			return err
 		}
@@ -2602,7 +2622,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
-		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms)
+		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedForVersion(ctx, authReq, bucket, object, opts.VersionID, getObjectInfo, retPerms, holdPerms)
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
