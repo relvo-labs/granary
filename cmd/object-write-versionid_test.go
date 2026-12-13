@@ -88,7 +88,7 @@ func TestAPIWriteVersionIDRejected(t *testing.T) {
 		writeVersionBucket(bucket)
 		user := newSSEReplTestUser(t, bucket, "s3:PutObject")
 		for _, lock := range []string{"", "GOVERNANCE", "COMPLIANCE", "hold"} {
-			for i, query := range []string{"versionId=%s", "VersionId=%s", "versionID=%s", "version%%49d=%s", "versionId=&versionId=%s", "versionId=%s&versionId=null", "versionId=", "versionId=null", "versionId=%%20", "versionId=not-a-uuid", "versionId=%s%%2Cnull"} {
+			for i, query := range []string{"versionId=%s", "VersionId=%s", "versionID=%s", "version%%49d=%s", "versionId=&versionId=%s", "versionId=%s&versionId=null", "versionId=", "versionId=null", "versionId=%%20", "versionId=not-a-uuid", "versionId=%s%%2Cnull", "versionid=%s"} {
 				t.Run(fmt.Sprintf("%s/%s/%d", instance, lock, i), func(t *testing.T) {
 					key := fmt.Sprintf("put-%s-%d", lock, i)
 					before := writeVersionFixture(t, obj, bucket, key, lock)

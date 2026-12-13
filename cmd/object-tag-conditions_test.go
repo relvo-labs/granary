@@ -521,7 +521,9 @@ func TestAPIRepairCopyVersionTags(t *testing.T) {
 						header.Set(xhttp.AmzCopySource, "/"+bucket+"/copy-source?versionId="+source.VersionID)
 						header.Set(xhttp.AmzObjectTagging, "test=request")
 						header.Set(xhttp.AmzTagDirective, operation)
-						query := url.Values{"ExistingObjectTag/test": {"source"}, "RequestObjectTag/test": {"request"}, "versionid": {"forged"}}
+						// Destination version selectors now fail with InvalidArgument (#160).
+						// Keep this test focused on source-version and tag authorization.
+						query := url.Values{"ExistingObjectTag/test": {"source"}, "RequestObjectTag/test": {"request"}}
 						if operation == "part" {
 							header.Del(xhttp.AmzTagDirective)
 							upload, err := obj.NewMultipartUpload(t.Context(), bucket, "copy-destination", ObjectOptions{})
