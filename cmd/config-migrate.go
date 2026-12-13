@@ -119,6 +119,11 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 	}
 
 	if !globalCredViaEnv && cfg.Credential.IsValid() {
+		// Refuse a change of the bootstrap root key pair while
+		// MINIO_API_ROOT_ACCESS turns root access off (issue #161).
+		if err := validateLegacyRootCredentialsChange(globalActiveCred, cfg.Credential); err != nil {
+			logger.Fatal(err, "Unable to start the server")
+		}
 		// Preserve older credential if we do not have
 		// root credentials set via environment variable.
 		globalActiveCred = cfg.Credential

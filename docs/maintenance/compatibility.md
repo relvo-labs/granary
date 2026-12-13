@@ -76,8 +76,9 @@ Also:
 
 Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
 server refuses to start when `MINIO_API_ROOT_ACCESS` turns root access off
-and the root credentials are the public defaults (`minioadmin`/`minioadmin`).
-Any value other than `on` turns root access off, as at runtime. Earlier
+and the root access and secret key are the public defaults
+(`minioadmin`/`minioadmin`). Any value other than `on`, including one made of
+whitespace only, turns root access off, as at runtime. Earlier
 releases started with the default credentials, and because the root secret
 also signs internode (storage, peer, lock and grid) and STS tokens, anyone
 reaching the API port could mint tokens the cluster accepts. The check runs
@@ -100,8 +101,11 @@ deployments keep starting:
 Legacy credentials stored only in the backend configuration
 (`.minio.sys/config/config.json` in the version 33 format) can't be read
 before the server listens, so such a deployment with root access turned off
-through `MINIO_API_ROOT_ACCESS` is refused and must set the root credentials
-explicitly.
+through `MINIO_API_ROOT_ACCESS` must set the root credentials explicitly.
+Without a KMS it is refused at startup. With a KMS deriving the root
+credentials, it is refused once the configuration is loaded, because the
+legacy credentials would replace the ones internode tokens are already
+signed with.
 
 Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
