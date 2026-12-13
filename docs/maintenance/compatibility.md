@@ -71,3 +71,33 @@ Also:
   them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
+
+## Root access off requires strong root credentials
+
+Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
+server refuses to start when root access is turned off and the root
+credentials are the public defaults (`minioadmin`/`minioadmin`). Root access
+is off when `MINIO_API_ROOT_ACCESS` is set to any value other than `on`, or
+when it is unset and the stored `api` setting `root_access` is not `on`.
+Earlier releases started with the default credentials, and because the root
+secret also signs internode (storage, peer, lock and grid) and STS tokens,
+anyone reaching the API port could mint tokens the cluster accepts.
+
+Before upgrading such a deployment, set strong `MINIO_ROOT_USER` and
+`MINIO_ROOT_PASSWORD` (or `MINIO_ROOT_USER_FILE` and
+`MINIO_ROOT_PASSWORD_FILE`) to the same values on every server. Alternatively,
+with `MINIO_API_ROOT_ACCESS=off` exactly and a KMS that allows MAC
+operations, the server keeps deriving the root credentials from the KMS. The
+check when root access is turned off through `MINIO_API_ROOT_ACCESS` runs
+before the server listens; the check for the stored `root_access` setting
+runs after the configuration is loaded. Root credentials kept in legacy
+(version 33 or earlier) configuration files only become active after the
+configuration is loaded, so a deployment relying on them while
+`MINIO_API_ROOT_ACCESS` turns root access off must set the root credentials
+explicitly. Root access on with the default credentials still starts with a
+warning.
+
+Changing `root_access` to `off` at runtime with
+`mc admin config set ALIAS api root_access=off` still applies immediately
+while the default credentials are in use; the server then refuses its next
+start. Set strong root credentials first.

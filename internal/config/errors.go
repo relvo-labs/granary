@@ -79,6 +79,12 @@ var (
 		EnvRootUser+` length should be at least 3, and `+EnvRootPassword+` length at least 8 characters`,
 	)
 
+	ErrRootAccessDisabledDefaultCredentials = newErrFn(
+		"Root API access is disabled but "+EnvRootUser+" and "+EnvRootPassword+" are unset or use the public default values",
+		"Set "+EnvRootUser+" and "+EnvRootPassword+" (or "+EnvRootUserFile+" and "+EnvRootPasswordFile+") to strong, non-default values on every server",
+		`The root secret also signs internode, lock, grid and STS tokens, so it must be strong even when root API access is disabled`,
+	)
+
 	ErrMissingEnvCredentialRootUser = newErrFn(
 		"Missing credential environment variable, \""+EnvRootUser+"\"",
 		"Environment variable \""+EnvRootUser+"\" is missing",

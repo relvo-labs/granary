@@ -196,6 +196,12 @@ MINIO_API_OBJECT_MAX_VERSIONS             (number)    set max allowed number of 
 MINIO_API_TRUSTED_UPSTREAM_PROXIES        (csv)       set comma separated list of IP addresses or CIDR ranges of reverse proxies and load balancers whose X-Forwarded-For, X-Real-IP and Forwarded headers are trusted for the client IP; empty or "-" trusts none (default: '')
 ```
 
+#### Disabling root access
+
+Turning root access off (`root_access=off` or `MINIO_API_ROOT_ACCESS=off`) only rejects API calls made with the root credentials. The root secret still signs internode (storage, peer, lock and grid) and STS tokens, so it must remain a strong secret. Set strong `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` (or `MINIO_ROOT_USER_FILE` and `MINIO_ROOT_PASSWORD_FILE`) on every server. With `MINIO_API_ROOT_ACCESS=off` and no root credentials, a KMS that allows MAC operations can derive them instead.
+
+Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the server refuses to start when root access is off and the root credentials are the public defaults (`minioadmin`), whether they are unset or set explicitly. As at runtime, any `MINIO_API_ROOT_ACCESS` value other than `on` turns root access off. With root access on, the default credentials still only produce a warning.
+
 #### Trusted upstream proxies
 
 The client IP address is used for `aws:SourceIp` conditions in bucket and IAM policies, audit and trace records, bucket notifications, and the per-IP LDAP failed-login limit. By default it is the address of the TCP peer, and the `X-Forwarded-For`, `X-Real-IP` and RFC 7239 `Forwarded` headers are ignored, because any client can set them (CVE-2026-55820, [issue #108](https://github.com/relvo-labs/granary/issues/108)).
