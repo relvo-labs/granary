@@ -41,9 +41,6 @@ func getDefaultOpts(header http.Header, copySource bool, metadata map[string]str
 		opts.ProxyHeaderSet = true
 		opts.ProxyRequest = strings.Join(v, "") == "true"
 	}
-	if _, ok := header[xhttp.MinIOSourceReplicationRequest]; ok {
-		opts.ReplicationRequest = true
-	}
 	opts.Speedtest = header.Get(globalObjectPerfUserMetadata) != ""
 
 	if copySource {
@@ -113,6 +110,13 @@ func getOpts(ctx context.Context, r *http.Request, bucket, object string) (Objec
 	opts, err = getDefaultOpts(r.Header, false, nil)
 	if err != nil {
 		return opts, err
+	}
+	// GET/HEAD use this flag only to read replica ciphertext. Mutation callers
+	// must authorize the replication claim before it reaches storage decisions.
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		_, opts.ReplicationRequest = r.Header[xhttp.MinIOSourceReplicationRequest]
+	} else {
+		opts.ReplicationRequest = isAuthorizedReplicationRequest(ctx, r, bucket, object)
 	}
 	opts.PartNumber = partNumber
 	opts.VersionID = vid
@@ -300,6 +304,8 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 	// The source delete marker flag and mtime are applied only after
 	// authorization, by setDeleteReplicationSourceOpts.
 	opts.DeleteMarker = false
+	// DELETE replication is authorized later with the existing object tags.
+	opts.ReplicationRequest = false
 	return opts, nil
 }
 
@@ -310,7 +316,8 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 // delete replication; r must be the handler's authorization request, which
 // carries the existing object tags.
 func setDeleteReplicationSourceOpts(ctx context.Context, r *http.Request, bucket, object string, opts *ObjectOptions) error {
-	if !isAuthorizedReplicationDeleteRequest(ctx, r) {
+	opts.ReplicationRequest = isAuthorizedReplicationDeleteRequest(ctx, r)
+	if !opts.ReplicationRequest {
 		return nil
 	}
 	delMarker, err := parseBoolHeader(bucket, object, r.Header, xhttp.MinIOSourceDeleteMarker)
@@ -439,6 +446,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 		}
 		op := ObjectOptions{
 			ServerSideEncryption: sseKms,
+			ReplicationRequest:   authorizedReplication,
 			UserDefined:          metadata,
 			MTime:                mtime,
 			PreserveETag:         etag,
@@ -451,6 +459,7 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 		return opts, err
 	}
 
+	opts.ReplicationRequest = authorizedReplication
 	opts.MTime = mtime
 	opts.ReplicationSourceLegalholdTimestamp = lholdtimestmp
 	opts.ReplicationSourceRetentionTimestamp = retaintimestmp
@@ -512,15 +521,13 @@ func completeMultipartOpts(ctx context.Context, r *http.Request, bucket, object 
 			}
 		}
 	}
-	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
-		opts.ReplicationRequest = true
-		// The replicated size and SSE-C checksum become internal metadata,
-		// so only an authorized replication request may supply them.
-		if authorizedReplication {
-			opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] = r.Header.Get(xhttp.MinIOReplicationActualObjectSize)
-			if r.Header.Get(ReplicationSsecChecksumHeader) != "" {
-				opts.UserDefined[ReplicationSsecChecksumHeader] = r.Header.Get(ReplicationSsecChecksumHeader)
-			}
+	opts.ReplicationRequest = authorizedReplication
+	// The replicated size and SSE-C checksum become internal metadata,
+	// so only an authorized replication request may supply them.
+	if authorizedReplication {
+		opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] = r.Header.Get(xhttp.MinIOReplicationActualObjectSize)
+		if r.Header.Get(ReplicationSsecChecksumHeader) != "" {
+			opts.UserDefined[ReplicationSsecChecksumHeader] = r.Header.Get(ReplicationSsecChecksumHeader)
 		}
 	}
 	return opts, nil

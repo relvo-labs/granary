@@ -315,7 +315,15 @@ func extractReqParams(r *http.Request) map[string]string {
 		m["range"] = rangeField
 	}
 
-	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
+	return m
+}
+
+// extractReqParamsWithReplication carries the handler's authorized replication
+// decision into event suppression. The untrusted source header is never enough
+// to suppress a mutation notification.
+func extractReqParamsWithReplication(r *http.Request, replicationRequest bool) map[string]string {
+	m := extractReqParams(r)
+	if m != nil && replicationRequest {
 		m[xhttp.MinIOSourceReplicationRequest] = ""
 	}
 	return m
