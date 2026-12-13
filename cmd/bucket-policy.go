@@ -73,8 +73,12 @@ func NewPolicySys() *PolicySys {
 
 func getSTSConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	m := make(map[string][]string)
-	if d := r.Form.Get("DurationSeconds"); d != "" {
-		m["DurationSeconds"] = []string{d}
+	if !cred.Expiration.IsZero() && !cred.Expiration.Equal(timeSentinel) {
+		// Validate has already resolved the token expiration and any server
+		// duration override. Authorize the lifetime actually issued, including
+		// when the request omits DurationSeconds. Expiration has second precision.
+		seconds := cred.Expiration.Unix() - UTCNow().Unix()
+		m["DurationSeconds"] = []string{strconv.FormatInt(seconds, 10)}
 	}
 	return m
 }
@@ -181,7 +185,7 @@ var reservedConditionNames = func() map[string]bool {
 	names := map[string]bool{
 		"versionid": true, "object-lock-mode": true, "object-lock-legal-hold": true,
 		"object-lock-retain-until-date": true, "object-lock-remaining-retention-days": true,
-		"x-amz-signature-age": true,
+		"x-amz-signature-age": true, "durationseconds": true,
 	}
 	for _, key := range condition.CommonKeys {
 		names[reservedConditionName(key.Name())] = true
@@ -463,6 +467,11 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		}
 	}
 
+	// PutObjectLegalHold applies XML rather than headers. Its parsed status
+	// must also win when metadata authorization rechecks the stored tags.
+	if status, ok := r.Context().Value(legalHoldConditionKey{}).(string); ok {
+		args["object-lock-legal-hold"] = []string{status}
+	}
 	return args
 }
 
