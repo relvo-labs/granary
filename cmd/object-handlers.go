@@ -1398,6 +1398,15 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 	defer gr.Close()
 	srcInfo := gr.ObjInfo
+	// These describe the stored bytes, independently of current compression
+	// settings and the replacement Content-Type. Snapshot before preparation
+	// for a possible content copy mutates the source metadata.
+	sourceCompressionMetadata := make(map[string]string, 2)
+	for _, key := range []string{ReservedMetadataPrefix + "compression", ReservedMetadataPrefix + "actual-size"} {
+		if value, ok := srcInfo.UserDefined[key]; ok {
+			sourceCompressionMetadata[key] = value
+		}
+	}
 
 	// The replica-status gate above checked ReplicateObject permission.
 	// Metadata replication is a self-copy of the exact destination version.
@@ -1662,6 +1671,14 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	metadataOnlyForCopyValidation := srcInfo.metadataOnly && !srcInfo.Legacy
 	if srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet() {
 		srcInfo.metadataOnly = false
+	}
+
+	if metadataReplication && srcInfo.metadataOnly {
+		// The existing parts (including compression indexes) remain unchanged.
+		// Preserve their decoder metadata, including the absence of compression,
+		// rather than marking the old data with a newly selected encoding.
+		compressMetadata = sourceCompressionMetadata
+		dstOpts.IndexCB = nil
 	}
 
 	// REPLACE drops source metadata. Preserve the encryption metadata needed

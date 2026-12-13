@@ -277,6 +277,15 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 // all options that can turn a self-copy into a content write. Request headers
 // alone must never grant the metadata replication exception (#178).
 func checkPutObjectLockAllowedWithOpts(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, opts ObjectOptions, metadataOnly bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
+	return checkPutObjectLockAllowedWithGovernance(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, opts, metadataOnly, func() APIErrorCode {
+		return isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction)
+	})
+}
+
+// checkPutObjectLockAllowedWithGovernance also supports POST's already verified
+// policy credentials, which cannot be recovered from an Authorization header.
+// The caller supplies the bypass decision for the effective destination.
+func checkPutObjectLockAllowedWithGovernance(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, opts ObjectOptions, metadataOnly bool, governanceBypass func() APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	var mode objectlock.RetMode
 	var retainDate objectlock.RetentionDate
 	var legalHold objectlock.ObjectLegalHold
@@ -318,7 +327,7 @@ func checkPutObjectLockAllowedWithOpts(ctx context.Context, rq *http.Request, bu
 				if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
 					return mode, retainDate, legalHold, ErrObjectLocked
 				}
-				if code := isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction); code != ErrNone {
+				if code := governanceBypass(); code != ErrNone {
 					return mode, retainDate, legalHold, code
 				}
 			}

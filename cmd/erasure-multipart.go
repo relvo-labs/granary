@@ -816,6 +816,11 @@ func (er erasureObjects) GetMultipartInfo(ctx context.Context, bucket, object, u
 	}
 
 	result.VersionID = fi.VersionID
+	// XL represents a persisted null version with an empty UUID/string.
+	// Completion must check that version, not treat it as a new-version write.
+	if result.VersionID == "" {
+		result.VersionID = nullVersionID
+	}
 	result.UserDefined = cloneMSS(fi.Metadata)
 	return result, nil
 }
