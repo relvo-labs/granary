@@ -21,7 +21,7 @@ with open(os.environ['BUILD_TEST_CALLS'], 'a') as log:
     log.write(json.dumps(args) + '\n')
 if pathlib.Path(sys.argv[0]).name == 'docker':
     sys.exit('unexpected Docker call: ' + repr(args))
-version = os.environ.get('BUILD_TEST_VERSION', 'go1.27.4')
+version = os.environ.get('BUILD_TEST_VERSION', 'go1.27.5')
 if args[0] == 'env':
     print({'GOVERSION': version, 'GOPATH': os.environ['BUILD_TEST_ROOT'],
            'GOOS': 'linux', 'GOARCH': 'amd64'}[args[1]])
@@ -120,8 +120,8 @@ class BuildEntries(unittest.TestCase):
         self.assertIn(PREFIX + 'CommitID=', ' '.join(server[0]))
 
     def test_patched_compiler_policy_at_direct_and_make_entries(self):
-        versions = {'go1.26.10': False, 'go1.27.3': False, 'go1.26.11': True,
-                    'go1.27.4': True, 'go1.28.0': True, 'go1.26.12': True,
+        versions = {'go1.26.10': False, 'go1.27.3': False, 'go1.26.11': False,
+                    'go1.27.4': False, 'go1.28.0': True, 'go1.26.12': True,
                     'go1.27.5': True, 'go1.25.9': False, 'go1.27rc1': False,
                     'devel go1.28': False, 'garbage': False}
         for version, allowed in versions.items():
@@ -131,14 +131,14 @@ class BuildEntries(unittest.TestCase):
                     result, calls = self.run_entry(*entry, BUILD_TEST_VERSION=version)
                     self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                     if not allowed:
-                        self.assertIn('GO-2026-6859', result.stdout + result.stderr)
+                        self.assertIn('GO-2026-7037', result.stdout + result.stderr)
                         self.assert_no_compile(calls)
                         self.assertFalse(any(args[0] == 'run' for args in calls), calls)
 
     def test_crosscompile_rejects_unpatched_before_script(self):
         result, calls = self.run_entry('make', 'crosscompile', BUILD_TEST_VERSION='go1.27.3')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('GO-2026-6859', result.stdout + result.stderr)
+        self.assertIn('GO-2026-7037', result.stdout + result.stderr)
         self.assert_no_compile(calls)
 
     def test_debugging_failing_first_passing_last(self):

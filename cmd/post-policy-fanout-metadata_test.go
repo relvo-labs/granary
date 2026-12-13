@@ -347,16 +347,18 @@ func TestPostPolicyFanOutEntryLockConditionNormalization(t *testing.T) {
 			name, operator, conditionKey, conditionValue, action string
 			mode, date, hold                                     string
 			allow                                                bool
+			// invalid: a non-ASCII value the lock parser rejects (#143).
+			invalid bool
 		}
 		var cases []conditionCase
 		for _, operator := range []string{"StringEquals", "StringEqualsIgnoreCase"} {
 			for _, mode := range []string{"COMPLIANCE", "compliance", "complıance"} {
-				cases = append(cases, conditionCase{name: operator + "/" + mode, operator: operator, conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: mode, date: "2099-01-01T00:00:00Z"})
+				cases = append(cases, conditionCase{name: operator + "/" + mode, operator: operator, conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: mode, date: "2099-01-01T00:00:00Z", invalid: mode == "complıance"})
 			}
 		}
 		cases = append(cases,
 			conditionCase{name: "allow-lowercase-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "compliance", date: "2099-01-01T00:00:00Z", allow: true},
-			conditionCase{name: "allow-dotless-i-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "complıance", date: "2099-01-01T00:00:00Z", allow: true},
+			conditionCase{name: "allow-dotless-i-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "complıance", date: "2099-01-01T00:00:00Z", allow: true, invalid: true},
 			conditionCase{name: "deny-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on"},
 			conditionCase{name: "allow-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on", allow: true},
 			conditionCase{name: "deny-offset-date", operator: "StringEquals", conditionKey: "s3:object-lock-retain-until-date", conditionValue: "2099-01-01T00:00:00.000Z", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: "2099-01-01T08:00:00+08:00"},
@@ -402,18 +404,21 @@ func TestPostPolicyFanOutEntryLockConditionNormalization(t *testing.T) {
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					want := http.StatusForbidden
-					if tc.allow {
+					switch {
+					case tc.invalid:
+						want = http.StatusBadRequest
+					case tc.allow:
 						want = http.StatusOK
 					}
 					if rec.Code != want {
 						t.Errorf("HTTP %d, want %d: %s", rec.Code, want, rec.Body.String())
 					}
-					if !tc.allow {
+					if want == http.StatusForbidden {
 						assertFanOutAccessDenied(t, rec)
 					}
 					for index, entry := range entries {
 						info, err := obj.GetObjectInfo(t.Context(), bucket, entry.Key, ObjectOptions{})
-						if !tc.allow {
+						if want != http.StatusOK {
 							if !isErrObjectNotFound(err) {
 								t.Errorf("denied batch wrote %s: %v", entry.Key, err)
 							}

@@ -845,14 +845,14 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	pReader := NewPutObjReader(hashReader)
 
 	_, isEncrypted := crypto.IsEncrypted(mi.UserDefined)
-	_, sourceReplReq := r.Header[xhttp.MinIOSourceReplicationRequest]
+	sourceReplReq := isAuthorizedReplicationRequest(ctx, r, bucket, object)
 	// Replication sends SSE-C parts as ciphertext without the customer key.
 	// Store them as received only in uploads that authorized replication
 	// created (the server-written replica status) and only when this request
 	// may replicate too; client headers alone must not skip encryption.
 	ssecReplicaPart := isEncrypted && crypto.SSEC.IsEncrypted(mi.UserDefined) &&
 		mi.UserDefined[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String() &&
-		isAuthorizedReplicationRequest(ctx, r, bucket, object)
+		sourceReplReq
 	var objectEncryptionKey crypto.ObjectKey
 	if isEncrypted {
 		if !crypto.SSEC.IsRequested(r.Header) && crypto.SSEC.IsEncrypted(mi.UserDefined) && !ssecReplicaPart {
@@ -1127,7 +1127,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	if dsc := mustReplicate(ctx, bucket, object, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, opts)); dsc.ReplicateAny() {
 		scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
 	}
-	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
+	if opts.ReplicationRequest {
 		actualSize, _ := objInfo.GetActualSize()
 		defer globalReplicationStats.Load().UpdateReplicaStat(bucket, actualSize)
 	}
@@ -1146,7 +1146,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		EventName:    event.ObjectCreatedCompleteMultipartUpload,
 		BucketName:   bucket,
 		Object:       objInfo,
-		ReqParams:    extractReqParams(r),
+		ReqParams:    extractReqParamsWithReplication(r, opts.ReplicationRequest),
 		RespElements: extractRespElements(w),
 		UserAgent:    r.UserAgent(),
 		Host:         handlers.GetSourceIP(r),

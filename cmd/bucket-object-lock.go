@@ -24,6 +24,7 @@ import (
 	"net/http"
 
 	"github.com/minio/pkg/v3/policy"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
@@ -232,6 +233,27 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 	return nil
 }
 
+// replicaRetentionIncomplete reports whether err only says that one of the
+// retention mode and retain-until date headers is missing or empty, while the
+// other, if set, is valid. An authorized replica may send such a pair and then
+// stores no retention from its headers (upstream #17332). Any value that is
+// set but invalid fails the replica like any other write: skipping the error
+// would store the replica without the retention the value names (#143).
+func replicaRetentionIncomplete(h http.Header, err error) bool {
+	if !errors.Is(err, objectlock.ErrObjectLockInvalidHeaders) {
+		return false
+	}
+	if mode := h.Get(xhttp.AmzObjectLockMode); mode != "" && !objectlock.ParseRetMode(mode).Valid() {
+		return false
+	}
+	if date := h.Get(xhttp.AmzObjectLockRetainUntilDate); date != "" {
+		if _, err := amztime.ISO8601Parse(date); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // checkPutObjectLockAllowed enforces object retention policy and legal hold policy
 // for requests with WORM headers
 // See https://docs.aws.amazon.com/AmazonS3/latest/dev/object-lock-managing.html for the spec.
@@ -334,7 +356,7 @@ func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, 
 			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 		}
 		rMode, rDate, err := objectlock.ParseObjectLockRetentionHeaders(rq.Header)
-		if err != nil && (!replica || rMode != "" || !rDate.IsZero()) {
+		if err != nil && (!replica || !replicaRetentionIncomplete(rq.Header, err)) {
 			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 		}
 		if retentionPermErr != ErrNone {

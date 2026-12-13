@@ -32,7 +32,9 @@ import (
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/minio/pkg/v3/policy/condition"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/handlers"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	"github.com/relvo-labs/granary/internal/logger"
@@ -226,10 +228,33 @@ func singleValueConditionValues(r *http.Request) map[string][]string {
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
 		if values := r.Header.Values(name); len(values) > 0 {
-			args[strings.ToLower(strings.TrimPrefix(name, "X-Amz-"))] = []string{values[0]}
+			args[strings.ToLower(strings.TrimPrefix(name, "X-Amz-"))] = []string{objectLockConditionValue(name, values[0])}
 		}
 	}
 	return args
+}
+
+// objectLockConditionValue returns the value that the write stores for an
+// Object Lock header (see checkPutObjectLockAllowed): the canonical mode or
+// legal hold status, or the retain-until date in UTC with millisecond
+// precision. A value the lock parser rejects is returned unchanged; the write
+// fails with an invalid object lock error (#143).
+func objectLockConditionValue(name, value string) string {
+	switch name {
+	case xhttp.AmzObjectLockMode:
+		if mode := objectlock.ParseRetMode(value); mode.Valid() {
+			return string(mode)
+		}
+	case xhttp.AmzObjectLockLegalHold:
+		if status := objectlock.ParseLegalHoldStatus(value); status.Valid() {
+			return string(status)
+		}
+	case xhttp.AmzObjectLockRetainUntilDate:
+		if date, err := amztime.ISO8601Parse(value); err == nil {
+			return amztime.ISO8601Format(date.UTC())
+		}
+	}
+	return value
 }
 
 func reservedConditionInput(name string, claims map[string]any) bool {
