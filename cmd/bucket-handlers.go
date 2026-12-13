@@ -971,8 +971,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Here the parameter is the size of the form data that should
-	// be loaded in memory, the remaining being put in temporary files.
+	// Read non-file fields within a shared memory budget; stream the file part.
 	mp, err := multipartReader(r)
 	if err != nil {
 		apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
@@ -984,13 +983,14 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	const mapEntryOverhead = 200
 
 	var (
-		reader        io.Reader
-		actualSize    int64 = -1
-		fileName      string
-		fanOutEntries = make([]minio.PutObjectFanOutEntry, 0, 100)
+		reader      io.Reader
+		actualSize  int64 = -1
+		fileName    string
+		fanOutLists []string
 	)
 
 	maxParts := 1000
+	maxMemoryBytes := 2 * int64(10<<20)
 	// Canonicalize the form values into http.Header.
 	formValues := make(http.Header)
 	var headerLen int64
@@ -1023,12 +1023,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// Multiple values for the same key (one map entry, longer slice) are cheaper
 		// than the same number of values for different keys (many map entries), but
 		// using a consistent per-value cost for overhead is simpler.
-		maxMemoryBytes := 2 * int64(10<<20)
 		maxMemoryBytes -= int64(len(name))
 		maxMemoryBytes -= mapEntryOverhead
 		if maxMemoryBytes < 0 {
-			// We can't actually take this path, since nextPart would already have
-			// rejected the MIME headers for being too large. Check anyway.
 			apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 			apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
 			writeErrorResponse(ctx, w, apiErr, r.URL)
@@ -1037,32 +1034,19 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list") {
-				dec := json.NewDecoder(part)
-
-				// while the array contains values
-				for dec.More() {
-					var m minio.PutObjectFanOutEntry
-					if err := dec.Decode(&m); err != nil {
-						part.Close()
-						apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-						apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-						writeErrorResponse(ctx, w, apiErr, r.URL)
-						return
-					}
-					fanOutEntries = append(fanOutEntries, m)
-				}
-				part.Close()
-				continue
+			isFanOutList := http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list")
+			limit := maxMemoryBytes
+			if !isFanOutList {
+				limit = min(limit, maxFormFieldSize)
 			}
 
 			buf := bytebufferpool.Get()
-			// value, store as string in memory
-			n, err := io.CopyN(buf, part, maxMemoryBytes+1)
+			// One extra byte distinguishes an exact fit from an oversized field.
+			// Fan-out JSON stays encoded until the policy signature is verified.
+			n, err := io.Copy(buf, io.LimitReader(part, limit+1))
 			value := buf.String()
 			buf.Reset()
 			bytebufferpool.Put(buf)
-			part.Close()
 
 			if err != nil && err != io.EOF {
 				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
@@ -1071,19 +1055,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return
 			}
 			maxMemoryBytes -= n
-			if maxMemoryBytes < 0 {
+			if n > limit {
 				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
 				writeErrorResponse(ctx, w, apiErr, r.URL)
 				return
 			}
-			if n > maxFormFieldSize {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
+			part.Close()
 			headerLen += n
+			if isFanOutList {
+				fanOutLists = append(fanOutLists, value)
+				continue
+			}
 			formValues[http.CanonicalHeaderKey(name)] = append(formValues[http.CanonicalHeaderKey(name)], value)
 			continue
 		}
@@ -1179,9 +1162,45 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
+	// Bound decoded entries across all list parts, including repeated names.
+	const maxFanOutEntries = 1000
+	var fanOutEntries []minio.PutObjectFanOutEntry
+	for _, list := range fanOutLists {
+		dec := json.NewDecoder(strings.NewReader(list))
+		for dec.More() {
+			if len(fanOutEntries) >= maxFanOutEntries {
+				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return
+			}
+			var entry minio.PutObjectFanOutEntry
+			if err := dec.Decode(&entry); err != nil {
+				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return
+			}
+			fanOutEntries = append(fanOutEntries, entry)
+		}
+	}
+
+	// Keep the signed form untouched until its POST policy is checked. Both
+	// ordinary and fan-out writes reuse this snapshot so bucket defaults cannot
+	// diverge from the encryption settings used for authorization.
+	encryptionValues := formValues.Clone()
+	sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
+	sseConfig.Apply(encryptionValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
+	var encryptionKeys []string
+	switch kind, _ := crypto.IsRequested(encryptionValues); kind {
+	case crypto.S3:
+		encryptionKeys = []string{xhttp.AmzServerSideEncryption}
+	case crypto.S3KMS:
+		encryptionKeys = []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionKmsID}
+	case crypto.SSEC:
+		encryptionKeys = []string{xhttp.AmzServerSideEncryptionCustomerAlgorithm}
+	}
 	authTargets := []minio.PutObjectFanOutEntry{{Key: object}}
-	var fanOutEncryptionValues http.Header
-	var fanOutEncryptionKeys []string
 	if len(fanOutEntries) > 0 {
 		// No version selector participates in fanOutPutObject. Reject even empty
 		// or repeated selectors instead of authorizing against a historical object.
@@ -1194,31 +1213,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			}
 		}
 		authTargets = fanOutEntries
-		// Keep the signed form untouched until its POST policy is checked. Reuse
-		// this snapshot for writing so defaults cannot diverge from authorization.
-		fanOutEncryptionValues = formValues.Clone()
-		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
-		sseConfig.Apply(fanOutEncryptionValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
 		// Validate the effective form before authorization, just as PutObject
 		// rejects incompatible SSE headers before writing. IsRequested alone
 		// picks one kind even when fields for multiple kinds are present.
-		if crypto.SSEC.IsRequested(fanOutEncryptionValues) &&
-			(crypto.S3.IsRequested(fanOutEncryptionValues) || crypto.S3KMS.IsRequested(fanOutEncryptionValues)) {
+		if crypto.SSEC.IsRequested(encryptionValues) &&
+			(crypto.S3.IsRequested(encryptionValues) || crypto.S3KMS.IsRequested(encryptionValues)) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
 		}
-		if crypto.S3.IsRequested(fanOutEncryptionValues) && crypto.S3KMS.IsRequested(fanOutEncryptionValues) {
+		if crypto.S3.IsRequested(encryptionValues) && crypto.S3KMS.IsRequested(encryptionValues) {
 			// AES256 with a KMS key ID/context also fails PutObject's KMS parser.
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrInvalidEncryptionMethod), r.URL)
 			return
-		}
-		switch kind, _ := crypto.IsRequested(fanOutEncryptionValues); kind {
-		case crypto.S3:
-			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption}
-		case crypto.S3KMS:
-			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryption, xhttp.AmzServerSideEncryptionKmsID}
-		case crypto.SSEC:
-			fanOutEncryptionKeys = []string{xhttp.AmzServerSideEncryptionCustomerAlgorithm}
 		}
 	} else if input := formValues.Get(postPolicyBucketTagging); input != "" {
 		requestTags, parseErr := tags.ParseObjectXML(strings.NewReader(input))
@@ -1278,19 +1284,17 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
 		conditionValues := getConditionValues(authReq, "", cred)
-		if len(fanOutEntries) > 0 {
-			// HTTP SSE headers/query do not control a POST write. Remove all such
-			// inputs, then expose only policy-supported fields from the effective
-			// form, using the same first value as the encryption parser.
-			for key := range conditionValues {
-				if strings.HasPrefix(strings.ToLower(key), "x-amz-server-side-encryption") {
-					delete(conditionValues, key)
-				}
+		// HTTP SSE headers/query do not control a POST write. Remove all such
+		// inputs, then expose only policy-supported fields from the effective
+		// form, using the same first value as the encryption parser.
+		for key := range conditionValues {
+			if strings.HasPrefix(strings.ToLower(key), "x-amz-server-side-encryption") {
+				delete(conditionValues, key)
 			}
-			for _, key := range fanOutEncryptionKeys {
-				if values := fanOutEncryptionValues.Values(key); len(values) > 0 {
-					conditionValues[key] = []string{values[0]}
-				}
+		}
+		for _, key := range encryptionKeys {
+			if values := encryptionValues.Values(key); len(values) > 0 {
+				conditionValues[key] = []string{values[0]}
 			}
 		}
 		args := policy.Args{
@@ -1425,13 +1429,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	pReader := NewPutObjReader(rawReader)
 	var objectEncryptionKey crypto.ObjectKey
 
-	if len(fanOutEntries) > 0 {
-		formValues = fanOutEncryptionValues
-	} else {
-		// Preserve ordinary POST encryption handling.
-		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
-		sseConfig.Apply(formValues, sse.ApplyOptions{AutoEncrypt: globalAutoEncryption})
-	}
+	formValues = encryptionValues
 
 	var opts ObjectOptions
 	opts, err = putOptsFromReq(ctx, r, bucket, object, metadata)
