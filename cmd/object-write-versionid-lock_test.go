@@ -1,0 +1,86 @@
+// Copyright (c) 2026 Granary contributors.
+//
+// This file is part of Granary, an unofficial fork derived from MinIO.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package cmd
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/relvo-labs/granary/internal/auth"
+	xhttp "github.com/relvo-labs/granary/internal/http"
+)
+
+// Authorized replication can select versions, but it cannot overwrite WORM
+// data. Extract must check the PAX-selected version, never an outer decoy.
+func TestAPIExtractVersionIDLockEnforcement(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		writeVersionBucket(bucket)
+		replicator := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
+		bypass := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject", "s3:BypassGovernanceRetention")
+		for _, lock := range []string{"GOVERNANCE", "COMPLIANCE", "hold"} {
+			for _, variant := range []string{"no-bypass", "header-only", "permission-only", "bypass", "replica-status"} {
+				t.Run(instance+"/"+lock+"/"+variant, func(t *testing.T) {
+					prefix := "locked-" + lock + "-" + variant
+					before := writeVersionFixture(t, obj, bucket, prefix+"/entry", lock)
+					decoy := writeVersionFixture(t, obj, bucket, before.Name, "")
+					header := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}, xhttp.MinIOSourceReplicationRequest: {"true"}}
+					cred := replicator
+					if variant == "permission-only" || variant == "bypass" {
+						cred = bypass
+					}
+					if variant == "header-only" || variant == "bypass" {
+						header.Set(xhttp.AmzObjectLockBypassGovernance, "true")
+					}
+					if variant == "replica-status" {
+						header.Set(xhttp.AmzBucketReplicationStatus, "REPLICA")
+					}
+					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, prefix)+"?versionId="+decoy.VersionID, writeVersionArchive(t, map[string]string{"minio.versionId": before.VersionID}), header, cred)
+					allowed := lock == "GOVERNANCE" && variant == "bypass"
+					if allowed {
+						if rec.Code != http.StatusOK {
+							t.Fatalf("bypass HTTP %d: %s", rec.Code, rec.Body.String())
+						}
+						after, err := obj.GetObjectInfo(t.Context(), bucket, before.Name, ObjectOptions{VersionID: before.VersionID})
+						if err != nil || after.ETag != getMD5Hash([]byte("replaced")) {
+							t.Errorf("authorized bypass did not write entry version: %v", err)
+						}
+					} else {
+						wantStatus, wantCode := http.StatusBadRequest, "InvalidRequest"
+						if lock == "GOVERNANCE" && variant == "header-only" {
+							wantStatus, wantCode = http.StatusForbidden, "AccessDenied"
+						}
+						if rec.Code != wantStatus || apiErrorCode(t, rec) != wantCode {
+							t.Errorf("HTTP %d: %s, want %d %s", rec.Code, rec.Body.String(), wantStatus, wantCode)
+						}
+						writeVersionUnchanged(t, obj, bucket, before, 2)
+					}
+					writeVersionUnchanged(t, obj, bucket, decoy, 2)
+				})
+			}
+		}
+	}})
+}
+
+// The same lock restrictions apply to direct replication PUT, including
+// REPLICA status, which only controls inherited default retention.
+func TestAPIWriteVersionIDLockEnforcement(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		writeVersionBucket(bucket)
+		user := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
+		for _, lock := range []string{"GOVERNANCE", "COMPLIANCE", "hold"} {
+			t.Run(instance+"/"+lock, func(t *testing.T) {
+				before := writeVersionFixture(t, obj, bucket, "direct-"+strings.ToLower(lock), lock)
+				header := http.Header{xhttp.MinIOSourceReplicationRequest: {"true"}, xhttp.AmzBucketReplicationStatus: {"REPLICA"}}
+				rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, before.Name)+"?versionId="+before.VersionID, []byte("replaced"), header, user)
+				if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
+					t.Errorf("HTTP %d: %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
+				}
+				writeVersionUnchanged(t, obj, bucket, before, 1)
+			})
+		}
+	}})
+}
