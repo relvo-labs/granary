@@ -200,7 +200,7 @@ MINIO_API_TRUSTED_UPSTREAM_PROXIES        (csv)       set comma separated list o
 
 Turning root access off (`root_access=off` or `MINIO_API_ROOT_ACCESS=off`) only rejects API calls made with the root credentials. The root secret still signs internode (storage, peer, lock and grid) and STS tokens, so it must remain a strong secret. Set strong `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` (or `MINIO_ROOT_USER_FILE` and `MINIO_ROOT_PASSWORD_FILE`) on every server. With `MINIO_API_ROOT_ACCESS=off` and no root credentials, a KMS that allows MAC operations can derive them instead.
 
-Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the server refuses to start when root access is off and the root credentials are the public defaults (`minioadmin`), whether they are unset or set explicitly. As at runtime, any `MINIO_API_ROOT_ACCESS` value other than `on` turns root access off. With root access on, the default credentials still only produce a warning.
+Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the server refuses to start when `MINIO_API_ROOT_ACCESS` turns root access off and the root credentials are the public defaults (`minioadmin`), whether they are unset or set explicitly. As at runtime, any `MINIO_API_ROOT_ACCESS` value other than `on` turns root access off. With root access on, the default credentials still only produce a warning. Turning root access off only through the stored `root_access` setting is not checked yet ([issue #185](https://github.com/relvo-labs/granary/issues/185)); set strong root credentials before doing so.
 
 #### Trusted upstream proxies
 

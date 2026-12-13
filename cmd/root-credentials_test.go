@@ -246,54 +246,6 @@ func TestBootstrapRootCredentialsConfiguredCredentialsWinOverKMS(t *testing.T) {
 	}
 }
 
-func testServerConfigWithRootAccess(value string) config.Config {
-	kvs := api.DefaultKVS.Clone()
-	if value != "" {
-		kvs.Set("root_access", value)
-	}
-	return config.Config{config.APISubSys: map[string]config.KVS{config.Default: kvs}}
-}
-
-func TestValidateRootCredentialsForConfig(t *testing.T) {
-	strong := auth.Credentials{AccessKey: testStrongRootUser, SecretKey: testStrongRootPassword}
-	cases := []struct {
-		name      string
-		envValue  string
-		cfgValue  string
-		cred      auth.Credentials
-		wantError bool
-	}{
-		{name: "config off, default creds", cfgValue: config.EnableOff, cred: auth.DefaultCredentials, wantError: true},
-		{name: "config OFF, default creds", cfgValue: "OFF", cred: auth.DefaultCredentials, wantError: true},
-		{name: "config on, env off, default creds", envValue: config.EnableOff, cfgValue: config.EnableOn, cred: auth.DefaultCredentials, wantError: true},
-		{name: "config default, default creds", cred: auth.DefaultCredentials},
-		{name: "config on, default creds", cfgValue: config.EnableOn, cred: auth.DefaultCredentials},
-		{name: "config off, env on, default creds", envValue: config.EnableOn, cfgValue: config.EnableOff, cred: auth.DefaultCredentials},
-		{name: "config off, strong creds", cfgValue: config.EnableOff, cred: strong},
-		{name: "env off, strong creds", envValue: config.EnableOff, cred: strong},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(api.EnvAPIRootAccess, tc.envValue)
-			err := validateRootCredentialsForConfig(tc.cred, testServerConfigWithRootAccess(tc.cfgValue))
-			if tc.wantError {
-				assertRefusedDefaultRootCredentials(t, tc.cred, err)
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-		})
-	}
-}
-
-func TestValidateRootCredentialsForConfigWithoutConfig(t *testing.T) {
-	t.Setenv(api.EnvAPIRootAccess, "")
-	if err := validateRootCredentialsForConfig(auth.DefaultCredentials, nil); err != nil {
-		t.Fatalf("missing config must not refuse startup: %v", err)
-	}
-}
-
 // Synthetic test-only legacy credentials, distinct from the env ones.
 const (
 	testLegacyRootUser     = "granary-legacy-root"

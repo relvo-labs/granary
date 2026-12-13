@@ -976,16 +976,6 @@ func serverMain(ctx *cli.Context) {
 			warnings = append(warnings, color.YellowBold("Strict AWS S3 compatible incoming PUT, POST content payload validation is turned off, caution is advised do not use in production"))
 		}
 	})
-	if err == nil {
-		// Root access may also be turned off by the persisted 'api'
-		// configuration, which is only known after the config is loaded.
-		globalServerConfigMu.RLock()
-		cerr := validateRootCredentialsForConfig(globalActiveCred, globalServerConfig)
-		globalServerConfigMu.RUnlock()
-		if cerr != nil {
-			logger.Fatal(cerr, "Unable to start the server")
-		}
-	}
 	if globalActiveCred.Equal(auth.DefaultCredentials) {
 		msg := fmt.Sprintf("Detected default credentials '%s', we recommend that you change these values with 'MINIO_ROOT_USER' and 'MINIO_ROOT_PASSWORD' environment variables",
 			globalActiveCred)

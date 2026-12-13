@@ -13,12 +13,19 @@ import (
 )
 
 // bootstrapRootCredentials resolves the root credentials used at startup:
-// explicitly configured credentials first, then KMS derived credentials when
-// root access is turned off, and finally the built-in default credentials.
-// It refuses the default credentials when MINIO_API_ROOT_ACCESS turns root
-// access off (issue #161).
+// explicitly configured credentials first, then credentials from a local
+// legacy config file, then KMS derived credentials when root access is
+// turned off, and finally the built-in default credentials. It refuses the
+// default credentials when MINIO_API_ROOT_ACCESS turns root access off
+// (issue #161).
 func bootstrapRootCredentials() (auth.Credentials, error) {
 	cred := loadRootCredentials()
+	if !cred.IsValid() {
+		// readConfigWithoutMigrate activates these after the config is
+		// loaded, replacing KMS derived or default credentials; use them
+		// from the start so the internode token matches.
+		cred = loadLegacyConfigRootCredentials()
+	}
 	if !cred.IsValid() && (env.Get(api.EnvAPIRootAccess, config.EnableOn) == config.EnableOff) {
 		// Generate KMS based credentials if root access is disabled
 		// and no ENV is set.
@@ -34,11 +41,17 @@ func bootstrapRootCredentials() (auth.Credentials, error) {
 	return cred, nil
 }
 
-// validateRootCredentialsForConfig refuses the default root credentials when
-// the loaded server configuration, including MINIO_API_ROOT_ACCESS, turns
-// root access off.
-func validateRootCredentialsForConfig(cred auth.Credentials, s config.Config) error {
-	return validateRootCredentialsPolicy(cred, rootAccessDisabledByConfig(s))
+// loadLegacyConfigRootCredentials returns the valid root credentials of the
+// local legacy config file that readConfigWithoutMigrate reads, if any.
+// Legacy configs kept only in the backend can't be read before the server
+// serves internode requests and are not considered.
+func loadLegacyConfigRootCredentials() auth.Credentials {
+	cfg := &serverConfigV33{}
+	data, err := loadLegacyLocalServerConfig(cfg)
+	if err != nil || len(data) == 0 || !cfg.Credential.IsValid() {
+		return auth.Credentials{}
+	}
+	return cfg.Credential
 }
 
 // validateRootCredentialsPolicy rejects the public default root credentials
@@ -58,19 +71,4 @@ func validateRootCredentialsPolicy(cred auth.Credentials, rootAccessDisabled boo
 func rootAccessDisabledByEnv() bool {
 	v := env.Get(api.EnvAPIRootAccess, "")
 	return v != "" && v != config.EnableOn
-}
-
-// rootAccessDisabledByConfig reports whether the 'api' configuration in s
-// (with MINIO_API_ROOT_ACCESS taking precedence) turns root access off. When
-// the api configuration is missing or invalid only the environment is used.
-func rootAccessDisabledByConfig(s config.Config) bool {
-	kvs, ok := s[config.APISubSys][config.Default]
-	if !ok {
-		return rootAccessDisabledByEnv()
-	}
-	cfg, err := api.LookupConfig(kvs)
-	if err != nil {
-		return rootAccessDisabledByEnv()
-	}
-	return !cfg.RootAccess
 }
