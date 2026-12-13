@@ -8,6 +8,8 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -45,6 +47,7 @@ func setupRootCredentialBootstrap(t *testing.T) {
 		GlobalKMS, globalActiveCred, globalCredViaEnv = prevKMS, prevCred, prevViaEnv
 		globalServerCtxt.RootUser, globalServerCtxt.RootPwd = prevUser, prevPwd
 	})
+	setupEmptyConfigDir(t)
 	// Bootstrap runs before any root credential is active.
 	GlobalKMS, globalActiveCred = nil, auth.Credentials{}
 	globalServerCtxt.RootUser, globalServerCtxt.RootPwd = "", ""
@@ -289,4 +292,155 @@ func TestValidateRootCredentialsForConfigWithoutConfig(t *testing.T) {
 	if err := validateRootCredentialsForConfig(auth.DefaultCredentials, nil); err != nil {
 		t.Fatalf("missing config must not refuse startup: %v", err)
 	}
+}
+
+// Synthetic test-only legacy credentials, distinct from the env ones.
+const (
+	testLegacyRootUser     = "granary-legacy-root"
+	testLegacyRootPassword = "test-only-legacy-secret-0123456789"
+)
+
+// writeLegacyConfigFile points the config directory at a temporary
+// directory and writes a legacy (version 33) config file named name
+// containing the given credential JSON object (omitted when empty).
+func writeLegacyConfigFile(t *testing.T, name, credentialJSON string) {
+	t.Helper()
+	dir := t.TempDir()
+	prevDir := globalConfigDir
+	globalConfigDir = &ConfigDir{path: dir}
+	t.Cleanup(func() { globalConfigDir = prevDir })
+	body := `{"version":"33","region":"us-east-1"`
+	if credentialJSON != "" {
+		body += `,"credential":` + credentialJSON
+	}
+	body += "}"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func legacyCredentialJSON(user, password string) string {
+	return `{"accessKey":"` + user + `","secretKey":"` + password + `"}`
+}
+
+// setupEmptyConfigDir points the config directory at an empty directory
+// so no legacy config file from the environment is picked up.
+func setupEmptyConfigDir(t *testing.T) {
+	t.Helper()
+	prevDir := globalConfigDir
+	globalConfigDir = &ConfigDir{path: t.TempDir()}
+	t.Cleanup(func() { globalConfigDir = prevDir })
+}
+
+// assertBootstrapMatchesLegacyMigration checks that the credential chosen at
+// bootstrap is the one readConfigWithoutMigrate later activates, and that
+// internode tokens are signed and verified with it.
+func assertBootstrapMatchesLegacyMigration(t *testing.T, cred auth.Credentials) {
+	t.Helper()
+	globalActiveCred = cred
+	if _, err := readConfigWithoutMigrate(t.Context(), nil); err != nil {
+		t.Fatalf("legacy config migration failed: %v", err)
+	}
+	if !globalActiveCred.Equal(cred) {
+		t.Fatalf("bootstrap credential %q differs from the migrated credential %q", cred.AccessKey, globalActiveCred.AccessKey)
+	}
+	token, err := authenticateNode(cred.AccessKey, cred.SecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateStorageRequestToken(token); err != nil {
+		t.Fatalf("internode token signed with the bootstrap credential rejected: %v", err)
+	}
+	if defaultCredentialTokenAccepted(t, cred) {
+		t.Fatal("token signed with default credentials accepted")
+	}
+}
+
+func TestBootstrapRootCredentialsRootDisabledWithLegacyConfigCredentials(t *testing.T) {
+	for _, name := range []string{minioConfigFile, minioConfigFile + ".deprecated"} {
+		for _, value := range []string{config.EnableOff, "OFF"} {
+			t.Run(name+"/"+value, func(t *testing.T) {
+				setupRootCredentialBootstrap(t)
+				writeLegacyConfigFile(t, name, legacyCredentialJSON(testLegacyRootUser, testLegacyRootPassword))
+				t.Setenv(api.EnvAPIRootAccess, value)
+				cred, err := bootstrapRootCredentials()
+				if err != nil {
+					t.Fatalf("legacy config credentials must start: %v", err)
+				}
+				if cred.AccessKey != testLegacyRootUser || cred.SecretKey != testLegacyRootPassword {
+					t.Fatalf("expected the legacy config credential, got access key %q", cred.AccessKey)
+				}
+				assertBootstrapMatchesLegacyMigration(t, cred)
+			})
+		}
+	}
+}
+
+func TestBootstrapRootCredentialsLegacyConfigWinsOverKMS(t *testing.T) {
+	// readConfigWithoutMigrate replaces KMS derived credentials with the
+	// legacy ones, so bootstrap must already use them.
+	setupRootCredentialBootstrap(t)
+	GlobalKMS = newTestBuiltinKMS(t)
+	writeLegacyConfigFile(t, minioConfigFile, legacyCredentialJSON(testLegacyRootUser, testLegacyRootPassword))
+	t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+	cred, err := bootstrapRootCredentials()
+	if err != nil || cred.AccessKey != testLegacyRootUser {
+		t.Fatalf("expected the legacy config credential: %v", err)
+	}
+	assertBootstrapMatchesLegacyMigration(t, cred)
+}
+
+func TestBootstrapRootCredentialsEnvWinsOverLegacyConfig(t *testing.T) {
+	setupRootCredentialBootstrap(t)
+	writeLegacyConfigFile(t, minioConfigFile, legacyCredentialJSON(testLegacyRootUser, testLegacyRootPassword))
+	t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+	t.Setenv(config.EnvRootUser, testStrongRootUser)
+	t.Setenv(config.EnvRootPassword, testStrongRootPassword)
+	cred, err := bootstrapRootCredentials()
+	if err != nil || cred.AccessKey != testStrongRootUser {
+		t.Fatalf("env credentials must win over the legacy config: %v", err)
+	}
+	assertBootstrapMatchesLegacyMigration(t, cred)
+}
+
+func TestBootstrapRootCredentialsRootEnabledWithLegacyConfigCredentials(t *testing.T) {
+	setupRootCredentialBootstrap(t)
+	writeLegacyConfigFile(t, minioConfigFile, legacyCredentialJSON(testLegacyRootUser, testLegacyRootPassword))
+	cred, err := bootstrapRootCredentials()
+	if err != nil || cred.AccessKey != testLegacyRootUser {
+		t.Fatalf("expected the legacy config credential: %v", err)
+	}
+	assertBootstrapMatchesLegacyMigration(t, cred)
+}
+
+func TestBootstrapRootCredentialsRefusesUnusableLegacyConfigWhenRootDisabled(t *testing.T) {
+	cases := map[string]string{
+		"default credential": legacyCredentialJSON(auth.DefaultAccessKey, auth.DefaultSecretKey),
+		"no credential":      "",
+		"short secret":       legacyCredentialJSON(testLegacyRootUser, "short"),
+		"empty credential":   legacyCredentialJSON("", ""),
+	}
+	for name, credentialJSON := range cases {
+		t.Run(name, func(t *testing.T) {
+			setupRootCredentialBootstrap(t)
+			writeLegacyConfigFile(t, minioConfigFile, credentialJSON)
+			t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+			cred, err := bootstrapRootCredentials()
+			assertRefusedDefaultRootCredentials(t, cred, err)
+		})
+	}
+}
+
+func TestBootstrapRootCredentialsRefusesCorruptLegacyConfigWhenRootDisabled(t *testing.T) {
+	setupRootCredentialBootstrap(t)
+	dir := t.TempDir()
+	prevDir := globalConfigDir
+	globalConfigDir = &ConfigDir{path: dir}
+	t.Cleanup(func() { globalConfigDir = prevDir })
+	if err := os.WriteFile(filepath.Join(dir, minioConfigFile), []byte(`{"version":"33","credential":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(api.EnvAPIRootAccess, config.EnableOff)
+	cred, err := bootstrapRootCredentials()
+	assertRefusedDefaultRootCredentials(t, cred, err)
 }
