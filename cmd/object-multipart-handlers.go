@@ -1044,7 +1044,15 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		return
 	}
 
-	if _, _, _, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone); s3Err != ErrNone {
+	// Completion writes the version selected at initiation, regardless of any
+	// versionId query on this request (the replication SDK sends none).
+	upload, err := objectAPI.GetMultipartInfo(ctx, bucket, object, uploadID, ObjectOptions{})
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	lockOpts := ObjectOptions{VersionID: upload.VersionID}
+	if _, _, _, s3Err := checkPutObjectLockAllowedWithOpts(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, lockOpts, false); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}

@@ -366,6 +366,9 @@ type ReplicateObjectInfo struct {
 // - encrypted
 // - compressed
 type MultipartInfo struct {
+	// Destination version selected at initiation, also used by completion.
+	VersionID string
+
 	// Name of the bucket.
 	Bucket string
 
