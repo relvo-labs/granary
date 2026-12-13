@@ -79,6 +79,18 @@ var (
 		EnvRootUser+` length should be at least 3, and `+EnvRootPassword+` length at least 8 characters`,
 	)
 
+	ErrRootAccessDisabledDefaultCredentials = newErrFn(
+		"Root API access is disabled but "+EnvRootUser+" and "+EnvRootPassword+" are unset or use the public default values",
+		"Set "+EnvRootUser+" and "+EnvRootPassword+" (or "+EnvRootUserFile+" and "+EnvRootPasswordFile+") to strong, non-default values on every server",
+		`The root secret also signs internode, lock, grid and STS tokens, so it must be strong even when root API access is disabled`,
+	)
+
+	ErrRootAccessDisabledLateRootCredentials = newErrFn(
+		"Root API access is disabled but a legacy configuration stored in the backend changes the root credentials after startup",
+		"Set "+EnvRootUser+" and "+EnvRootPassword+" (or "+EnvRootUserFile+" and "+EnvRootPasswordFile+") to strong, non-default values on every server",
+		`Internode tokens are signed with the root credentials resolved at startup, so they can't change once the server serves requests`,
+	)
+
 	ErrMissingEnvCredentialRootUser = newErrFn(
 		"Missing credential environment variable, \""+EnvRootUser+"\"",
 		"Environment variable \""+EnvRootUser+"\" is missing",

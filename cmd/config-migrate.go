@@ -47,27 +47,17 @@ func Load(configFile string, data any) (quick.Config, error) {
 	return quick.LoadConfig(configFile, globalEtcdClient, data)
 }
 
-func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.Config, error) {
-	// Construct path to config.json for the given bucket.
-	configFile := path.Join(minioConfigPrefix, minioConfigFile)
-
+// loadLegacyLocalServerConfig loads the first readable legacy (version 33
+// or older) config file outside the backend into cfg and returns its JSON
+// encoding. When no file is readable it returns nil data and the last
+// not-exist or permission error; any other error is returned as is.
+func loadLegacyLocalServerConfig(cfg *serverConfigV33) (data []byte, err error) {
 	configFiles := []string{
 		getConfigFile(),
 		getConfigFile() + ".deprecated",
-		configFile,
+		path.Join(minioConfigPrefix, minioConfigFile),
 	}
 
-	newServerCfg := func() (config.Config, error) {
-		// Initialize server config.
-		srvCfg := newServerConfig()
-
-		return srvCfg, saveServerConfig(ctx, objAPI, srvCfg)
-	}
-
-	var data []byte
-	var err error
-
-	cfg := &serverConfigV33{}
 	for _, cfgFile := range configFiles {
 		if _, err = Load(cfgFile, cfg); err != nil {
 			if !osIsNotExist(err) && !osIsPermission(err) {
@@ -77,6 +67,25 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 		}
 		data, _ = json.Marshal(cfg)
 		break
+	}
+	return data, err
+}
+
+func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.Config, error) {
+	// Construct path to config.json for the given bucket.
+	configFile := path.Join(minioConfigPrefix, minioConfigFile)
+
+	newServerCfg := func() (config.Config, error) {
+		// Initialize server config.
+		srvCfg := newServerConfig()
+
+		return srvCfg, saveServerConfig(ctx, objAPI, srvCfg)
+	}
+
+	cfg := &serverConfigV33{}
+	data, err := loadLegacyLocalServerConfig(cfg)
+	if err != nil && !osIsNotExist(err) && !osIsPermission(err) {
+		return nil, err
 	}
 	if osIsPermission(err) {
 		logger.Info("Older config found but is not readable %s, proceeding to read config from other places", err)
@@ -110,6 +119,11 @@ func readConfigWithoutMigrate(ctx context.Context, objAPI ObjectLayer) (config.C
 	}
 
 	if !globalCredViaEnv && cfg.Credential.IsValid() {
+		// Refuse a change of the bootstrap root key pair while
+		// MINIO_API_ROOT_ACCESS turns root access off (issue #161).
+		if err := validateLegacyRootCredentialsChange(globalActiveCred, cfg.Credential); err != nil {
+			logger.Fatal(err, "Unable to start the server")
+		}
 		// Preserve older credential if we do not have
 		// root credentials set via environment variable.
 		globalActiveCred = cfg.Credential
