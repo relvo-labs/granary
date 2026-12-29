@@ -164,13 +164,25 @@ func TestDecommissionVersioningChangeDuringCopy(t *testing.T) {
 	if !enabled || enableErr != nil {
 		t.Fatalf("enabling versioning during the copy: enabled=%t, error=%v", enabled, enableErr)
 	}
-	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+	if status := z.poolMeta.Pools[0].Decommission; status.Complete || !status.Failed || status.ItemsDecommissionFailed != 1 {
 		t.Errorf("decommission complete=%t, failed versions=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
+	opts := ObjectOptions{Versioned: true, VersionID: nullVersionID}
+	if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts); err != nil {
+		t.Fatalf("source version missing after configuration changed: %v", err)
 	}
 	if len(queue) != 0 {
 		t.Error("queued expiry from the superseded unversioned configuration")
 	}
-	opts := ObjectOptions{Versioned: true, VersionID: nullVersionID}
+	// Requeue the failed bucket for a new worker run.
+	if err := z.poolMeta.Decommission(0, poolSpaceInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	z.poolMeta.QueueBuckets(0, []decomBucketInfo{{Name: bucket}})
+	z.doDecommissionInRoutine(ctx, 0)
+	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+		t.Errorf("retry complete=%t, failed versions=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
 	gr, err := dst.GetObjectNInfo(ctx, bucket, object, nil, nil, opts)
 	if err != nil {
 		t.Fatalf("newly versioned current object is missing from the destination: %v", err)
@@ -256,7 +268,16 @@ func TestDecommissionMarkerOnlyObject(t *testing.T) {
 	}
 	old, recent := time.Now().UTC().Add(-time.Hour), time.Now().UTC()
 	uuidMarker := mustGetUUID()
-	putDecomTestMarker(t, z.serverPools[0], bucket, object, uuidMarker, old)
+	resetKey := targetResetHeader("target")
+	if _, err := z.serverPools[0].DeleteObject(ctx, bucket, object, ObjectOptions{
+		Versioned: true, VersionID: uuidMarker, DeleteMarker: true, MTime: old,
+		DeleteReplication: ReplicationState{
+			ReplicationStatusInternal: string(replication.Pending), ReplicationTimeStamp: old,
+			ResetStatusesMap: map[string]string{resetKey: "reset"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	putDecomTestMarker(t, z.serverPools[0], bucket, object, nullVersionID, recent)
 	putDecomTestMarker(t, z.serverPools[0], bucket, lone, mustGetUUID(), recent)
 
@@ -276,6 +297,13 @@ func TestDecommissionMarkerOnlyObject(t *testing.T) {
 		if !isErrMethodNotAllowed(err) || !oi.DeleteMarker || oi.VersionID != marker.id || !oi.ModTime.Equal(marker.mtime) {
 			t.Errorf("destination marker %q not preserved: version=%q, marker=%t, mtime=%v, error=%v",
 				marker.id, oi.VersionID, oi.DeleteMarker, oi.ModTime, err)
+		}
+		if marker.id == uuidMarker {
+			fi, err := readDecommissionVersion(ctx, z.serverPools[1].getHashedSet(object), bucket, FileInfo{Name: object, VersionID: marker.id})
+			if err != nil || oi.ReplicationStatus != replication.Pending ||
+				fi.Metadata[ReservedMetadataPrefixLower+ReplicationTimestamp] != old.Format(time.RFC3339Nano) || fi.Metadata[resetKey] != "reset" {
+				t.Errorf("destination marker %q replication metadata: %v, read error: %v", marker.id, fi.Metadata, err)
+			}
 		}
 		if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts); !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
 			t.Errorf("source marker %q still present or unreadable: %v", marker.id, err)
@@ -683,5 +711,51 @@ func TestDecommissionLifecycleRestoredCopy(t *testing.T) {
 	}
 	if got := atomic.LoadUint64(&globalScannerMetrics.actions[lifecycle.DeleteRestoredAction]) - expiredCopies; got != 1 {
 		t.Errorf("synchronously expired restored copies = %d, want 1", got)
+	}
+}
+
+func TestDecommissionExistingMarkerAPI(t *testing.T) {
+	z, _ := prepareDecomLifecyclePools(t)
+	ctx := t.Context()
+	const bucket = "marker-api"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	pool := z.serverPools[1]
+	mtime := time.Now().UTC()
+	for _, tt := range []struct {
+		name     string
+		id       string
+		existing bool
+	}{
+		{"empty-uuid", mustGetUUID(), false},
+		{"empty-null", nullVersionID, false},
+		{"existing-uuid", mustGetUUID(), true},
+		{"existing-null", nullVersionID, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.existing {
+				if _, err := pool.PutObject(ctx, bucket, tt.name,
+					mustGetPutObjReader(t, strings.NewReader("prior"), 5, "", ""),
+					ObjectOptions{Versioned: true, MTime: mtime.Add(-time.Hour)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts := ObjectOptions{
+				Versioned: true, VersionID: tt.id, DeleteMarker: true, MTime: mtime,
+				DataMovement: true, SrcPoolIdx: 0, SkipDecommissioned: true,
+				DeleteReplication: ReplicationState{ReplicaStatus: replication.Replica, ReplicaTimeStamp: mtime},
+			}
+			if _, err := pool.DeleteObject(ctx, bucket, tt.name, opts); err != nil {
+				t.Fatal(err)
+			}
+			info, err := pool.GetObjectInfo(ctx, bucket, tt.name, ObjectOptions{VersionID: tt.id, Versioned: true})
+			if !isErrMethodNotAllowed(err) || !info.DeleteMarker || info.VersionID != tt.id || !info.ModTime.Equal(mtime) {
+				t.Fatalf("marker readback: marker=%t id=%q time=%v err=%v", info.DeleteMarker, info.VersionID, info.ModTime, err)
+			}
+			if info.ReplicationStatus != replication.Replica {
+				t.Errorf("persisted replication status = %q, want %q", info.ReplicationStatus, replication.Replica)
+			}
+		})
 	}
 }

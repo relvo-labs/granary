@@ -37,8 +37,56 @@ import (
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
+
+func TestXLMetaAddMarkerReplication(t *testing.T) {
+	mtime := time.Date(2026, 1, 1, 0, 0, 0, 123, time.UTC)
+	resetKey := ReservedMetadataPrefixLower + ReplicationReset + "-target"
+	for _, tc := range []struct {
+		name, versionID string
+		state           ReplicationState
+		want            map[string]string
+	}{
+		{"replica", nullVersionID, ReplicationState{ReplicaStatus: replication.Replica, ReplicaTimeStamp: mtime}, map[string]string{
+			ReservedMetadataPrefixLower + ReplicaStatus:    string(replication.Replica),
+			ReservedMetadataPrefixLower + ReplicaTimestamp: mtime.Format(time.RFC3339Nano),
+		}},
+		{"replicating", mustGetUUID(), ReplicationState{
+			ReplicationStatusInternal: string(replication.Pending), ReplicationTimeStamp: mtime,
+			VersionPurgeStatusInternal: string(replication.VersionPurgePending),
+			ResetStatusesMap:           map[string]string{"target": "reset"},
+		}, map[string]string{
+			ReservedMetadataPrefixLower + ReplicationStatus:    string(replication.Pending),
+			ReservedMetadataPrefixLower + ReplicationTimestamp: mtime.Format(time.RFC3339Nano),
+			VersionPurgeStatusKey:                              string(replication.VersionPurgePending),
+			resetKey:                                           "reset",
+		}},
+		{"without-state", mustGetUUID(), ReplicationState{}, map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var meta, readback xlMetaV2
+			if err := meta.AddVersion(FileInfo{Deleted: true, VersionID: tc.versionID, ModTime: mtime, ReplicationState: tc.state}); err != nil {
+				t.Fatal(err)
+			}
+			buf, err := meta.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := readback.Load(buf); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readback.ToFileInfo("bucket", "object", tc.versionID, false, false)
+			if err != nil || !got.Deleted || !got.ModTime.Equal(mtime) || decommissionVersionID(got) != tc.versionID {
+				t.Fatalf("marker readback: version=%q time=%v deleted=%t err=%v", got.VersionID, got.ModTime, got.Deleted, err)
+			}
+			if !reflect.DeepEqual(got.Metadata, tc.want) {
+				t.Errorf("marker metadata = %v, want %v", got.Metadata, tc.want)
+			}
+		})
+	}
+}
 
 func TestReadXLMetaNoData(t *testing.T) {
 	f, err := os.Open("testdata/xl.meta-corrupt.gz")

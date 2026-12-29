@@ -1340,6 +1340,31 @@ func (x *xlMetaV2) sortByModTime() {
 	})
 }
 
+func (j *xlMetaV2DeleteMarker) setReplicationState(fi FileInfo) {
+	if j.MetaSys == nil {
+		j.MetaSys = make(map[string][]byte)
+	}
+	if !fi.DeleteMarkerReplicationStatus().Empty() {
+		switch fi.DeleteMarkerReplicationStatus() {
+		case replication.Replica:
+			j.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(fi.ReplicationState.ReplicaStatus)
+			j.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(fi.ReplicationState.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
+		default:
+			j.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(fi.ReplicationState.ReplicationStatusInternal)
+			j.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(fi.ReplicationState.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	if !fi.VersionPurgeStatus().Empty() {
+		j.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
+	}
+	for k, v := range fi.ReplicationState.ResetStatusesMap {
+		if !strings.HasPrefix(k, ReservedMetadataPrefixLower+ReplicationReset+"-") {
+			k = targetResetHeader(k)
+		}
+		j.MetaSys[k] = []byte(v)
+	}
+}
+
 // DeleteVersion deletes the version specified by version id.
 // returns to the caller which dataDir to delete, also
 // indicates if this is the last version.
@@ -1393,22 +1418,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 	}
 
 	if fi.Deleted {
-		if !fi.DeleteMarkerReplicationStatus().Empty() {
-			switch fi.DeleteMarkerReplicationStatus() {
-			case replication.Replica:
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(fi.ReplicationState.ReplicaStatus)
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(fi.ReplicationState.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
-			default:
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(fi.ReplicationState.ReplicationStatusInternal)
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(fi.ReplicationState.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
-			}
-		}
-		if !fi.VersionPurgeStatus().Empty() {
-			ventry.DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
-		}
-		for k, v := range fi.ReplicationState.ResetStatusesMap {
-			ventry.DeleteMarker.MetaSys[k] = []byte(v)
-		}
+		ventry.DeleteMarker.setReplicationState(fi)
 	}
 
 	for i, ver := range x.versions {
@@ -1432,25 +1442,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 				if err != nil {
 					return "", err
 				}
-				if len(ver.DeleteMarker.MetaSys) == 0 {
-					ver.DeleteMarker.MetaSys = make(map[string][]byte)
-				}
-				if !fi.DeleteMarkerReplicationStatus().Empty() {
-					switch fi.DeleteMarkerReplicationStatus() {
-					case replication.Replica:
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(fi.ReplicationState.ReplicaStatus)
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(fi.ReplicationState.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
-					default:
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(fi.ReplicationState.ReplicationStatusInternal)
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(fi.ReplicationState.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
-					}
-				}
-				if !fi.VersionPurgeStatus().Empty() {
-					ver.DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
-				}
-				for k, v := range fi.ReplicationState.ResetStatusesMap {
-					ver.DeleteMarker.MetaSys[k] = []byte(v)
-				}
+				ver.DeleteMarker.setReplicationState(fi)
 				err = x.setIdx(i, *ver)
 				return "", err
 			}
@@ -1625,6 +1617,7 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 			ModTime:   fi.ModTime.UnixNano(),
 			MetaSys:   make(map[string][]byte),
 		}
+		ventry.DeleteMarker.setReplicationState(fi)
 	} else {
 		ventry.Type = ObjectType
 		ventry.ObjectV2 = &xlMetaV2Object{
