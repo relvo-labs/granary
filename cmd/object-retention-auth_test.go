@@ -264,7 +264,7 @@ func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
 			set    bool
 		}{
 			{"true", bypassHeader("true"), "", true},
-			{"mixed-case", bypassHeader("TrUe"), "", true},
+			{"mixed-case", bypassHeader("tRUE"), "", true},
 			{"first-true", bypassHeader("true", "false"), "", true},
 			{"first-false", bypassHeader("false", "true"), "", false},
 			{"list", bypassHeader("false,true"), "", false},
