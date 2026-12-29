@@ -168,6 +168,92 @@ func (w *replicaWorker) transition(t *testing.T, bucket string, oi ObjectInfo) {
 	}
 }
 
+// assertLockSync changes the tags, retention and legal hold of the source and
+// checks that every change reaches the transitioned replica, which stays in
+// its tier with an unchanged restore state.
+func (w *replicaWorker) assertLockSync(t *testing.T, src ObjectInfo, target, mode string, data []byte) {
+	t.Helper()
+	before := w.info(t, w.dst, src)
+	later := replicaLockTime(96 * time.Hour)
+	for _, step := range []struct {
+		name, subresource, body string
+		want                    map[string]string
+		tags                    string
+	}{
+		{"tag", "tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>`, nil, "a=1"},
+		{"extend", "retention", `<Retention><Mode>` + mode + `</Mode><RetainUntilDate>` + later + `</RetainUntilDate></Retention>`, map[string]string{lockModeKey: mode, lockDateKey: later}, "a=1"},
+		{"hold-on", "legal-hold", `<LegalHold><Status>ON</Status></LegalHold>`, map[string]string{lockHoldKey: "ON"}, "a=1"},
+		{"tag-again", "tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>2</Value></Tag></TagSet></Tagging>`, map[string]string{lockHoldKey: "ON", lockModeKey: mode}, "a=2"},
+		{"hold-off", "legal-hold", `<LegalHold><Status>OFF</Status></LegalHold>`, map[string]string{lockHoldKey: "OFF", lockDateKey: later}, "a=2"},
+	} {
+		w.change(t, src, step.subresource, step.body)
+		if res := w.replicate(t, src, target); res.ReplicationStatus != replication.Completed || res.ReplicationAction != replicateMetadata {
+			t.Errorf("%s: action=%s status=%s err=%v", step.name, res.ReplicationAction, res.ReplicationStatus, res.Err)
+		}
+		source, replica := w.info(t, w.src, src), w.info(t, w.dst, src)
+		for _, key := range []string{lockModeKey, lockDateKey, lockHoldKey} {
+			if got, want := replica.UserDefined[key], source.UserDefined[key]; got != want {
+				t.Errorf("%s: replica %s=%q, source %q", step.name, key, got, want)
+			}
+		}
+		for key, want := range step.want {
+			if got := replica.UserDefined[key]; got != want {
+				t.Errorf("%s: replica %s=%q, want %q", step.name, key, got, want)
+			}
+		}
+		if replica.UserTags != step.tags {
+			t.Errorf("%s: replica tags %q, want %q", step.name, replica.UserTags, step.tags)
+		}
+		if replica.TransitionedObject != before.TransitionedObject || replica.StorageClass != replicaWorkerTierName {
+			t.Errorf("%s: replica left its tier: %+v, want %+v", step.name, replica.TransitionedObject, before.TransitionedObject)
+		}
+		if got, want := replica.UserDefined[xhttp.AmzRestore], before.UserDefined[xhttp.AmzRestore]; got != want {
+			t.Errorf("%s: replica restore state %q, want %q", step.name, got, want)
+		}
+		w.assertContent(t, src, data)
+	}
+}
+
+// setMetadata overwrites metadata of a stored version in place.
+func (w *replicaWorker) setMetadata(t *testing.T, bucket string, oi ObjectInfo, metadata map[string]string) {
+	t.Helper()
+	oi = w.info(t, bucket, oi)
+	oi.metadataOnly = true
+	oi.UserDefined = cloneMSS(oi.UserDefined)
+	maps.Copy(oi.UserDefined, metadata)
+	opts := ObjectOptions{VersionID: oi.VersionID, Versioned: true, MTime: oi.ModTime}
+	if _, err := w.obj.CopyObject(t.Context(), bucket, oi.Name, bucket, oi.Name, oi, opts, opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restore brings a transitioned version back temporarily, using the S3 API.
+func (w *replicaWorker) restore(t *testing.T, bucket string, oi ObjectInfo) {
+	t.Helper()
+	body := []byte(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Days>1</Days></RestoreRequest>`)
+	replicaLockOK(t, mpReplicaDo(t, w.router, http.MethodPost, getPutObjectURL("", bucket, oi.Name)+"?restore=&versionId="+oi.VersionID, body, nil, w.root))
+	for range 200 {
+		if after := w.info(t, bucket, oi); !after.RestoreOngoing && !after.RestoreExpires.IsZero() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("restore did not complete")
+}
+
+// expireRestored removes the restored copy as the scanner does once it expires.
+func (w *replicaWorker) expireRestored(t *testing.T, bucket string, oi ObjectInfo) {
+	t.Helper()
+	if _, err := w.obj.DeleteObject(t.Context(), bucket, oi.Name, ObjectOptions{
+		VersionID: oi.VersionID, Versioned: true, Transition: TransitionOptions{ExpireRestored: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if after := w.info(t, bucket, oi); after.UserDefined[xhttp.AmzRestore] != "" || after.TransitionedObject.Status != lifecycle.TransitionComplete {
+		t.Fatalf("restored copy not expired: %q %+v", after.UserDefined[xhttp.AmzRestore], after.TransitionedObject)
+	}
+}
+
 func (w *replicaWorker) assertContent(t *testing.T, oi ObjectInfo, want []byte) {
 	t.Helper()
 	rec := mpReplicaDo(t, w.router, http.MethodGet, getGetObjectURL("", w.dst, oi.Name)+"?versionId="+oi.VersionID, nil, nil, w.root)
@@ -216,43 +302,7 @@ func TestReplicateToTransitionedLockedVersion(t *testing.T) {
 					if sent := getCopyObjMetadata(w.info(t, w.src, src), tc.target)[xhttp.AmzStorageClass]; sent != tc.sent {
 						t.Fatalf("worker sends storage class %q, want %q", sent, tc.sent)
 					}
-					tiered := w.info(t, w.dst, src).TransitionedObject
-
-					later := replicaLockTime(96 * time.Hour)
-					for _, step := range []struct {
-						name, subresource, body string
-						want                    map[string]string
-						tags                    string
-					}{
-						{"tag", "tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>`, nil, "a=1"},
-						{"extend", "retention", `<Retention><Mode>` + mode + `</Mode><RetainUntilDate>` + later + `</RetainUntilDate></Retention>`, map[string]string{lockModeKey: mode, lockDateKey: later}, "a=1"},
-						{"hold-on", "legal-hold", `<LegalHold><Status>ON</Status></LegalHold>`, map[string]string{lockHoldKey: "ON"}, "a=1"},
-						{"tag-again", "tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>2</Value></Tag></TagSet></Tagging>`, map[string]string{lockHoldKey: "ON", lockModeKey: mode}, "a=2"},
-						{"hold-off", "legal-hold", `<LegalHold><Status>OFF</Status></LegalHold>`, map[string]string{lockHoldKey: "OFF", lockDateKey: later}, "a=2"},
-					} {
-						w.change(t, src, step.subresource, step.body)
-						if res := w.replicate(t, src, tc.target); res.ReplicationStatus != replication.Completed || res.ReplicationAction != replicateMetadata {
-							t.Errorf("%s: action=%s status=%s err=%v", step.name, res.ReplicationAction, res.ReplicationStatus, res.Err)
-						}
-						source, replica := w.info(t, w.src, src), w.info(t, w.dst, src)
-						for _, key := range []string{lockModeKey, lockDateKey, lockHoldKey} {
-							if got, want := replica.UserDefined[key], source.UserDefined[key]; got != want {
-								t.Errorf("%s: replica %s=%q, source %q", step.name, key, got, want)
-							}
-						}
-						for key, want := range step.want {
-							if got := replica.UserDefined[key]; got != want {
-								t.Errorf("%s: replica %s=%q, want %q", step.name, key, got, want)
-							}
-						}
-						if replica.UserTags != step.tags {
-							t.Errorf("%s: replica tags %q, want %q", step.name, replica.UserTags, step.tags)
-						}
-						if replica.TransitionedObject != tiered || replica.StorageClass != replicaWorkerTierName {
-							t.Errorf("%s: replica left its tier: %+v, want %+v", step.name, replica.TransitionedObject, tiered)
-						}
-						w.assertContent(t, src, data)
-					}
+					w.assertLockSync(t, src, tc.target, mode, data)
 				})
 			}
 		}
@@ -371,6 +421,138 @@ func TestReplicateToTransitionedLockedVersion(t *testing.T) {
 	}})
 }
 
+// Restoring a transitioned version stores the name of its tier as the storage
+// class, and the name stays when the restored copy expires. It is not a class
+// that a request can ask for, so it must not make an update of tags, retention
+// or legal hold look like a storage class change (#178).
+func TestReplicateToRestoredLockedVersion(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		w := newReplicaWorker(t, obj, bucket, router, root)
+		data := bytes.Repeat([]byte("0123456789abcdef"), 1024)
+		for _, tc := range []struct {
+			name    string
+			prepare func(t *testing.T, src ObjectInfo)
+			onDisk  bool // a restored copy is available
+		}{
+			{"restored", func(t *testing.T, src ObjectInfo) { w.restore(t, w.dst, src) }, true},
+			{"expired", func(t *testing.T, src ObjectInfo) {
+				w.restore(t, w.dst, src)
+				w.expireRestored(t, w.dst, src)
+			}, false},
+			{"restored-again", func(t *testing.T, src ObjectInfo) {
+				w.restore(t, w.dst, src)
+				w.expireRestored(t, w.dst, src)
+				w.restore(t, w.dst, src)
+			}, true},
+		} {
+			for _, mode := range []string{"COMPLIANCE", "GOVERNANCE"} {
+				t.Run(instance+"/"+tc.name+"/"+mode, func(t *testing.T) {
+					h := http.Header{}
+					h.Set(xhttp.AmzObjectLockMode, mode)
+					h.Set(xhttp.AmzObjectLockRetainUntilDate, replicaLockTime(48*time.Hour))
+					src := w.put(t, "restore-"+tc.name+"-"+mode, data, h)
+					if res := w.replicate(t, src, ""); res.ReplicationStatus != replication.Completed {
+						t.Fatalf("initial replication: %+v", res)
+					}
+					w.transition(t, w.dst, src)
+					tc.prepare(t, src)
+					before := w.info(t, w.dst, src)
+					if got := before.UserDefined[xhttp.AmzStorageClass]; got != replicaWorkerTierName {
+						t.Fatalf("restore stored the class %q, want the tier name", got)
+					}
+					if onDisk := !before.IsRemote(); onDisk != tc.onDisk {
+						t.Fatalf("restored copy on disk: %t, want %t", onDisk, tc.onDisk)
+					}
+					w.assertLockSync(t, src, "", mode, data)
+				})
+			}
+		}
+	}})
+}
+
+// Whether a replica copy changes the storage class depends on the class stored
+// with the version, in every state of transition and restore.
+func TestAPIReplicaStorageClassStates(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		w := newReplicaWorker(t, obj, bucket, router, root)
+		replicator := newSSEReplTestUser(t, w.dst, replicaLockActions...)
+		restored := completedRestoreObj(UTCNow().Add(24 * time.Hour)).String()
+		for _, state := range []struct {
+			name         string
+			transitioned bool
+			restore      string // stored x-amz-restore
+		}{
+			{"not-transitioned", false, ""},
+			{"transitioned", true, ""}, // also after the scanner removed a restored copy
+			{"restoring", true, ongoingRestoreObj().String()},
+			{"restored", true, restored},
+			{"restore-lapsed", true, completedRestoreObj(UTCNow().Add(-time.Hour)).String()},
+		} {
+			for _, tc := range []struct {
+				stored, requested string
+				rewrites          bool
+			}{
+				{"", "", false},
+				{"", storageclass.STANDARD, false},
+				{"", storageclass.RRS, true},
+				{storageclass.STANDARD, "", false},
+				{storageclass.STANDARD, storageclass.STANDARD, false},
+				{storageclass.STANDARD, storageclass.RRS, true},
+				{storageclass.RRS, "", false},
+				{storageclass.RRS, storageclass.STANDARD, true},
+				{storageclass.RRS, storageclass.RRS, false},
+				{replicaWorkerTierName, "", false},
+				{replicaWorkerTierName, storageclass.STANDARD, false},
+				{replicaWorkerTierName, storageclass.RRS, true},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/stored=%s/requested=%s", instance, state.name, tc.stored, tc.requested), func(t *testing.T) {
+					oi := replicaLockFixture(t, obj, w.dst, fmt.Sprintf("state-%s-%s-%s", state.name, tc.stored, tc.requested), "",
+						map[string]string{lockModeKey: "COMPLIANCE", lockDateKey: replicaLockTime(48 * time.Hour)})
+					if state.transitioned {
+						w.transition(t, w.dst, oi)
+						if state.restore == restored {
+							w.restore(t, w.dst, oi) // puts the content on disk
+						}
+					}
+					metadata := map[string]string{}
+					if state.restore != "" {
+						metadata[xhttp.AmzRestore] = state.restore
+					}
+					if tc.stored != "" || state.restore == restored {
+						metadata[xhttp.AmzStorageClass] = tc.stored
+					}
+					w.setMetadata(t, w.dst, oi, metadata)
+					before := w.info(t, w.dst, oi)
+
+					src := before
+					src.VersionID = oi.VersionID
+					src.UserTags = "synced=yes"
+					h := replicaLockSync(src)
+					h.Del(xhttp.AmzStorageClass)
+					if tc.requested != "" {
+						h.Set(xhttp.AmzStorageClass, tc.requested)
+					}
+					rec := replicaLockCopy(t, router, src, h, replicator)
+					after, tags := w.info(t, w.dst, oi), "synced=yes"
+					if tc.rewrites {
+						replicaRepairLocked(t, rec)
+						tags = ""
+					} else {
+						replicaLockOK(t, rec)
+					}
+					if after.UserTags != tags {
+						t.Errorf("tags %q, want %q", after.UserTags, tags)
+					}
+					if after.TransitionedObject != before.TransitionedObject || after.UserDefined[xhttp.AmzRestore] != before.UserDefined[xhttp.AmzRestore] {
+						t.Errorf("tier %+v restore %q, want %+v %q", after.TransitionedObject, after.UserDefined[xhttp.AmzRestore], before.TransitionedObject, before.UserDefined[xhttp.AmzRestore])
+					}
+					w.assertContent(t, oi, []byte("original"))
+				})
+			}
+		}
+	}})
+}
+
 func replicaSSECHeader(prefix string, b byte) http.Header {
 	key := bytes.Repeat([]byte{b}, 32)
 	sum := md5.Sum(key)
@@ -385,6 +567,7 @@ func replicaSSECHeader(prefix string, b byte) http.Header {
 // rotation that the same request asks for.
 func TestAPIReplicaKeyRotation(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		const tagTimeKey = ReservedMetadataPrefixLower + TaggingTimestamp
 		zipListTestEnableKMS(t)
 		replicaRepairBucket(t, bucket)
 		replicator := newSSEReplTestUser(t, bucket, replicaLockActions...)
@@ -410,7 +593,7 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 
 		for _, replica := range []bool{false, true} {
 			for _, directive := range []string{"", "REPLACE"} {
-				for _, lock := range []string{"", "COMPLIANCE", "extend"} {
+				for _, lock := range []string{"", "COMPLIANCE", "extend", "tag"} {
 					if lock != "" && !replica {
 						continue // ordinary writes to protected versions are rejected
 					}
@@ -432,6 +615,15 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 							if before.UserDefined[lockRetentionTSK] == "" {
 								t.Fatal("no retention time stored")
 							}
+							if lock == "tag" {
+								body = `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>`
+								sum = md5.Sum([]byte(body))
+								replicaLockOK(t, mpReplicaDo(t, router, http.MethodPut, getPutObjectURL("", bucket, before.Name)+"?tagging=&versionId="+before.VersionID, []byte(body),
+									http.Header{xhttp.ContentMD5: {base64.StdEncoding.EncodeToString(sum[:])}}, root))
+								if before = replicaLockInfo(t, obj, before); before.UserDefined[tagTimeKey] == "" {
+									t.Fatal("no tagging time stored")
+								}
+							}
 						}
 
 						h = replicaSSECHeader("X-Amz-", 2)
@@ -448,6 +640,12 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 						switch lock {
 						case "COMPLIANCE":
 							want = storedObjectLockMetadata(before.UserDefined)
+						case "tag":
+							want = storedObjectLockMetadata(before.UserDefined)
+							want[tagTimeKey] = UTCNow().Add(time.Minute).Format(time.RFC3339Nano)
+							h.Set(xhttp.AmzTagDirective, "REPLACE")
+							h.Set(xhttp.AmzObjectTagging, "a=2")
+							h.Set(xhttp.MinIOSourceTaggingTimestamp, want[tagTimeKey])
 						case "extend":
 							want[lockModeKey] = "COMPLIANCE"
 							want[lockDateKey] = replicaLockTime(96 * time.Hour)
@@ -460,6 +658,9 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 						get(t, before, replicaSSECHeader("X-Amz-", 2), true)
 						get(t, before, replicaSSECHeader("X-Amz-", 1), false)
 						replicaLockAssert(t, obj, before, want)
+						if tags := replicaLockInfo(t, obj, before).UserTags; lock == "tag" && tags != "a=2" {
+							t.Errorf("stored tags %q, want a=2", tags)
+						}
 					})
 				}
 			}
