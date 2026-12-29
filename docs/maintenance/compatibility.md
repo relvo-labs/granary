@@ -91,6 +91,11 @@ Copies that rewrite data (including storage class or checksum changes) are
 content writes and are subject to the lock. Missing destination versions and
 unprotected versions continue to accept replica content.
 
+A destination version that a lifecycle rule has moved to a remote tier stays in
+that tier when its metadata is synchronized. Its storage class is compared with
+the class stored for the version, not with the name of the tier; asking for
+another class is a content write.
+
 Metadata replication treats the lock of the destination version as follows
 (issues #178 and #194):
 
@@ -115,6 +120,24 @@ When upgrading:
   replaced protected destination content. Such conflicts now fail with the
   existing WORM error and require manual resolution; periodic retries do not
   override the lock.
+
+Known limitations for protected destination versions:
+
+- **Servers started with `--no-compat`.** SSE-S3 objects uploaded in a single
+  request can have different ETags on both sites: always if the destination
+  runs in this mode, and if the source does, when the client sent no
+  `Content-MD5`. Replication then sends the whole object for every metadata
+  change. This is rejected for a protected version, so tag changes, retention
+  extensions and legal holds do not reach it. Apply them on the destination as
+  well. Unprotected versions, other encryption types, unencrypted objects and
+  the default mode are not affected.
+- **Identical content.** Sending the content of an existing protected version
+  again as a replica returns the WORM error (`400`) instead of `412
+  PreconditionFailed`. The stored version is unchanged in both cases.
+- **Directory objects (`prefix/`).** Replication always sends them as a whole,
+  so metadata changes of an existing directory object do not reach the
+  destination. For a protected one the status is now `FAILED`; earlier releases
+  reported `COMPLETED` without applying the change.
 
 Earlier releases stored the time of a replicated legal hold as the retention
 time. Such versions are read as they are and corrected by the next
