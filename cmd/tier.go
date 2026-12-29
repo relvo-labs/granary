@@ -318,6 +318,23 @@ func (config *TierConfigMgr) ListTiers() []madmin.TierConfig {
 }
 
 func redactTierConfig(tier madmin.TierConfig) madmin.TierConfig {
+	var hasBackend bool
+	switch tier.Type {
+	case madmin.S3:
+		hasBackend = tier.S3 != nil
+	case madmin.Azure:
+		hasBackend = tier.Azure != nil
+	case madmin.GCS:
+		hasBackend = tier.GCS != nil
+	case madmin.MinIO:
+		hasBackend = tier.MinIO != nil
+	}
+	if !hasBackend {
+		// Keep malformed entries visible to callers that count or name tiers.
+		// Clone assumes the active backend is present.
+		return madmin.TierConfig{Version: tier.Version, Type: tier.Type, Name: tier.Name}
+	}
+
 	// Clone copies the active backend struct, including Azure's value-typed
 	// SPAuth. Restore empty credentials and cover the client secret Clone skips.
 	redacted := tier.Clone()

@@ -65,11 +65,8 @@ func tierRedactionFixtures() map[string]madmin.TierConfig {
 	}
 }
 
-func TestListTierHandlerRedactsCredentials(t *testing.T) {
-	mgr := NewTierConfigMgr()
-	mgr.Tiers = tierRedactionFixtures()
-	mgr.lastRefreshedAt = time.Unix(1700000000, 0).UTC()
-
+func newTierListTestRouter(t *testing.T, mgr *TierConfigMgr) *mux.Router {
+	t.Helper()
 	previousMgr, previousNotify := globalTierConfigMgr, globalNotificationSys
 	previousCred, previousObj := globalActiveCred, newObjectLayerFn()
 	previousRootAccess := globalAPIConfig.permitRootAccess()
@@ -91,6 +88,14 @@ func TestListTierHandlerRedactsCredentials(t *testing.T) {
 
 	router := mux.NewRouter()
 	registerAdminRouter(router, true)
+	return router
+}
+
+func TestListTierHandlerRedactsCredentials(t *testing.T) {
+	mgr := NewTierConfigMgr()
+	mgr.Tiers = tierRedactionFixtures()
+	mgr.lastRefreshedAt = time.Unix(1700000000, 0).UTC()
+	router := newTierListTestRouter(t, mgr)
 
 	expected := tierRedactionFixtures()
 	expected["S3"].S3.SecretKey = "REDACTED"
@@ -178,6 +183,120 @@ func TestListTierHandlerRedactsCredentials(t *testing.T) {
 	}
 }
 
+func TestListTiersMalformedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tierType madmin.TierType
+	}{
+		{name: "missing S3", tierType: madmin.S3},
+		{name: "missing Azure", tierType: madmin.Azure},
+		{name: "missing GCS", tierType: madmin.GCS},
+		{name: "missing MinIO", tierType: madmin.MinIO},
+		{name: "unknown type", tierType: madmin.TierType(99)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := madmin.TierConfig{Version: madmin.TierConfigVer, Name: "BROKEN", Type: tc.tierType}
+			broken := want
+			// An inactive backend may still contain credentials.
+			if tc.tierType == madmin.Azure {
+				broken.S3 = &madmin.TierS3{SecretKey: fakeTierSecretPrefix + "INACTIVE"}
+			} else {
+				broken.Azure = &madmin.TierAzure{AccountKey: fakeTierSecretPrefix + "INACTIVE"}
+			}
+			normal := tierRedactionFixtures()["S3"]
+			mgr := NewTierConfigMgr()
+			mgr.Tiers[broken.Name] = broken
+			mgr.Tiers[normal.Name] = normal
+			before, err := json.Marshal(mgr.Tiers)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Run("ListTiers", func(t *testing.T) {
+				defer failOnTierListPanic(t)
+				listed := mgr.ListTiers()
+				if len(listed) != 2 {
+					t.Fatalf("listed %d tiers, want 2", len(listed))
+				}
+				got := make(map[string]madmin.TierConfig, len(listed))
+				for _, tier := range listed {
+					got[tier.Name] = tier
+				}
+				if !reflect.DeepEqual(got[broken.Name], want) {
+					t.Error("malformed tier did not retain exactly its version, type, and name")
+				}
+				if tier := got[normal.Name]; tier.Type != normal.Type || tier.S3 == nil || tier.S3.SecretKey != "REDACTED" {
+					t.Error("normal tier was missing or its credential was not masked")
+				}
+			})
+			t.Run("Empty", func(t *testing.T) {
+				defer failOnTierListPanic(t)
+				// Keep only the malformed tier to check it still counts.
+				malformedOnly := NewTierConfigMgr()
+				malformedOnly.Tiers[broken.Name] = broken
+				if malformedOnly.Empty() {
+					t.Error("a manager with a malformed tier reported no tiers")
+				}
+			})
+			t.Run("admin", func(t *testing.T) {
+				defer failOnTierListPanic(t)
+				router := newTierListTestRouter(t, mgr)
+				req, err := newTestRequest(http.MethodGet, adminPathPrefix+adminAPIVersionPrefix+"/tier", 0, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := signRequestV4(req, globalActiveCred.AccessKey, globalActiveCred.SecretKey); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("list tier status = %d, want %d", rec.Code, http.StatusOK)
+				}
+				if bytes.Contains(rec.Body.Bytes(), []byte(fakeTierSecretPrefix)) {
+					t.Error("list tier body exposed a credential")
+				}
+				// Decode the wire shape without madmin's input validation,
+				// which rejects a missing backend and unknown types.
+				var rows []map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+					t.Fatalf("decode list tier response: %T", err)
+				}
+				if len(rows) != 2 {
+					t.Fatalf("listed %d tiers, want 2", len(rows))
+				}
+				got := make(map[string]map[string]any, len(rows))
+				for _, row := range rows {
+					name, ok := row["Name"].(string)
+					if !ok {
+						t.Fatal("list tier entry is missing a name")
+					}
+					got[name] = row
+				}
+				wantRow := map[string]any{"Version": want.Version, "Type": want.Type.String(), "Name": want.Name}
+				if !reflect.DeepEqual(got[broken.Name], wantRow) {
+					t.Error("malformed tier JSON did not retain exactly its version, type, and name")
+				}
+				normalRow := got[normal.Name]
+				backend, ok := normalRow["S3"].(map[string]any)
+				if !ok || normalRow["Type"] != normal.Type.String() || backend["SecretKey"] != "REDACTED" {
+					t.Error("normal tier was missing or its credential was not masked in JSON")
+				}
+			})
+			after, err := json.Marshal(mgr.Tiers)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Error("listing tiers modified the stored configuration")
+			}
+		})
+	}
+}
+
+func failOnTierListPanic(t *testing.T) {
+	if recover() != nil {
+		t.Error("listing a malformed tier panicked")
+	}
+}
+
 func TestListTiersCredentialFields(t *testing.T) {
 	mgr := NewTierConfigMgr()
 	redact := map[string]madmin.TierType{
@@ -185,14 +304,14 @@ func TestListTiersCredentialFields(t *testing.T) {
 		"Azure.SPAuth.ClientSecret": madmin.Azure, "GCS.Creds": madmin.GCS,
 		"MinIO.SecretKey": madmin.MinIO,
 	}
-	// Require classification of every new string, even if its name does not
-	// include "secret", "password", "key", or "credential".
+	// Classify every JSON field, including the known backend containers.
+	// Credential-shaped names alone would miss future fields with other names.
 	metadata := []string{
-		"Version", "Name",
+		"Version", "Type", "Name", "S3", "Azure", "GCS", "MinIO",
 		"S3.Endpoint", "S3.AccessKey", "S3.Bucket", "S3.Prefix", "S3.Region", "S3.StorageClass",
-		"S3.AWSRoleWebIdentityTokenFile", "S3.AWSRoleARN", "S3.AWSRoleSessionName",
+		"S3.AWSRole", "S3.AWSRoleWebIdentityTokenFile", "S3.AWSRoleARN", "S3.AWSRoleSessionName", "S3.AWSRoleDurationSeconds",
 		"Azure.Endpoint", "Azure.AccountName", "Azure.Bucket", "Azure.Prefix", "Azure.Region", "Azure.StorageClass",
-		"Azure.SPAuth.TenantID", "Azure.SPAuth.ClientID",
+		"Azure.SPAuth", "Azure.SPAuth.TenantID", "Azure.SPAuth.ClientID",
 		"GCS.Endpoint", "GCS.Bucket", "GCS.Prefix", "GCS.Region", "GCS.StorageClass",
 		"MinIO.Endpoint", "MinIO.AccessKey", "MinIO.Bucket", "MinIO.Prefix", "MinIO.Region",
 	}
@@ -201,15 +320,35 @@ func TestListTiersCredentialFields(t *testing.T) {
 		allowed[field] = true
 	}
 
-	var cfg madmin.TierConfig
-	walkTierStrings(reflect.ValueOf(&cfg), "", func(path string) {
-		tierType, sensitive := redact[path]
-		if !sensitive {
-			if !allowed[path] {
-				t.Errorf("classify new tier string field %s and test its redaction if sensitive", path)
+	var checkFields func(reflect.Type, string)
+	checkFields = func(typ reflect.Type, prefix string) {
+		for i := range typ.NumField() {
+			field := typ.Field(i)
+			fieldType := field.Type
+			if fieldType.Kind() == reflect.Pointer {
+				fieldType = fieldType.Elem()
 			}
-			return
+			if field.Tag.Get("json") == "-" || (!field.IsExported() && !(field.Anonymous && fieldType.Kind() == reflect.Struct)) {
+				continue
+			}
+			path := prefix + field.Name
+			_, sensitive := redact[path]
+			if allowed[path] == sensitive {
+				t.Errorf("classify tier JSON field %s (%s) as either sensitive or non-sensitive", path, field.Type)
+			}
+			switch path {
+			case "S3", "Azure", "GCS", "MinIO", "Azure.SPAuth":
+				if fieldType.Kind() != reflect.Struct {
+					t.Errorf("tier JSON container %s changed type to %s", path, field.Type)
+					continue
+				}
+				checkFields(fieldType, path+".")
+			}
 		}
+	}
+	checkFields(reflect.TypeFor[madmin.TierConfig](), "")
+
+	for path, tierType := range redact {
 		t.Run(path, func(t *testing.T) {
 			for _, value := range []string{"", fakeTierSecretPrefix + "FIELD"} {
 				tier := madmin.TierConfig{Type: tierType}
@@ -217,39 +356,38 @@ func TestListTiersCredentialFields(t *testing.T) {
 				field.SetString(value)
 				mgr.Tiers["TEST"] = tier
 
-				listed := mgr.ListTiers()
-				if len(listed) != 1 {
-					t.Fatalf("listed %d tiers, want 1", len(listed))
+				data, err := json.Marshal(mgr.ListTiers())
+				if err != nil {
+					t.Fatal(err)
 				}
-				want := ""
-				if value != "" {
-					want = "REDACTED"
+				if bytes.Contains(data, []byte(fakeTierSecretPrefix)) {
+					t.Error("list tier JSON exposed a credential")
 				}
-				if tierStringField(&listed[0], path).String() != want {
-					t.Errorf("%s did not have the expected redaction for empty=%t", path, value == "")
+				var rows []map[string]any
+				if err := json.Unmarshal(data, &rows); err != nil {
+					t.Fatalf("decode list tier response: %T", err)
+				}
+				if len(rows) != 1 {
+					t.Fatalf("listed %d tiers, want 1", len(rows))
+				}
+				parent := rows[0]
+				parts := strings.Split(path, ".")
+				for _, part := range parts[:len(parts)-1] {
+					child, ok := parent[part].(map[string]any)
+					if !ok {
+						t.Fatalf("list tier JSON omitted the %s container", part)
+					}
+					parent = child
+				}
+				got, present := parent[parts[len(parts)-1]]
+				if value == "" && present || value != "" && got != "REDACTED" {
+					t.Errorf("%s had unexpected JSON redaction for empty=%t", path, value == "")
 				}
 				if field.String() != value {
 					t.Errorf("listing modified %s in the source configuration", path)
 				}
 			}
 		})
-	})
-}
-
-func walkTierStrings(value reflect.Value, prefix string, visit func(string)) {
-	if value.Kind() == reflect.Pointer {
-		value = reflect.New(value.Type().Elem()).Elem()
-	}
-	switch value.Kind() {
-	case reflect.Struct:
-		for i := range value.NumField() {
-			field := value.Type().Field(i)
-			if field.IsExported() {
-				walkTierStrings(value.Field(i), prefix+field.Name+".", visit)
-			}
-		}
-	case reflect.String:
-		visit(strings.TrimSuffix(prefix, "."))
 	}
 }
 
