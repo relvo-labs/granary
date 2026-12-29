@@ -118,34 +118,40 @@ func (b *BatchJobNotification) redactSensitive() {
 	}
 }
 
-// redactEndpoint hides the password in the user:password@ part of an endpoint
-// URL, or the user name if there is no password, as that is then the whole
-// credential. Everything else is returned as is.
+// redactEndpoint hides user:password@ in an endpoint, with or without a scheme.
+// The user name is hidden as well, it may be an API token. Everything else is
+// returned as is.
 func redactEndpoint(endpoint string) string {
-	if !strings.Contains(endpoint, "@") {
+	if !strings.Contains(endpoint, "@") && !strings.Contains(endpoint, "%40") {
 		return endpoint
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		// Unusable as an endpoint, there is no telling where a password is.
+	// Find a leading "scheme://" or "//". Later ones belong to a path or query.
+	var scheme string
+	rest := endpoint
+	if s, r, ok := strings.Cut(endpoint, "://"); ok && !strings.ContainsAny(s, ":/?#@") {
+		scheme, rest = s+"://", r
+	} else if r, ok := strings.CutPrefix(endpoint, "//"); ok {
+		scheme, rest = "//", r
+	}
+	u, err := url.Parse("http://" + rest)
+	if err != nil || u.Host == "" || strings.EqualFold(u.Host, "http:") || strings.EqualFold(u.Host, "https:") {
+		// Unusable as an endpoint, there is no telling where credentials are.
 		return redactedText
 	}
-	if u.User == nil {
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at <= 0 {
 		return endpoint
 	}
-	// Edit the original text, u.String() may normalize other parts.
-	start := strings.Index(endpoint, "//") + len("//")
-	end := len(endpoint)
-	if i := strings.IndexAny(endpoint[start:], "/?#"); i >= 0 {
-		end = start + i
+	switch strings.ToLower(scheme) {
+	case "", "//", "http://", "https://":
+	default:
+		scheme = "" // not a supported scheme, may be part of the credentials
 	}
-	at := start + strings.LastIndex(endpoint[start:end], "@")
-	userinfo := redactedText
-	if password, _ := u.User.Password(); password != "" {
-		user, _, _ := strings.Cut(endpoint[start:at], ":")
-		userinfo = user + ":" + redactedText
-	}
-	return endpoint[:start] + userinfo + endpoint[at:]
+	return scheme + redactedText + rest[at:]
 }
 
 func notifyEndpoint(ctx context.Context, ri *batchJobInfo, endpoint, token string) error {

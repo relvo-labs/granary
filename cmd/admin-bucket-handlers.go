@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -138,6 +139,19 @@ func (a adminAPIHandlers) GetBucketQuotaConfigHandler(w http.ResponseWriter, r *
 	writeSuccessResponseJSON(w, configData)
 }
 
+// urlUserinfo matches the user:password@ part of URLs in a text.
+var urlUserinfo = regexp.MustCompile(`://[^/?#\s"]*@`)
+
+// redactBucketTarget returns a copy of t without credentials, except for the
+// access key, for use in responses.
+func redactBucketTarget(t madmin.BucketTarget) madmin.BucketTarget {
+	if t.Credentials != nil {
+		t = t.Clone()
+	}
+	t.Endpoint = redactEndpoint(t.Endpoint)
+	return t
+}
+
 // SetRemoteTargetHandler - sets a remote target for bucket
 func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -248,12 +262,17 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 		return
 	}
 	if err = globalBucketTargetSys.SetTarget(ctx, bucket, &target, update); err != nil {
+		var apiErr APIError
 		switch err.(type) {
 		case RemoteTargetConnectionErr:
-			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, err), r.URL)
+			apiErr = errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, err)
 		default:
-			writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+			apiErr = toAPIError(ctx, err)
 		}
+		// An update connects to the stored endpoint, which the caller may not
+		// know, and connection errors quote its URL.
+		apiErr.Description = urlUserinfo.ReplaceAllLiteralString(apiErr.Description, "://"+redactedText+"@")
+		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
 		return
 	}
 	targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
@@ -306,6 +325,9 @@ func (a adminAPIHandlers) ListRemoteTargetsHandler(w http.ResponseWriter, r *htt
 		}
 	}
 	targets := globalBucketTargetSys.ListTargets(ctx, bucket, arnType)
+	for i := range targets {
+		targets[i] = redactBucketTarget(targets[i])
+	}
 	data, err := json.Marshal(targets)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -574,14 +596,10 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 					writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 					return
 				}
-				// Leave out the remote secrets, as ListRemoteTargets does.
 				// config is shared with replication, so export a copy.
 				targets := &madmin.BucketTargets{}
 				for _, t := range config.Targets {
-					if t.Credentials != nil {
-						t = t.Clone()
-					}
-					targets.Targets = append(targets.Targets, t)
+					targets.Targets = append(targets.Targets, redactBucketTarget(t))
 				}
 				configData, err := xml.Marshal(targets)
 				if err != nil {

@@ -244,6 +244,8 @@ var endpointTests = []struct{ endpoint, want string }{
 	{"http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag", "http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag"},
 	{"https://h.example.com/user@example.com?to=a:b@example.com#c@d", "https://h.example.com/user@example.com?to=a:b@example.com#c@d"},
 	{"h.example.com:9000/user@example.com", "h.example.com:9000/user@example.com"},
+	{"h.example.com:9000//a@b", "h.example.com:9000//a@b"},
+	{"h.example.com//a@b", "h.example.com//a@b"},
 	{"h.example.com:9000?to=a:b@example.com", "h.example.com:9000?to=a:b@example.com"},
 	{"h.example.com:9000#a@b", "h.example.com:9000#a@b"},
 	{"https://h.example.com/a%40b", "https://h.example.com/a%40b"},

@@ -74,19 +74,27 @@ Also:
 
 ## Remote credentials in admin API responses
 
-Since [issue #212](https://github.com/relvo-labs/granary/issues/212), two
+Since [issue #212](https://github.com/relvo-labs/granary/issues/212), these
 admin API responses no longer contain credentials of remote systems:
 
 - `DescribeBatchJob` (`mc batch describe`) returns `**REDACTED**` for the
-  secret keys and session tokens of both source and target, for notification
-  tokens, and for passwords embedded in endpoint URLs. Earlier releases
-  redacted only the target credentials of `replicate` jobs and the token of
-  `expire` jobs. Access keys are still returned.
+  secret keys and session tokens of both source and target and for
+  notification tokens. Earlier releases redacted only the target credentials
+  of `replicate` jobs and the token of `expire` jobs.
 - `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
   key and session token of replication targets empty, as listing the remote
   targets does. Import has always ignored the targets file.
+- In both, in the list of remote targets and in errors from setting a remote
+  target, `user:password@` in an endpoint becomes `**REDACTED**@`. The user
+  name is hidden too, as it may be an API token. An endpoint that contains
+  credentials but is not a valid URL is replaced completely. Endpoints without
+  credentials are returned unchanged.
+
+Access keys are still returned. Secrets in the path or query of a notification
+URL are also still returned; use the `token` field instead.
 
 Stored jobs, running or resumed jobs and bucket replication are unaffected.
 To resubmit a job from describe output, put the credentials back first. Do not
 rely on an export as a backup of replication target secrets; keep them
-separately.
+separately. Do not copy a redacted endpoint from a response into a new
+configuration.
