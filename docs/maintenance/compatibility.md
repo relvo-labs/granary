@@ -89,6 +89,22 @@ When upgrading, add `s3:PutObjectRetention` to policies of accounts that
 change retention but hold only `s3:BypassGovernanceRetention`, and
 `s3:BypassGovernanceRetention` to those that weaken GOVERNANCE retention but
 hold only `s3:PutObjectRetention`. Deny statements and conditions on either
-action now also apply to requests with the header. A request that removes the
-retention has no `s3:object-lock-remaining-retention-days` value; it was
-previously evaluated with a very large number of days.
+action now also apply to requests with the header.
+
+For a request that removes the retention,
+`s3:object-lock-remaining-retention-days` is now 0. Earlier releases evaluated
+a very large number of days. Check policies that use this key:
+
+- Minimum days: a Deny with `NumericLessThan` now also denies removing a
+  retention, including an expired one, and an Allow with
+  `NumericGreaterThanEquals` no longer allows it.
+- Maximum days: a Deny with `NumericGreaterThan` no longer denies removing a
+  retention, and an Allow with `NumericLessThanEquals` now allows it. An
+  active GOVERNANCE retention still also requires the header and
+  `s3:BypassGovernanceRetention`. To deny every removal, add a Deny with
+  `NumericEquals` 0.
+
+The number of days is calculated from the retain-until date in milliseconds,
+as it is stored. Identity claims with the name of an Object Lock condition key
+do not affect `PutObjectRetention`, and `s3:object-lock-legal-hold` has no
+value for it, because the request does not change the legal hold.

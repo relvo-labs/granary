@@ -709,13 +709,14 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 		return ErrAccessDenied
 	}
 
+	// Always set or clear every Object Lock condition: getConditionValues also
+	// imports request headers and identity claims under these names.
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(retMode)}
 	// Keep the precision the retention is stored with (milliseconds).
 	conditions["object-lock-retain-until-date"] = []string{amztime.ISO8601Format(retDate.UTC())}
-	if retDays > 0 {
-		conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
-	}
+	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
+	delete(conditions, "object-lock-legal-hold") // this request applies no legal hold
 	args := policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,

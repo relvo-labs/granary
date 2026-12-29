@@ -39,7 +39,7 @@ type retentionAuthTest struct {
 
 func (tc retentionAuthTest) run(t *testing.T) {
 	t.Helper()
-	const object = "retention-auth"
+	object := "retention-auth-" + mustGetUUID() // versions of one object would add up
 	metadata := map[string]string{xhttp.AmzObjectTagging: tc.tags}
 	if tc.before.Mode.Valid() {
 		metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(tc.before.Mode)
@@ -408,6 +408,7 @@ func TestAPIPutObjectRetentionRemainingDays(t *testing.T) {
 		{"allow-max", "Allow", "NumericLessThanEquals", "15", atMost},
 		{"deny-below-min", "Deny", "NumericLessThan", "5", atLeast},
 		{"deny-above-max", "Deny", "NumericGreaterThan", "15", atMost},
+		{"deny-removal", "Deny", "NumericEquals", "0", func(days int) bool { return days != 0 }},
 	}
 	changes := []struct {
 		name          string
@@ -518,4 +519,38 @@ func TestAPIPutObjectRetentionLockConditionSources(t *testing.T) {
 			}
 		}
 	}})
+}
+
+// The remaining days use the retain-until date as it is stored, in milliseconds.
+func TestRemainingRetentionDays(t *testing.T) {
+	const day = 24 * time.Hour
+	now := time.Date(2030, time.January, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		retainUntil time.Time
+		now         time.Time
+		want        int
+	}{
+		{"removed", time.Time{}, now, 0},
+		{"now", now, now, 0},
+		{"expired-just-now", now.Add(-time.Millisecond), now, 0},
+		{"expired", now.Add(-10 * day), now, 0},
+		{"first-millisecond", now.Add(time.Millisecond), now, 1},
+		{"below-one-day", now.Add(day - time.Millisecond), now, 1},
+		{"one-day", now.Add(day), now, 1},
+		{"one-day-sub-millisecond", now.Add(day + time.Millisecond - time.Nanosecond), now, 1},
+		{"above-one-day", now.Add(day + time.Millisecond), now, 2},
+		{"thirty-days", now.Add(30 * day), now, 30},
+		{"thirty-days-sub-millisecond", now.Add(30*day + 999*time.Microsecond), now, 30},
+		{"above-thirty-days", now.Add(30*day + time.Millisecond), now, 31},
+		{"sub-millisecond-only", now.Add(999 * time.Microsecond), now, 0},
+		{"sub-millisecond-clock", now.Add(day), now.Add(999 * time.Microsecond), 1},
+		{"other-zone", now.Add(day + 999*time.Microsecond).In(time.FixedZone("", 8*3600)), now, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := remainingRetentionDays(tc.retainUntil, tc.now); got != tc.want {
+				t.Errorf("remaining days %d, want %d", got, tc.want)
+			}
+		})
+	}
 }

@@ -20,8 +20,8 @@ package cmd
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
+	"time"
 
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -159,6 +159,23 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 	return nil
 }
 
+// remainingRetentionDays returns the s3:object-lock-remaining-retention-days value for a
+// retention that is applied at now: the days left, rounded up, or 0 if the retention is
+// removed (zero date) or has expired. The date is used with the precision it is stored with
+// (milliseconds), like the s3:object-lock-retain-until-date value.
+func remainingRetentionDays(retainUntil, now time.Time) int {
+	const day = 24 * time.Hour
+	remaining := retainUntil.Truncate(time.Millisecond).Sub(now)
+	if retainUntil.IsZero() || remaining <= 0 {
+		return 0
+	}
+	days := remaining / day
+	if remaining%day > 0 {
+		days++
+	}
+	return int(days)
+}
+
 // enforceRetentionBypassForPut enforces whether the retention of an existing object can be
 // replaced with objRetention. Every change requires s3:PutObjectRetention.
 // An active "Governance" retention can be extended with that permission alone. Removing or
@@ -174,11 +191,7 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 
 	// Pass in relative days from current time, to additionally
 	// to verify "object-lock-remaining-retention-days" policy if any.
-	// Removing the retention leaves no remaining days.
-	var days int
-	if !objRetention.RetainUntilDate.IsZero() {
-		days = int(math.Ceil(math.Abs(objRetention.RetainUntilDate.Sub(t).Hours()) / 24))
-	}
+	days := remainingRetentionDays(objRetention.RetainUntilDate.Time, t)
 
 	// Without a retention, or once it has expired, you may change whatever you like.
 	var bypassGovernance bool
