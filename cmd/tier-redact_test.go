@@ -328,7 +328,8 @@ func TestListTiersCredentialFields(t *testing.T) {
 			if fieldType.Kind() == reflect.Pointer {
 				fieldType = fieldType.Elem()
 			}
-			if field.Tag.Get("json") == "-" || (!field.IsExported() && !(field.Anonymous && fieldType.Kind() == reflect.Struct)) {
+			embeddedStruct := field.Anonymous && fieldType.Kind() == reflect.Struct
+			if field.Tag.Get("json") == "-" || (!field.IsExported() && !embeddedStruct) {
 				continue
 			}
 			path := prefix + field.Name
