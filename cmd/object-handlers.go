@@ -1448,8 +1448,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = true
 	}
 
+	// A transitioned version reports its tier as the storage class, while
+	// replication sends the storage class of the source. Compare that with the
+	// stored one, so that it does not look like a request to rewrite the content.
+	currentSc := srcInfo.StorageClass
+	if metadataReplication && srcInfo.TransitionedObject.Status == lifecycle.TransitionComplete {
+		currentSc = globalMinioDefaultStorageClass
+		if sc := srcInfo.UserDefined[xhttp.AmzStorageClass]; sc != "" {
+			currentSc = sc
+		}
+	}
+
 	var chStorageClass bool
-	if dstSc != "" && dstSc != srcInfo.StorageClass {
+	if dstSc != "" && dstSc != currentSc {
 		chStorageClass = true
 		srcInfo.metadataOnly = false
 	} // no changes in storage-class expected so its a metadataonly operation.
@@ -1709,7 +1720,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// REPLACE drops source metadata. Preserve the encryption metadata needed
 	// to read the unchanged data; copying it onto rewritten data is unsafe.
-	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy {
+	// A key rotation has already placed the new values in encMetadata.
+	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy && !srcInfo.keyRotation {
 		for _, key := range []string{
 			crypto.MetaMultipart, crypto.MetaAlgorithm, crypto.MetaIV,
 			crypto.MetaSealedKeySSEC, crypto.MetaSealedKeyS3, crypto.MetaSealedKeyKMS,
@@ -1784,6 +1796,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			}
 		} else {
 			lock.applyToNewVersion(srcInfo.UserDefined)
+		}
+		// A key rotation copies all internal metadata of the source to
+		// encMetadata, which must not restore the previous lock times below.
+		for _, key := range objectLockMetadataKeys {
+			delete(encMetadata, key)
 		}
 	} else {
 		if retentionMode.Valid() {

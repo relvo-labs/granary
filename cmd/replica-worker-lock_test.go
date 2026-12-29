@@ -422,6 +422,17 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 							h.Set(xhttp.AmzObjectLockRetainUntilDate, until)
 						}
 						before := put(t, fmt.Sprintf("rotate-%t-%s-%s", replica, directive, lock), h)
+						if lock != "" {
+							// Record the time of the stored retention.
+							body := `<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>` + until + `</RetainUntilDate></Retention>`
+							sum := md5.Sum([]byte(body))
+							replicaLockOK(t, mpReplicaDo(t, router, http.MethodPut, getPutObjectURL("", bucket, before.Name)+"?retention=&versionId="+before.VersionID, []byte(body),
+								http.Header{xhttp.ContentMD5: {base64.StdEncoding.EncodeToString(sum[:])}}, root))
+							before = replicaLockInfo(t, obj, before)
+							if before.UserDefined[lockRetentionTSK] == "" {
+								t.Fatal("no retention time stored")
+							}
+						}
 
 						h = replicaSSECHeader("X-Amz-", 2)
 						maps.Copy(h, replicaSSECHeader("X-Amz-Copy-Source-", 1))
