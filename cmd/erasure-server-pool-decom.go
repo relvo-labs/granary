@@ -36,9 +36,7 @@ import (
 	"github.com/minio/pkg/v3/env"
 	"github.com/minio/pkg/v3/workers"
 	"github.com/relvo-labs/granary/internal/amztime"
-	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
-	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/hash"
 	"github.com/relvo-labs/granary/internal/logger"
 )
@@ -741,34 +739,6 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 	return err
 }
 
-// decommissionExpiryDeletesVersion reports whether this version can be omitted
-// even if the asynchronous expiry task never runs.
-func decommissionExpiryDeletesVersion(action lifecycle.Action, vc *versioning.Versioning, lr objectlock.Retention, obj ObjectInfo) bool {
-	// A lock-enabled bucket can acquire a hold after the listing. Keep its
-	// data on the regular copy path. Tiered versions need their locator for
-	// the scanner to complete expiry, and versions pending purge need replication.
-	if (lr.LockEnabled && !obj.DeleteMarker) || obj.TransitionedObject.Status != "" || !obj.VersionPurgeStatus.Empty() {
-		return false
-	}
-
-	switch action {
-	case lifecycle.DeleteAction:
-		// Enabled versioning creates a delete marker. Suspended versioning
-		// (including excluded prefixes) needs a null delete marker, even
-		// when it replaces a null current version.
-		return vc != nil && vc.Status == "" && obj.IsLatest && !obj.DeleteMarker &&
-			obj.NumVersions == 1 && (obj.VersionID == "" || obj.VersionID == nullVersionID)
-	case lifecycle.DeleteVersionAction:
-		// The evaluator targets an exact noncurrent version or the sole
-		// delete marker. Check the stack shape before omitting either.
-		return obj.VersionID != "" && ((!obj.IsLatest && obj.NumVersions > 1) ||
-			(obj.IsLatest && obj.DeleteMarker && obj.NumVersions == 1))
-	default:
-		// Whole-object expiration requires the complete version stack.
-		return false
-	}
-}
-
 func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool *erasureSets, bi decomBucketInfo) error {
 	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{})
 
@@ -788,9 +758,12 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 		return err
 	}
 
-	cfg, err := z.decommissionConfig(ctx, bi.Name, false)
-	if err != nil {
-		return err
+	var cfg BucketMetadata
+	if bi.Name != minioMetaBucket {
+		cfg, _, err = globalBucketMetadataSys.GetConfig(ctx, bi.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	for setIdx, set := range pool.sets {
@@ -810,41 +783,32 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 			// to create the appropriate stack.
 			versionsSorter(fivs.Versions).reverse()
 
-			var decommissioned, expired int
-			var omitted []FileInfo
+			var decommissioned int
 			var markers []decommissionMarker
-			var loneMarker bool
+			var loneMarker *FileInfo
+			if isLoneDecommissionMarker(fivs) && cfg.replicationConfig == nil {
+				loneMarker = &fivs.Versions[0]
+			}
 			for _, version := range fivs.Versions {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionObject, idx, bi.Name, version.Name, version.VersionID)
-				// Apply lifecycle rules on the objects that are expired.
-				task, expires := cfg.decommissionExpiry(ctx, bi.Name, version)
-				if task.event.Action.DeleteRestored() {
-					applyExpiryOnTransitionedObject(ctx, z, task.objInfo, task.event, task.src)
-				}
-				if expires {
-					omitted = append(omitted, version)
-					expired++
+				if loneMarker != nil {
 					decommissioned++
-					stopFn(version.Size, errors.New("ILM expired object/version will be skipped"))
+					stopFn(0, nil)
 					continue
 				}
 
-				// any object with only single DEL marker we don't need
-				// to decommission, just skip it, this also includes
-				// any other versions that have already expired.
-				remainingVersions := len(fivs.Versions) - expired
-				if version.Deleted && remainingVersions == 1 && cfg.replicationConfig == nil {
-					omitted = append(omitted, version)
-					loneMarker = true
-					decommissioned++
-					stopFn(version.Size, errors.New("DELETE marked object with no other non-current versions will be skipped"))
-					continue
+				// Keep every version. Only the local restored copy can expire here.
+				if cfg.lifecycleConfig != nil {
+					vc := cfg.versioningConfig
+					obj := version.ToObjectInfo(bi.Name, version.Name, vc != nil && vc.Versioned(decodeDirObject(version.Name)))
+					lr := objectlock.Retention{LockEnabled: cfg.ObjectLocking()}
+					evt := evalActionFromLifecycle(ctx, *cfg.lifecycleConfig, lr, cfg.replicationConfig, obj)
+					if evt.Action.DeleteRestored() {
+						applyExpiryOnTransitionedObject(ctx, z, obj, evt, lcEventSrc_Decom)
+					}
 				}
 
-				versionID := version.VersionID
-				if versionID == "" {
-					versionID = nullVersionID
-				}
+				versionID := decommissionVersionID(version)
 
 				var failure, ignore bool
 				if version.Deleted {
@@ -908,15 +872,6 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 						stopFn(0, nil)
 						break
 					}
-					if err != nil && !ignore {
-						// if usage-cache.bin is not readable log and ignore it.
-						if bi.Name == minioMetaBucket && strings.Contains(version.Name, dataUsageCacheName) {
-							ignore = true
-							stopFn(version.Size, err)
-							decomLogIf(ctx, err)
-							break
-						}
-					}
 					if err != nil {
 						failure = true
 						decomLogIf(ctx, err)
@@ -950,43 +905,16 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				decommissioned++
 			}
 
-			// Remove the source only after every version was copied or confirmed safe to omit.
 			if decommissioned == len(fivs.Versions) {
-				var tasks []expiryTask
-				for _, marker := range markers {
-					if err = marker.verify(ctx, bi.Name); err != nil {
-						break
-					}
-				}
-				if err == nil {
-					tasks, err = z.recheckDecommissionOmissions(ctx, set, bi.Name, cfg, omitted, loneMarker)
-				}
+				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
+				err := z.removeDecommissionSource(ctx, set, bi.Name, entry.name, loneMarker, markers)
+				stopFn(0, err)
+				auditLogDecom(ctx, "DecomDeleteObject", bi.Name, entry.name, "", err)
 				if err != nil {
 					z.poolMetaMutex.Lock()
 					z.poolMeta.CountItem(idx, 0, true)
 					z.poolMetaMutex.Unlock()
 					decomLogIf(ctx, err)
-					return
-				}
-				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
-				_, err := set.DeleteObject(ctx,
-					bi.Name,
-					encodeDirObject(entry.name),
-					ObjectOptions{
-						DeletePrefix:       true, // use prefix delete to delete all versions at once.
-						DeletePrefixObject: true, // use prefix delete on exact object (this is an optimization to avoid fan-out calls)
-						NoAuditLog:         true,
-					},
-				)
-				stopFn(0, err)
-				auditLogDecom(ctx, "DecomDeleteObject", bi.Name, entry.name, "", err)
-				if err != nil {
-					decomLogIf(ctx, err)
-				}
-				if err == nil {
-					for _, task := range tasks {
-						globalExpiryState.enqueueByDays(task.objInfo, task.event, task.src)
-					}
 				}
 			}
 			z.poolMetaMutex.Lock()
@@ -1109,33 +1037,6 @@ func (z *erasureServerPools) decommissionInBackground(ctx context.Context, idx i
 	return nil
 }
 
-func (z *erasureServerPools) decommissionConfig(ctx context.Context, bucket string, fresh bool) (BucketMetadata, error) {
-	if bucket == minioMetaBucket {
-		return BucketMetadata{}, nil
-	}
-	if fresh {
-		meta, err := readBucketMetadata(ctx, z, bucket)
-		if err == nil {
-			err = meta.parseAllConfigs(ctx, z)
-		}
-		return meta, err
-	}
-	meta, _, err := globalBucketMetadataSys.GetConfig(ctx, bucket)
-	return meta, err
-}
-
-func (cfg BucketMetadata) decommissionExpiry(ctx context.Context, bucket string, fi FileInfo) (expiryTask, bool) {
-	if cfg.lifecycleConfig == nil || len(cfg.lifecycleConfig.Rules) == 0 {
-		return expiryTask{}, false
-	}
-	vc := cfg.versioningConfig
-	obj := fi.ToObjectInfo(bucket, fi.Name, vc != nil && vc.Versioned(decodeDirObject(fi.Name)))
-	lr := objectlock.Retention{LockEnabled: cfg.ObjectLocking()}
-	evt := evalActionFromLifecycle(ctx, *cfg.lifecycleConfig, lr, cfg.replicationConfig, obj)
-	return expiryTask{objInfo: obj, event: evt, src: lcEventSrc_Decom},
-		decommissionExpiryDeletesVersion(evt.Action, vc, lr, obj) && !enforceRetentionForDeletion(ctx, obj)
-}
-
 func decommissionVersionID(fi FileInfo) string {
 	if fi.VersionID == "" {
 		return nullVersionID
@@ -1146,7 +1047,7 @@ func decommissionVersionID(fi FileInfo) string {
 // Read at quorum without initiating dangling-object cleanup.
 func readDecommissionVersion(ctx context.Context, set *erasureObjects, bucket string, version FileInfo) (FileInfo, error) {
 	disks := set.getDisks()
-	infos, errs := readAllFileInfo(ctx, disks, "", bucket, encodeDirObject(version.Name), decommissionVersionID(version), false, false)
+	infos, errs := readAllFileInfo(ctx, disks, "", bucket, encodeDirObject(version.Name), version.VersionID, false, false)
 	quorum, _, err := objectQuorumFromMeta(ctx, infos, errs, set.defaultParityCount)
 	if err != nil {
 		return FileInfo{}, err
@@ -1164,12 +1065,21 @@ type decommissionMarker struct {
 	version FileInfo
 }
 
-func (m decommissionMarker) verify(ctx context.Context, bucket string) error {
+func (m decommissionMarker) present(ctx context.Context, bucket string) (bool, error) {
 	fi, err := readDecommissionVersion(ctx, m.dst, bucket, m.version)
-	if err == nil && (!fi.Deleted || decommissionVersionID(fi) != m.version.VersionID || !fi.ModTime.Equal(m.version.ModTime)) {
-		return fmt.Errorf("destination has a different version at delete marker ID %q", m.version.VersionID)
+	if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+		return false, nil
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	if m.version.VersionID == nullVersionID {
+		return !fi.ModTime.Before(m.version.ModTime), nil
+	}
+	if !fi.Deleted || fi.VersionID != m.version.VersionID {
+		return false, fmt.Errorf("destination has a different version at delete marker ID %q", m.version.VersionID)
+	}
+	return true, nil
 }
 
 func (z *erasureServerPools) copyDecommissionMarker(ctx context.Context, src int, bucket string, version FileInfo) (decommissionMarker, error) {
@@ -1191,7 +1101,7 @@ func (z *erasureServerPools) copyDecommissionMarker(ctx context.Context, src int
 	}
 	pool := z.serverPools[dst]
 	marker := decommissionMarker{pool.getHashedSet(object), version}
-	if err := marker.verify(ctx, bucket); !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+	if present, err := marker.present(ctx, bucket); err != nil || present {
 		return marker, err
 	}
 	repl := version.ReplicationState
@@ -1210,40 +1120,48 @@ func (z *erasureServerPools) copyDecommissionMarker(ctx context.Context, src int
 	return marker, err
 }
 
-func (z *erasureServerPools) recheckDecommissionOmissions(ctx context.Context, set *erasureObjects, bucket string, initial BucketMetadata, omitted []FileInfo, loneMarker bool) ([]expiryTask, error) {
-	if len(omitted) == 0 {
-		return nil, nil
-	}
-	for i, version := range omitted {
-		fi, err := readDecommissionVersion(ctx, set, bucket, version)
-		if err != nil {
-			return nil, err
-		}
-		if fi.Deleted != version.Deleted || !fi.ModTime.Equal(version.ModTime) || fi.NumVersions != version.NumVersions {
-			return nil, fmt.Errorf("source version stack changed for %s/%s", bucket, version.Name)
-		}
-		omitted[i] = fi
-	}
-	cfg, err := z.decommissionConfig(ctx, bucket, true)
+func isLoneDecommissionMarker(fivs FileInfoVersions) bool {
+	return len(fivs.Versions) == 1 && fivs.Versions[0].Deleted && !fivs.Versions[0].TierFreeVersion()
+}
+
+func (z *erasureServerPools) removeDecommissionSource(ctx context.Context, set *erasureObjects, bucket, object string, loneMarker *FileInfo, markers []decommissionMarker) error {
+	object = encodeDirObject(object)
+	lk := z.NewNSLock(bucket, object)
+	lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// Reject a persisted snapshot older than the one used to select omissions.
-	if cfg.lastUpdate().Before(initial.lastUpdate()) {
-		return nil, fmt.Errorf("bucket configuration regressed for %s during decommission", bucket)
-	}
-	var tasks []expiryTask
-	for i, fi := range omitted {
-		if loneMarker && i == len(omitted)-1 && cfg.replicationConfig == nil {
-			continue
+	defer lk.Unlock(lkctx)
+	ctx = lkctx.Context()
+
+	if loneMarker != nil {
+		id := decommissionVersionID(*loneMarker)
+		versions, errs := readAllFileInfo(ctx, set.getDisks(), "", bucket, object, id, false, false)
+		for i, fi := range versions {
+			if errs[i] == nil && (!fi.Deleted || fi.TierFreeVersion() || fi.NumVersions != 1 || !fi.ModTime.Equal(loneMarker.ModTime)) {
+				return fmt.Errorf("source no longer has the same lone delete marker for %s/%s", bucket, object)
+			}
 		}
-		task, ok := cfg.decommissionExpiry(ctx, bucket, fi)
-		if !ok {
-			return nil, fmt.Errorf("version %q of %s/%s can no longer be omitted", decommissionVersionID(fi), bucket, fi.Name)
+		if countErrs(errs, nil) <= len(errs)/2 {
+			return InsufficientReadQuorum{}
 		}
-		tasks = append(tasks, task)
+		// Delete the exact marker so free versions remain intact.
+		_, err = set.DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: id, NoAuditLog: true})
+		return err
 	}
-	return tasks, nil
+	for _, marker := range markers {
+		present, err := marker.present(ctx, bucket)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("destination is missing delete marker %q for %s/%s", marker.version.VersionID, bucket, marker.version.Name)
+		}
+	}
+	_, err = set.DeleteObject(ctx, bucket, object, ObjectOptions{
+		DeletePrefix: true, DeletePrefixObject: true, NoAuditLog: true,
+	})
+	return err
 }
 
 func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error {
@@ -1256,54 +1174,27 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 	for _, set := range pool.sets {
 		for _, bi := range buckets {
 			var versionsFound int
-			var configErr error
 			if err = set.listObjectsToDecommission(ctx, bi, func(entry metaCacheEntry) {
-				if !entry.isObject() || configErr != nil {
+				if !entry.isObject() {
 					return
 				}
-
-				// `.usage-cache.bin` still exists, must be not readable ignore it.
-				if bi.Name == minioMetaBucket && strings.Contains(entry.name, dataUsageCacheName) {
-					// skipping bucket usage cache name, as its autogenerated.
-					return
-				}
-
 				fivs, err := entry.fileInfoVersions(bi.Name)
 				if err != nil {
+					versionsFound++
 					return
 				}
-
-				cfg, err := z.decommissionConfig(ctx, bi.Name, true)
-				if err != nil {
-					configErr = err
-					return
-				}
-				var remaining, markers int
-				for _, version := range fivs.Versions {
-					task, expires := cfg.decommissionExpiry(ctx, bi.Name, version)
-					if task.event.Action.DeleteRestored() {
-						applyExpiryOnTransitionedObject(ctx, z, task.objInfo, task.event, task.src)
+				if isLoneDecommissionMarker(fivs) {
+					if bi.Name == minioMetaBucket {
+						return
 					}
-					if expires {
-						globalExpiryState.enqueueByDays(task.objInfo, task.event, task.src)
-						continue
-					}
-					remaining++
-					if version.Deleted {
-						markers++
+					rcfg, err := getReplicationConfig(ctx, bi.Name)
+					if err == nil && rcfg == nil {
+						return
 					}
 				}
-				// Match the copy path's exception for a lone delete marker.
-				if remaining == 1 && markers == 1 && cfg.replicationConfig == nil {
-					return
-				}
-				versionsFound += remaining
+				versionsFound += len(fivs.Versions)
 			}); err != nil {
 				return err
-			}
-
-			if configErr != nil {
-				return configErr
 			}
 			if versionsFound > 0 {
 				return fmt.Errorf("at least %d object(s)/version(s) were found in bucket `%s` after decommissioning", versionsFound, bi.Name)

@@ -1421,9 +1421,18 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 		ventry.DeleteMarker.setReplicationState(fi)
 	}
 
+	moveNullMarker := fi.Deleted && fi.VersionID == "" && fi.DataMov()
+	if moveNullMarker {
+		updateVersion = false
+	}
+
 	for i, ver := range x.versions {
 		if ver.header.VersionID != uv {
 			continue
+		}
+		// A disk can hold a newer null generation than the quorum read saw.
+		if moveNullMarker && ver.header.ModTime >= fi.ModTime.UnixNano() {
+			return "", nil
 		}
 		switch ver.header.Type {
 		case LegacyType:

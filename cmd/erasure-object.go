@@ -2071,6 +2071,12 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		}
 	}
 
+	// Decommission can replace data in the same null slot with a delete marker.
+	moveNullMarker := opts.DataMovement && !opts.SkipRebalancing && opts.DeleteMarker && opts.VersionID == nullVersionID
+	if moveNullMarker {
+		deleteMarker, markDelete = true, false
+	}
+
 	modTime := opts.MTime
 	if opts.MTime.IsZero() {
 		modTime = UTCNow()
@@ -2135,6 +2141,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		ReplicationState: opts.DeleteReplication,
 		TransitionStatus: opts.Transition.Status,
 		ExpireRestored:   opts.Transition.ExpireRestored,
+	}
+	if moveNullMarker {
+		dfi.SetDataMov()
 	}
 	dfi.SetTierFreeVersionID(fvID)
 	if opts.SkipFreeVersion {
