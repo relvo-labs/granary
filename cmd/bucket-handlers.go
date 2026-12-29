@@ -1309,6 +1309,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				return
 			}
 		}
+		if err := validatePutVersionID(ctx, authReq, bucket, target.Key); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 			return
