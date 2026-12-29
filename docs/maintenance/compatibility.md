@@ -105,6 +105,21 @@ a very large number of days. Check policies that use this key:
   `NumericEquals` 0.
 
 The number of days is calculated from the retain-until date in milliseconds,
-as it is stored. Identity claims with the name of an Object Lock condition key
+as it is stored, and has no upper limit. Earlier releases never evaluated more
+than 106752 days (about 292 years), so a higher maximum had no effect. Identity claims with the name of an Object Lock condition key
 do not affect `PutObjectRetention`, and `s3:object-lock-legal-hold` has no
 value for it, because the request does not change the legal hold.
+
+## Retain-until dates must be storable
+
+Since [issue #193](https://github.com/relvo-labs/granary/issues/193), a
+retain-until date is converted to UTC with millisecond precision when it is
+parsed, and is rejected with HTTP 400 if the stored form could not be read
+back. The latest accepted date is `9999-12-31T23:59:59.999Z`. Earlier releases
+accepted a few dates outside this range, and the retention then counted as
+expired. This applies to `PutObjectRetention` and to the Object Lock headers of
+all writes, including replicas. Dates with a four-digit year in UTC behave as
+before.
+
+Retention that an earlier release stored with such a date is not repaired: it
+still counts as expired. Set a new retain-until date on affected versions.

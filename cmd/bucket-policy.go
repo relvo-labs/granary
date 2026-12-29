@@ -254,7 +254,7 @@ func objectLockConditionValue(name, value string) string {
 			return string(status)
 		}
 	case xhttp.AmzObjectLockRetainUntilDate:
-		if date, err := amztime.ISO8601Parse(value); err == nil {
+		if date, err := objectlock.ParseRetentionDate(value); err == nil {
 			return amztime.ISO8601Format(date.UTC())
 		}
 	}

@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/minio/pkg/v3/policy"
-	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
@@ -164,13 +163,20 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 // removed (zero date) or has expired. The date is used with the precision it is stored with
 // (milliseconds), like the s3:object-lock-retain-until-date value.
 func remainingRetentionDays(retainUntil, now time.Time) int {
-	const day = 24 * time.Hour
-	remaining := retainUntil.Truncate(time.Millisecond).Sub(now)
-	if retainUntil.IsZero() || remaining <= 0 {
+	const day = 24 * 60 * 60
+	retainUntil = retainUntil.Truncate(time.Millisecond)
+	if !retainUntil.After(now) {
 		return 0
 	}
-	days := remaining / day
-	if remaining%day > 0 {
+	// Do not use a time.Duration: it saturates after about 292 years.
+	seconds := retainUntil.Unix() - now.Unix()
+	nanoseconds := retainUntil.Nanosecond() - now.Nanosecond()
+	if nanoseconds < 0 {
+		seconds--
+		nanoseconds += int(time.Second)
+	}
+	days := seconds / day
+	if seconds%day > 0 || nanoseconds > 0 {
 		days++
 	}
 	return int(days)
@@ -227,7 +233,7 @@ func replicaRetentionIncomplete(h http.Header, err error) bool {
 		return false
 	}
 	if date := h.Get(xhttp.AmzObjectLockRetainUntilDate); date != "" {
-		if _, err := amztime.ISO8601Parse(date); err != nil {
+		if _, err := objectlock.ParseRetentionDate(date); err != nil {
 			return false
 		}
 	}
