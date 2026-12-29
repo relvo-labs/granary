@@ -409,73 +409,126 @@ func TestSFTPCertificateSourceAddress(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			deadline := time.Now().Add(5 * time.Second)
-			if err = listener.SetDeadline(deadline); err != nil {
-				t.Fatal(err)
-			}
-			type result struct {
-				perms *ssh.Permissions
-				err   error
-			}
-			serverResult := make(chan result, 1)
-			go func() {
-				conn, err := listener.AcceptTCP()
-				if err != nil {
-					serverResult <- result{err: err}
-					return
-				}
-				defer conn.Close()
-				if err = conn.SetDeadline(deadline); err != nil {
-					serverResult <- result{err: err}
-					return
-				}
-				config := &ssh.ServerConfig{PublicKeyCallback: sshPubKeyAuth}
-				config.AddHostKey(host)
-				server, _, _, err := ssh.NewServerConn(conn, config)
-				if err != nil {
-					serverResult <- result{err: err}
-					return
-				}
-				serverResult <- result{perms: server.Permissions}
-			}()
-			address := listener.Addr().String()
-			conn, err := net.DialTimeout("tcp4", address, time.Until(deadline))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			if err = conn.SetDeadline(deadline); err != nil {
-				t.Fatal(err)
-			}
-			client, _, _, clientErr := ssh.NewClientConn(conn, address, &ssh.ClientConfig{
-				User:            suite.accessKey,
-				Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
-				HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
-			})
-			if client != nil {
-				defer client.Close()
-			}
-
-			got := <-serverResult
+			perms, serverErr, clientErr := sftpTestSSHLogin(t, host, suite.accessKey, ssh.PublicKeys(certSigner))
 			if !tc.allowed {
 				var authErr *ssh.ServerAuthError
-				if !errors.As(got.err, &authErr) || clientErr == nil {
-					t.Fatalf("wanted authentication rejection, client error = %v, server error = %v", clientErr, got.err)
+				if !errors.As(serverErr, &authErr) || clientErr == nil {
+					t.Fatalf("wanted authentication rejection, client error = %v, server error = %v", clientErr, serverErr)
 				}
 				return
 			}
-			if clientErr != nil || got.err != nil {
-				t.Fatalf("wanted successful login, client error = %v, server error = %v", clientErr, got.err)
+			if clientErr != nil || serverErr != nil {
+				t.Fatalf("wanted successful login, client error = %v, server error = %v", clientErr, serverErr)
 			}
-			opts := got.perms.CriticalOptions
+			opts := perms.CriticalOptions
 			if opts["AccessKey"] != suite.accessKey || opts["SecretKey"] != suite.secretKey || opts["SessionToken"] != "" {
 				t.Fatal("login did not use the account's credentials")
 			}
 		})
 	}
+
+	t.Run("password and service account", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), testDefaultTimeout)
+		defer cancel()
+		serviceAccount, err := suite.adm.AddServiceAccount(ctx, madmin.AddServiceAccountReq{TargetUser: suite.accessKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, account := range []struct {
+			user, accessKey, secretKey string
+		}{
+			{suite.accessKey, suite.accessKey, suite.secretKey},
+			{serviceAccount.AccessKey + "=svc", serviceAccount.AccessKey, serviceAccount.SecretKey},
+		} {
+			perms, serverErr, clientErr := sftpTestSSHLogin(t, host, account.user, ssh.Password(account.secretKey))
+			if serverErr != nil || clientErr != nil {
+				t.Fatalf("password login failed, client error = %v, server error = %v", clientErr, serverErr)
+			}
+			if perms.CriticalOptions["AccessKey"] != account.accessKey || perms.CriticalOptions["SecretKey"] != account.secretKey {
+				t.Fatal("password login did not use the account's credentials")
+			}
+		}
+
+		cert := &ssh.Certificate{
+			Key:             key.PublicKey(),
+			CertType:        ssh.UserCert,
+			ValidPrincipals: []string{serviceAccount.AccessKey + "=svc"},
+			ValidBefore:     ssh.CertTimeInfinity,
+			Permissions:     ssh.Permissions{CriticalOptions: map[string]string{"source-address": "127.0.0.1/32"}},
+		}
+		if err := cert.SignCert(rand.Reader, ca); err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.NewCertSigner(cert, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		perms, serverErr, clientErr := sftpTestSSHLogin(t, host, cert.ValidPrincipals[0], ssh.PublicKeys(signer))
+		if serverErr != nil || clientErr != nil {
+			t.Fatalf("service account certificate login failed, client error = %v, server error = %v", clientErr, serverErr)
+		}
+		opts := perms.CriticalOptions
+		if opts["AccessKey"] != serviceAccount.AccessKey || opts["SecretKey"] != serviceAccount.SecretKey ||
+			opts["source-address"] != cert.CriticalOptions["source-address"] {
+			t.Fatal("service account login lost its credentials or source restriction")
+		}
+	})
+}
+
+func sftpTestSSHLogin(t *testing.T, host ssh.Signer, username string, method ssh.AuthMethod) (*ssh.Permissions, error, error) {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	if err = listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		perms *ssh.Permissions
+		err   error
+	}
+	serverResult := make(chan result, 1)
+	go func() {
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			serverResult <- result{err: err}
+			return
+		}
+		defer conn.Close()
+		if err = conn.SetDeadline(deadline); err != nil {
+			serverResult <- result{err: err}
+			return
+		}
+		config := &ssh.ServerConfig{PublicKeyCallback: sshPubKeyAuth, PasswordCallback: sshPasswordAuth}
+		config.AddHostKey(host)
+		server, _, _, err := ssh.NewServerConn(conn, config)
+		if err != nil {
+			serverResult <- result{err: err}
+			return
+		}
+		serverResult <- result{perms: server.Permissions}
+	}()
+	address := listener.Addr().String()
+	conn, err := net.DialTimeout("tcp4", address, time.Until(deadline))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err = conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	client, _, _, clientErr := ssh.NewClientConn(conn, address, &ssh.ClientConfig{
+		User:            username,
+		Auth:            []ssh.AuthMethod{method},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+	})
+	if client != nil {
+		defer client.Close()
+	}
+
+	got := <-serverResult
+	return got.perms, got.err, clientErr
 }

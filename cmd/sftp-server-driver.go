@@ -19,13 +19,16 @@ package cmd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,18 +38,48 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/pkg/v3/mimedb"
 	"github.com/pkg/sftp"
-	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 	"golang.org/x/crypto/ssh"
 )
 
-// Maximum write offset for incoming SFTP blocks.
-// Set to 100MiB to prevent hostile DOS attacks.
-const ftpMaxWriteOffset = 100 << 20
+const (
+	// Maximum lookahead and reorder buffer budget per file.
+	ftpMaxWriteOffset = 100 << 20
+	// The shared budget covers all uploads across channels on one SSH connection.
+	sftpConnectionBufferLimit = 128 << 20
+	// Charge small segments as full blocks to bound the number of queue entries.
+	sftpMinBufferCharge = 32 << 10
+)
+
+var errSFTPWriteBufferFull = errors.New("SFTP upload reorder buffer is full")
+
+type sftpWriteBudget struct {
+	mu    sync.Mutex
+	limit int
+	used  int
+}
+
+func (b *sftpWriteBudget) reserve(size int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if size > b.limit-b.used {
+		return false
+	}
+	b.used += size
+	return true
+}
+
+func (b *sftpWriteBudget) release(size int) {
+	b.mu.Lock()
+	b.used -= size
+	b.mu.Unlock()
+}
 
 type sftpDriver struct {
 	permissions *ssh.Permissions
 	endpoint    string
 	remoteIP    string
+	uploadCtx   context.Context
+	writeBudget *sftpWriteBudget
 }
 
 //msgp:ignore sftpMetrics
@@ -91,11 +124,13 @@ func (m *sftpMetrics) log(s *sftp.Request, user string) func(sz int64, err error
 // - sftp.Filewrite
 // - sftp.Filelist
 // - sftp.Filecmd
-func NewSFTPDriver(perms *ssh.Permissions, remoteIP string) sftp.Handlers {
+func NewSFTPDriver(ctx context.Context, perms *ssh.Permissions, remoteIP string, budget *sftpWriteBudget) sftp.Handlers {
 	handler := &sftpDriver{
 		endpoint:    fmt.Sprintf("127.0.0.1:%s", globalMinioPort),
 		permissions: perms,
 		remoteIP:    remoteIP,
+		uploadCtx:   ctx,
+		writeBudget: budget,
 	}
 	return sftp.Handlers{
 		FileGet:  handler,
@@ -172,77 +207,163 @@ func (f *sftpDriver) Fileread(r *sftp.Request) (ra io.ReaderAt, err error) {
 	return obj, nil
 }
 
-// TransferError will catch network errors during transfer.
-// When TransferError() is called Close() will also
-// be called, so we do not need to Wait() here.
-func (w *writerAt) TransferError(err error) {
-	_ = w.w.CloseWithError(err)
-	_ = w.r.CloseWithError(err)
-	w.err = err
-}
-
-func (w *writerAt) Close() (err error) {
-	switch {
-	case len(w.buffer) > 0:
-		err = errors.New("some file segments were not flushed from the queue")
-		_ = w.w.CloseWithError(err)
-	case w.err != nil:
-		// No need to close here since both pipes were
-		// closing inside TransferError()
-		err = w.err
-	default:
-		err = w.w.Close()
-	}
-	for i := range w.buffer {
-		delete(w.buffer, i)
-	}
-	w.wg.Wait()
-	return err
+type sftpWriteSegment struct {
+	offset int64
+	data   []byte
 }
 
 type writerAt struct {
-	w      *io.PipeWriter
-	r      *io.PipeReader
-	wg     *sync.WaitGroup
-	buffer map[int64][]byte
-	err    error
+	w          *io.PipeWriter
+	done       chan struct{}
+	budget     *sftpWriteBudget
+	fileLimit  int
+	terminalMu sync.Mutex
+	failure    error
 
+	mu         sync.Mutex
+	closed     bool
 	nextOffset int64
-	m          sync.Mutex
+	queued     int
+	buffer     []sftpWriteSegment
 }
 
-func (w *writerAt) WriteAt(b []byte, offset int64) (n int, err error) {
-	w.m.Lock()
-	defer w.m.Unlock()
-
-	if w.nextOffset == offset {
-		n, err = w.w.Write(b)
-		w.nextOffset += int64(n)
-	} else {
-		if offset > w.nextOffset+ftpMaxWriteOffset {
-			return 0, fmt.Errorf("write offset %d is too far ahead of next offset %d", offset, w.nextOffset)
+func startSFTPWrite(ctx context.Context, budget *sftpWriteBudget, fileLimit int, upload func(io.Reader) error) *writerAt {
+	r, w := io.Pipe()
+	writer := &writerAt{w: w, done: make(chan struct{}), budget: budget, fileLimit: fileLimit}
+	stop := context.AfterFunc(ctx, func() { writer.TransferError(ctx.Err()) })
+	go func() {
+		defer close(writer.done)
+		defer r.Close()
+		defer stop()
+		if err := upload(r); err != nil {
+			writer.TransferError(err)
 		}
-		w.buffer[offset] = make([]byte, len(b))
-		copy(w.buffer[offset], b)
-		n = len(b)
+	}()
+	return writer
+}
+
+func (w *writerAt) fail(err error) {
+	w.terminalMu.Lock()
+	defer w.terminalMu.Unlock()
+	if w.failure == nil {
+		w.failure = err
+		// The multipart uploader treats EOF and unexpected EOF as a final part.
+		// Wrap transfer errors so an interrupted stream cannot finalize that way.
+		_ = w.w.CloseWithError(fmt.Errorf("SFTP upload failed: %w", err))
+	}
+}
+
+func (w *writerAt) transferFailure() error {
+	w.terminalMu.Lock()
+	defer w.terminalMu.Unlock()
+	return w.failure
+}
+
+func (w *writerAt) discardBuffer() {
+	w.buffer = nil
+	w.budget.release(w.queued)
+	w.queued = 0
+}
+
+// TransferError can run while WriteAt is blocked in the pipe.
+func (w *writerAt) TransferError(err error) {
+	w.fail(err)
+	w.mu.Lock()
+	w.discardBuffer()
+	w.mu.Unlock()
+}
+
+func (w *writerAt) Close() error {
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		if len(w.buffer) != 0 {
+			w.fail(errors.New("SFTP upload ended with missing file segments"))
+			w.discardBuffer()
+		} else {
+			w.terminalMu.Lock()
+			_ = w.w.Close()
+			w.terminalMu.Unlock()
+		}
+	}
+	w.mu.Unlock()
+
+	<-w.done
+	return w.transferFailure()
+}
+
+func (w *writerAt) WriteAt(b []byte, offset int64) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err := w.transferFailure(); err != nil {
+		return 0, err
+	}
+	if w.closed {
+		return 0, os.ErrClosed
 	}
 
-again:
-	nextOut, ok := w.buffer[w.nextOffset]
-	if ok {
-		n, err = w.w.Write(nextOut)
-		delete(w.buffer, w.nextOffset)
-		w.nextOffset += int64(n)
-		if n != len(nextOut) {
-			return 0, fmt.Errorf("expected write size %d but wrote %d bytes", len(nextOut), n)
-		}
-		if err != nil {
-			return 0, err
-		}
-		goto again
+	err := w.writeAt(b, offset)
+	if err != nil {
+		w.fail(err)
+		w.discardBuffer()
+		return 0, w.transferFailure()
 	}
-
+	if err := w.transferFailure(); err != nil {
+		w.discardBuffer()
+		return 0, err
+	}
 	return len(b), nil
+}
+
+// writeAt requires w.mu. The queue is ordered by offset and contains only
+// disjoint segments, so overlap can be checked using the neighboring entries.
+func (w *writerAt) writeAt(b []byte, offset int64) error {
+	if offset < w.nextOffset || offset-w.nextOffset > ftpMaxWriteOffset || offset > math.MaxInt64-int64(len(b)) {
+		return fmt.Errorf("invalid SFTP write offset %d (next offset %d)", offset, w.nextOffset)
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	i, duplicate := slices.BinarySearchFunc(w.buffer, offset, func(segment sftpWriteSegment, offset int64) int {
+		return cmp.Compare(segment.offset, offset)
+	})
+	if duplicate ||
+		(i > 0 && offset-w.buffer[i-1].offset < int64(len(w.buffer[i-1].data))) ||
+		(i < len(w.buffer) && w.buffer[i].offset-offset < int64(len(b))) {
+		return fmt.Errorf("SFTP write overlaps a queued segment at offset %d", offset)
+	}
+
+	if offset != w.nextOffset {
+		charge := max(len(b), sftpMinBufferCharge)
+		if charge > w.fileLimit-w.queued || !w.budget.reserve(charge) {
+			return errSFTPWriteBufferFull
+		}
+		w.queued += charge
+		w.buffer = slices.Insert(w.buffer, i, sftpWriteSegment{offset: offset, data: bytes.Clone(b)})
+		return nil
+	}
+
+	if _, err := w.w.Write(b); err != nil {
+		return err
+	}
+	w.nextOffset += int64(len(b))
+	for len(w.buffer) > 0 && w.buffer[0].offset == w.nextOffset {
+		segment := w.buffer[0]
+		if _, err := w.w.Write(segment.data); err != nil {
+			return err
+		}
+		w.nextOffset += int64(len(segment.data))
+		w.buffer[0] = sftpWriteSegment{}
+		w.buffer = w.buffer[1:]
+		charge := max(len(segment.data), sftpMinBufferCharge)
+		w.queued -= charge
+		w.budget.release(charge)
+	}
+	if len(w.buffer) == 0 {
+		w.buffer = nil
+	}
+	return nil
 }
 
 func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
@@ -269,7 +390,7 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 	if err != nil {
 		return nil, err
 	}
-	ok, err := clnt.BucketExists(r.Context(), bucket)
+	ok, err := clnt.BucketExists(f.uploadCtx, bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -277,31 +398,20 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 		return nil, os.ErrNotExist
 	}
 
-	pr, pw := io.Pipe()
-
-	wa := &writerAt{
-		buffer: make(map[int64][]byte),
-		w:      pw,
-		r:      pr,
-		wg:     &sync.WaitGroup{},
-	}
-	wa.wg.Add(1)
-	go func() {
-		oi, err := clnt.PutObject(r.Context(), bucket, object, pr, -1, minio.PutObjectOptions{
+	return startSFTPWrite(f.uploadCtx, f.writeBudget, ftpMaxWriteOffset, func(r io.Reader) error {
+		oi, err := clnt.PutObject(f.uploadCtx, bucket, object, r, -1, minio.PutObjectOptions{
 			ContentType:          mimedb.TypeByExtension(path.Ext(object)),
 			DisableContentSha256: true,
 			Checksum:             minio.ChecksumFullObjectCRC32C,
 		})
 		stopFn(oi.Size, err)
-		pr.CloseWithError(err)
-		wa.wg.Done()
-	}()
-	return wa, nil
+		return err
+	}), nil
 }
 
 func (f *sftpDriver) Filecmd(r *sftp.Request) (err error) {
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
-	defer stopFn(0, err)
+	defer func() { stopFn(0, err) }()
 
 	clnt, err := f.getMinIOClient()
 	if err != nil {
@@ -318,38 +428,7 @@ func (f *sftpDriver) Filecmd(r *sftp.Request) (err error) {
 			return errors.New("deleting all buckets not allowed")
 		}
 
-		cctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		if prefix == "" {
-			// if all objects are not deleted yet this call may fail.
-			return clnt.RemoveBucket(cctx, bucket)
-		}
-
-		objectsCh := make(chan minio.ObjectInfo)
-
-		// Send object names that are needed to be removed to objectsCh
-		go func() {
-			defer xioutil.SafeClose(objectsCh)
-			opts := minio.ListObjectsOptions{
-				Prefix:    prefix,
-				Recursive: true,
-			}
-			for object := range clnt.ListObjects(cctx, bucket, opts) {
-				if object.Err != nil {
-					return
-				}
-				objectsCh <- object
-			}
-		}()
-
-		// Call RemoveObjects API
-		for err := range clnt.RemoveObjects(context.Background(), bucket, objectsCh, minio.RemoveObjectsOptions{}) {
-			if err.Err != nil {
-				return err.Err
-			}
-		}
-		return err
+		return removeFTPDirectory(r.Context(), clnt, bucket, prefix)
 
 	case "Remove":
 		bucket, object := path2BucketObject(r.Filepath)

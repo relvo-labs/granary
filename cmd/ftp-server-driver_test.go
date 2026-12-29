@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/pkg/sftp"
 	ftp "goftp.io/server/v2"
@@ -97,6 +98,54 @@ func TestFTPAndSFTPDirectoryRemoval(t *testing.T) {
 			}
 		})
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), testDefaultTimeout)
+	defer cancel()
+	bucket := getRandomBucketName()
+	if err := suite.client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const object = "dir/child"
+	if _, err := suite.client.PutObject(ctx, bucket, object, strings.NewReader(""), 0, minio.PutObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, action, resource string
+	}{
+		{"list-denied", "s3:ListBucket", bucket},
+		{"delete-denied", "s3:DeleteObject", bucket + "/*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &check{t, "ErasureSD"}
+			accessKey, secretKey := mustGenerateCredentials(c)
+			if err := suite.adm.SetUser(ctx, accessKey, secretKey, madmin.AccountEnabled); err != nil {
+				t.Fatal(err)
+			}
+			policy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Deny","Action":["%s"],"Resource":["arn:aws:s3:::%s"]},
+				{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::%s"]},
+				{"Effect":"Allow","Action":["s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}
+			]}`, tc.action, tc.resource, bucket, bucket)
+			if err := suite.adm.AddCannedPolicy(ctx, tc.name, []byte(policy)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := suite.adm.AttachPolicy(ctx, madmin.PolicyAssociationReq{
+				Policies: []string{tc.name}, User: accessKey,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, protocol := range []string{"FTP", "SFTP"} {
+				t.Run(protocol, func(t *testing.T) {
+					remove := newDirectoryRemover(t, suite, protocol, accessKey, secretKey)
+					if err := remove("/" + bucket + "/dir"); err == nil {
+						t.Error("directory removal succeeded despite denied permissions")
+					}
+					if _, err := suite.client.StatObject(ctx, bucket, object, minio.StatObjectOptions{}); err != nil {
+						t.Errorf("object should remain: %v", err)
+					}
+				})
+			}
+		})
+	}
 }
 
 func newDirectoryRemover(t *testing.T, suite *TestSuiteIAM, protocol, accessKey, secretKey string) func(string) error {
@@ -150,10 +199,10 @@ func newDirectoryRemover(t *testing.T, suite *TestSuiteIAM, protocol, accessKey,
 		return err
 	}
 	if err := send(331, "USER %s", accessKey); err != nil {
-		t.Fatal(fmt.Errorf("FTP USER: %w", err))
+		t.Fatalf("FTP USER: %v", err)
 	}
 	if err := send(230, "PASS %s", secretKey); err != nil {
-		t.Fatal(fmt.Errorf("FTP PASS: %w", err))
+		t.Fatalf("FTP PASS: %v", err)
 	}
 	return func(path string) error { return send(250, "RMD %s", path) }
 }

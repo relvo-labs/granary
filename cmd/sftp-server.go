@@ -22,10 +22,12 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -161,11 +163,13 @@ internalAuth:
 		return nil, errNoSuchUser
 	}
 
+	var certOptions map[string]string
 	if globalSFTPTrustedCAPubkey != nil && pass == nil {
-		err := validateClientKeyIsTrusted(c, key)
+		certPerms, err := validateClientKeyIsTrusted(c, key)
 		if err != nil {
 			return nil, errAuthentication
 		}
+		certOptions = certPerms.CriticalOptions
 	} else {
 		// Temporary credentials are not allowed.
 		if ui.Credentials.IsTemp() {
@@ -176,10 +180,11 @@ internalAuth:
 		}
 	}
 
-	copts := map[string]string{
-		"AccessKey": ui.Credentials.AccessKey,
-		"SecretKey": ui.Credentials.SecretKey,
-	}
+	// Preserve verified restrictions. Identity fields come only from IAM.
+	copts := cloneMSS(certOptions)
+	copts["AccessKey"] = ui.Credentials.AccessKey
+	copts["SecretKey"] = ui.Credentials.SecretKey
+	delete(copts, "SessionToken")
 	if ui.Credentials.IsTemp() {
 		copts["SessionToken"] = ui.Credentials.SessionToken
 	}
@@ -319,20 +324,20 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 	}, nil
 }
 
-func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (err error) {
+func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (*ssh.Permissions, error) {
 	if globalSFTPTrustedCAPubkey == nil {
-		return errors.New("public key authority validation requested but no ca public key specified.")
+		return nil, errors.New("public key authority validation requested but no ca public key specified.")
 	}
 
 	cert, ok := clientKey.(*ssh.Certificate)
 	if !ok {
-		return errSftpPublicKeyWithoutCert
+		return nil, errSftpPublicKeyWithoutCert
 	}
 
 	// ssh.CheckCert called by ssh.Authenticate accepts certificates
 	// with empty principles list so we block those in here.
 	if len(cert.ValidPrincipals) == 0 {
-		return errSftpCertWithoutPrincipals
+		return nil, errSftpCertWithoutPrincipals
 	}
 
 	// Verify that certificate provided by user is issued by trusted CA,
@@ -343,8 +348,41 @@ func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (er
 		return subtle.ConstantTimeCompare(globalSFTPTrustedCAPubkey.Marshal(), k.Marshal()) == 1
 	}
 
-	_, err = checker.Authenticate(c, clientKey)
-	return err
+	return checker.Authenticate(c, clientKey)
+}
+
+type sftpConnection struct {
+	ctx    context.Context
+	budget sftpWriteBudget
+}
+
+// Cancel the channel's uploads before RequestServer waits for its I/O workers.
+type sftpSessionChannel struct {
+	ssh.Channel
+	cancel context.CancelFunc
+}
+
+func (c sftpSessionChannel) Read(p []byte) (int, error) {
+	n, err := c.Channel.Read(p)
+	// EOF can be a half-close. Let the request server finish requests
+	// that are already queued, including an explicit file close.
+	if err != nil && err != io.EOF {
+		c.cancel()
+	}
+	return n, err
+}
+
+func (c sftpSessionChannel) Close() error {
+	c.cancel()
+	return c.Channel.Close()
+}
+
+func (c sftpSessionChannel) Write(p []byte) (int, error) {
+	n, err := c.Channel.Write(p)
+	if err != nil {
+		c.cancel()
+	}
+	return n, err
 }
 
 type sftpLogger struct{}
@@ -492,13 +530,36 @@ func startSFTPServer(args []string) {
 
 	sshConfig.AddHostKey(private)
 
+	var connectionsMu sync.Mutex
+	connections := make(map[*ssh.ServerConn]*sftpConnection)
 	handleSFTPSession := func(channel ssh.Channel, sconn *ssh.ServerConn) {
+		connectionsMu.Lock()
+		conn := connections[sconn]
+		if conn == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			conn = &sftpConnection{ctx: ctx, budget: sftpWriteBudget{limit: sftpConnectionBufferLimit}}
+			connections[sconn] = conn
+			go func() {
+				// A disconnect can occur while a channel worker cannot read.
+				_ = sconn.Wait()
+				cancel()
+				connectionsMu.Lock()
+				delete(connections, sconn)
+				connectionsMu.Unlock()
+			}()
+		}
+		connectionsMu.Unlock()
+
+		ctx, cancel := context.WithCancel(conn.ctx)
+		defer cancel()
+
 		var remoteIP string
 
 		if host, _, err := net.SplitHostPort(sconn.RemoteAddr().String()); err == nil {
 			remoteIP = host
 		}
-		server := sftp.NewRequestServer(channel, NewSFTPDriver(sconn.Permissions, remoteIP), sftp.WithRSAllocator())
+		server := sftp.NewRequestServer(sftpSessionChannel{Channel: channel, cancel: cancel},
+			NewSFTPDriver(ctx, sconn.Permissions, remoteIP, &conn.budget), sftp.WithRSAllocator())
 		defer server.Close()
 		server.Serve()
 	}
