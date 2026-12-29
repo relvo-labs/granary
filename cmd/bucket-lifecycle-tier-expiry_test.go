@@ -11,6 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -22,6 +25,8 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
+	"github.com/relvo-labs/granary/internal/config"
+	"github.com/relvo-labs/granary/internal/config/storageclass"
 	"github.com/relvo-labs/granary/internal/event"
 	"github.com/relvo-labs/granary/internal/pubsub"
 )
@@ -452,11 +457,12 @@ func (f *tierExpiryFixture) assertDelegatedCleanup(t *testing.T, versions int, r
 	}
 }
 
-// restore creates a local copy of oi that has already expired.
-func (f *tierExpiryFixture) restore(t *testing.T, oi ObjectInfo) {
+// restore creates a local copy of oi for the given number of days. A negative
+// number yields a copy that has already expired.
+func (f *tierExpiryFixture) restore(t *testing.T, oi ObjectInfo, days int) {
 	t.Helper()
 	opts := f.opts(oi.VersionID)
-	opts.Transition.RestoreRequest = &RestoreObjectRequest{Days: -2}
+	opts.Transition.RestoreRequest = &RestoreObjectRequest{Days: days}
 	if err := f.obj.RestoreTransitionedObject(t.Context(), oi.Bucket, oi.Name, opts); err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +549,7 @@ func TestExpireTransitionedObjectCommittedState(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newTierExpiryFixture(t, versioned, tierExpiryNotDue)
 			oi := f.transition(t, f.put(t, data, age))
-			f.restore(t, oi)
+			f.restore(t, oi, -2)
 			oi = f.info(t, oi.VersionID)
 			f.expire(t, oi, lifecycle.DeleteRestoredAction)
 
@@ -822,7 +828,7 @@ func TestExpireTransitionedObjectSuspended(t *testing.T) {
 		f := newTierExpiryFixture(t, true, tierExpiryNotDue)
 		f.configure(t, versioning.Suspended, tierExpiryNotDue)
 		oi := f.transition(t, f.put(t, data, age))
-		f.restore(t, oi)
+		f.restore(t, oi, -2)
 		f.configure(t, versioning.Enabled, tierExpiryNotDue)
 		f.put(t, "current", age-time.Hour)
 		f.configure(t, versioning.Suspended, tierExpiryNotDue)
@@ -917,4 +923,332 @@ func TestExpireTransitionedObjectRetention(t *testing.T) {
 	if got := f.read(t, oi.VersionID); got != data {
 		t.Fatalf("expected retained version to be readable, got %q", got)
 	}
+}
+
+// setParity sets the parity of new objects and of the first erasure set.
+func (f *tierExpiryFixture) setParity(t *testing.T, parity int) {
+	t.Helper()
+	set := f.obj.(*erasureServerPools).serverPools[0].sets[0]
+	cfg, err := storageclass.LookupConfig(config.KVS{
+		config.KV{Key: storageclass.ClassStandard, Value: fmt.Sprintf("EC:%d", parity)},
+		config.KV{Key: storageclass.ClassRRS, Value: fmt.Sprintf("EC:%d", min(parity, 1))},
+	}, set.setDriveCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := globalStorageClass
+	t.Cleanup(func() { globalStorageClass.Update(prev) })
+	globalStorageClass.Update(cfg)
+	set.defaultParityCount = parity
+}
+
+// tierDiskStates sets what each disk of a single erasure set stores.
+type tierDiskStates struct {
+	f     *tierExpiryFixture
+	sets  *erasureSets
+	disks []StorageAPI
+}
+
+func newTierDiskStates(f *tierExpiryFixture) *tierDiskStates {
+	sets := f.obj.(*erasureServerPools).serverPools[0]
+	return &tierDiskStates{f: f, sets: sets, disks: sets.sets[0].getDisks()}
+}
+
+func (s *tierDiskStates) objectDir(i int) string {
+	return filepath.Join(s.disks[i].Endpoint().Path, tierExpiryTestBucket, tierExpiryTestObject)
+}
+
+// objectFiles has the content of the files in an object directory by path.
+type objectFiles map[string][]byte
+
+// capture returns what every disk currently stores for the object.
+func (s *tierDiskStates) capture(t *testing.T) []objectFiles {
+	t.Helper()
+	states := make([]objectFiles, len(s.disks))
+	for i := range s.disks {
+		states[i] = make(objectFiles)
+		dir := os.DirFS(s.objectDir(i))
+		if err := fs.WalkDir(dir, ".", func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			states[i][path], err = fs.ReadFile(dir, path)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return states
+}
+
+// apply makes every disk store the given files for the object, if any, and
+// takes the disks in offline out of the erasure set.
+func (s *tierDiskStates) apply(t *testing.T, states []objectFiles, offline []bool) {
+	t.Helper()
+	for i, files := range states {
+		if err := os.RemoveAll(s.objectDir(i)); err != nil {
+			t.Fatal(err)
+		}
+		for path, content := range files {
+			file := filepath.Join(s.objectDir(i), path)
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.sets.erasureDisksMu.Lock()
+	defer s.sets.erasureDisksMu.Unlock()
+	for i, disk := range s.disks {
+		s.sets.erasureDisks[0][i] = disk
+		if offline != nil && offline[i] {
+			s.sets.erasureDisks[0][i] = nil
+		}
+	}
+}
+
+// readable reports whether the version can be looked up or read.
+func (s *tierDiskStates) readable(t *testing.T, versionID string) bool {
+	t.Helper()
+	if _, err := s.f.obj.GetObjectInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, s.f.opts(versionID)); err == nil {
+		return true
+	}
+	gr, err := s.f.obj.GetObjectNInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, nil, nil, s.f.opts(versionID))
+	if err != nil {
+		return false
+	}
+	gr.Close()
+	return true
+}
+
+// TestTierObjectUnreferencedQuorum verifies for every distribution of a
+// version over the disks of an erasure set that the remote object is only
+// considered unreferenced if the version can't be read or healed anymore. This
+// includes disks that never had the version, and offline disks that return
+// with it.
+func TestTierObjectUnreferencedQuorum(t *testing.T) {
+	testCases := []struct {
+		drives, parity int
+		data           string
+		restored       bool
+	}{
+		{drives: 2, parity: 1, data: "data"},
+		{drives: 4, parity: 1, data: "data"},
+		{drives: 4, parity: 2, data: "data"},
+		{drives: 4, parity: 2, data: ""},
+		{drives: 4, parity: 1, data: "data", restored: true},
+		{drives: 4, parity: 2, data: "data", restored: true},
+		{drives: 3, parity: 1, data: "data"},
+		{drives: 8, parity: 2, data: "data"},
+		{drives: 8, parity: 4, data: "data"},
+	}
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("drives=%d,parity=%d,size=%d,restored=%v", tc.drives, tc.parity, len(tc.data), tc.restored), func(t *testing.T) {
+			obj, dirs, err := prepareErasure(t.Context(), tc.drives)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newTierExpiryFixtureWithLayer(t, obj, dirs, true, tierExpiryNotDue)
+			f.setParity(t, tc.parity)
+
+			oi := f.transition(t, f.put(t, tc.data, 72*time.Hour))
+			if got := f.committed(t).Versions[0].Erasure.ParityBlocks; got != tc.parity {
+				t.Fatalf("expected parity %d, got %d", tc.parity, got)
+			}
+			if tc.restored {
+				f.restore(t, oi, 1)
+			}
+			states := newTierDiskStates(f)
+			withVersion := states.capture(t)
+			if _, err = f.obj.DeleteObject(t.Context(), oi.Bucket, oi.Name, f.opts(oi.VersionID)); err != nil {
+				t.Fatal(err)
+			}
+			f.assertCommitted(t, 0, 1)
+			withFreeVersion := states.capture(t)
+
+			var confirmed, readable int
+			for referring := 0; referring <= tc.drives; referring++ {
+				for missing := 0; referring+missing <= tc.drives; missing++ {
+					for offline := 0; referring+missing+offline <= tc.drives; offline++ {
+						name := fmt.Sprintf("referring=%d missing=%d offline=%d", referring, missing, offline)
+						metas := make([]objectFiles, tc.drives)
+						isOffline := make([]bool, tc.drives)
+						for i := range metas {
+							switch {
+							case i < referring:
+								metas[i] = withVersion[i]
+							case i < referring+missing:
+							case i < referring+missing+offline:
+								// May still have the version once it returns.
+								metas[i] = withVersion[i]
+								isOffline[i] = true
+							default:
+								metas[i] = withFreeVersion[i]
+							}
+						}
+
+						states.apply(t, metas, isOffline)
+						err := checkTierObjectUnreferenced(t.Context(), f.obj, oi)
+						if want := tc.drives-referring-offline > tc.drives/2; (err == nil) != want {
+							t.Fatalf("%s: expected unreferenced=%v, got error %v", name, want, err)
+						}
+						if err != nil {
+							if states.readable(t, oi.VersionID) {
+								readable++
+							}
+							continue
+						}
+						confirmed++
+						for _, disksOffline := range [][]bool{isOffline, nil} {
+							states.apply(t, metas, disksOffline)
+							if states.readable(t, oi.VersionID) {
+								t.Fatalf("%s: version is readable, all disks back=%v", name, disksOffline == nil)
+							}
+							states.apply(t, metas, disksOffline)
+							f.obj.HealObject(t.Context(), oi.Bucket, oi.Name, oi.VersionID, madmin.HealOpts{})
+							if states.readable(t, oi.VersionID) {
+								t.Fatalf("%s: version is readable after healing, all disks back=%v", name, disksOffline == nil)
+							}
+						}
+					}
+				}
+			}
+			if confirmed == 0 || readable == 0 {
+				t.Fatalf("expected both outcomes, got %d confirmed and %d readable", confirmed, readable)
+			}
+		})
+	}
+}
+
+// TestTierObjectUnreferencedSameContent covers an incomplete overwrite with
+// the same content. Reads and healing match versions by ETag if none has a
+// modification time in quorum. This may select a restored copy that is left on
+// a minority of disks, and with it the reference to the remote object.
+func TestTierObjectUnreferencedSameContent(t *testing.T) {
+	const data = "same content"
+	for _, tc := range []struct{ drives, parity int }{{4, 0}, {4, 1}, {4, 2}, {8, 3}, {8, 4}} {
+		t.Run(fmt.Sprintf("drives=%d,parity=%d", tc.drives, tc.parity), func(t *testing.T) {
+			obj, dirs, err := prepareErasure(t.Context(), tc.drives)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newTierExpiryFixtureWithLayer(t, obj, dirs, false, tierExpiryNotDue)
+			f.setParity(t, tc.parity)
+			oi := f.transition(t, f.put(t, data, 72*time.Hour))
+			f.restore(t, oi, 1)
+			states := newTierDiskStates(f)
+			restored := states.capture(t)
+			f.put(t, data, time.Hour)
+			overwritten := states.capture(t)
+
+			var confirmed, kept int
+			for referring := 1; referring < (tc.drives+1)/2; referring++ {
+				for overwrites := 0; referring+overwrites <= tc.drives; overwrites++ {
+					name := fmt.Sprintf("referring=%d overwritten=%d", referring, overwrites)
+					layout := make([]objectFiles, tc.drives)
+					copy(layout, restored[:referring])
+					copy(layout[referring:], overwritten[referring:referring+overwrites])
+
+					states.apply(t, layout, nil)
+					if checkTierObjectUnreferenced(t.Context(), f.obj, oi) != nil {
+						kept++
+						continue
+					}
+					confirmed++
+					if gr, err := f.obj.GetObjectNInfo(t.Context(), oi.Bucket, oi.Name, nil, nil, f.opts(nullVersionID)); err == nil {
+						if gr.ObjInfo.TransitionedObject.Name == oi.TransitionedObject.Name {
+							t.Errorf("%s: remote object is considered unreferenced, but is referred to by the version read", name)
+						}
+						gr.Close()
+					}
+					states.apply(t, layout, nil)
+					f.obj.HealObject(t.Context(), oi.Bucket, oi.Name, nullVersionID, madmin.HealOpts{})
+					var refs int
+					for i := range tc.drives {
+						for _, fi := range f.committedOn(t, 0, i).Versions {
+							if fi.TransitionedObjName == oi.TransitionedObject.Name {
+								refs++
+							}
+						}
+					}
+					if refs > referring {
+						t.Errorf("%s: remote object is considered unreferenced, but healing made %d disks refer to it", name, refs)
+					}
+				}
+			}
+			if kept == 0 || (confirmed == 0) != (tc.parity == 0) {
+				t.Errorf("unexpected outcomes: %d confirmed, %d kept", confirmed, kept)
+			}
+		})
+	}
+}
+
+// TestTierObjectUnreferencedMissingBucket verifies that disks without the
+// bucket count as not referring to the remote object, unlike missing drives.
+func TestTierObjectUnreferencedMissingBucket(t *testing.T) {
+	setup := func(t *testing.T, obj ObjectLayer, dirs []string) (*tierExpiryFixture, ObjectInfo, FileInfoVersions, int) {
+		f := newTierExpiryFixtureWithLayer(t, obj, dirs, true, tierExpiryNotDue)
+		oi := f.transition(t, f.put(t, "data", 72*time.Hour))
+		if _, err := obj.DeleteObject(t.Context(), oi.Bucket, oi.Name, f.opts(oi.VersionID)); err != nil {
+			t.Fatal(err)
+		}
+		for pool := range obj.(*erasureServerPools).serverPools {
+			if fivs := f.committedOn(t, pool, 0); len(fivs.FreeVersions) == 1 {
+				return f, oi, fivs, pool
+			}
+		}
+		t.Fatal("expected a free version")
+		return nil, oi, FileInfoVersions{}, 0
+	}
+
+	t.Run("other pool", func(t *testing.T) {
+		obj, dirs, err := prepareErasurePools()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, oi, fivs, pool := setup(t, obj, dirs)
+		for _, disk := range obj.(*erasureServerPools).serverPools[1-pool].sets[0].getDisks() {
+			if err := disk.DeleteVol(t.Context(), tierExpiryTestBucket, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := disk.ReadXL(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, false); !errors.Is(err, errVolumeNotFound) {
+				t.Fatalf("expected %v, got %v", errVolumeNotFound, err)
+			}
+		}
+		if err := checkTierObjectUnreferenced(t.Context(), obj, oi); err != nil {
+			t.Fatal(err)
+		}
+		f.sweep(t, fivs)
+		if f.tier.has(oi.TransitionedObject.Name) {
+			t.Fatal("expected the remote object to be reclaimed")
+		}
+	})
+
+	t.Run("missing drives", func(t *testing.T) {
+		obj, dirs, err := prepareErasure(t.Context(), 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, oi, _, _ := setup(t, obj, dirs)
+		disks := obj.(*erasureServerPools).serverPools[0].sets[0].getDisks()
+		for _, disk := range disks[:2] {
+			// The drive ID is cached briefly, a drive that is gone may
+			// therefore be reported as one without the bucket.
+			if _, err := disk.GetDiskID(); err != nil {
+				t.Fatal(err)
+			}
+			root := disk.Endpoint().Path
+			if err := os.Rename(root, root+"-gone"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(root + "-gone") })
+			_, err := disk.ReadXL(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, false)
+			t.Logf("missing drive reports: %v", err)
+		}
+		if err := checkTierObjectUnreferenced(t.Context(), obj, oi); err == nil {
+			t.Fatal("expected missing drives not to confirm")
+		}
+	})
 }

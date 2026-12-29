@@ -407,13 +407,23 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 }
 
 // checkTierObjectUnreferenced returns nil only if no version of the object can
-// still refer to the remote object tracked by the free version oi.
+// be read, or healed, that refers to the remote object tracked by the free
+// version oi.
 //
 // A delete that missed write quorum leaves free versions on some disks while
-// the version itself remains readable from the others. Hence in every pool a
-// write quorum of disks must be read and have no version referring to the
-// remote object. The remaining disks are then too few to serve, or to heal,
-// such a version, so the result holds after the lock is released.
+// the version itself may remain readable from the others. Hence in every pool
+// more than half of the disks must be read and have no version referring to
+// the remote object. How they got there doesn't matter, some may never have had
+// the version. What matters is that fewer than half are left, including those
+// that couldn't be read, while selecting a version takes a read quorum of at
+// least half of the disks for any parity, see listObjectParities.
+//
+// Disks count towards that quorum if they agree on the modification time. If
+// there is no such quorum they may agree on the ETag instead, and a restored
+// copy referring to the remote object then matches another version with the
+// same content, see findFileInfoInQuorum. To rule that out, versions on the
+// disks without reference must have the same modification time on more than half
+// of the disks. Without parity the quorum is all disks, so all are needed.
 func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo) error {
 	z, ok := objAPI.(*erasureServerPools)
 	if !ok {
@@ -429,10 +439,16 @@ func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi Obj
 	ctx = lkctx.Context()
 	defer lk.RUnlock(lkctx)
 
+	type versionKey struct {
+		versionID string
+		modTime   int64
+	}
 	for _, pool := range z.serverPools {
-		disks := pool.getHashedSet(object).getDisks()
+		set := pool.getHashedSet(object)
+		disks := set.getDisks()
 		raw, errs := readAllRawFileInfo(ctx, disks, oi.Bucket, object, false)
 		var unreferenced int
+		versions := make(map[versionKey]int)
 		for i := range disks {
 			switch {
 			case errs[i] == nil:
@@ -441,15 +457,32 @@ func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi Obj
 					return fi.TransitionedObjName == oi.TransitionedObject.Name && fi.TransitionTier == oi.TransitionedObject.Tier
 				}) {
 					unreferenced++
+					for _, fi := range fivs.Versions {
+						versions[versionKey{fi.VersionID, fi.ModTime.UnixNano()}]++
+					}
 				}
 				metaDataPoolPut(raw[i].Buf)
 			case errors.Is(errs[i], errFileNotFound):
 				unreferenced++
+			case errors.Is(errs[i], errVolumeNotFound):
+				// A drive that just went missing may report this too, make
+				// sure that it is only the bucket that doesn't exist.
+				if _, err := disks[i].StatVol(ctx, minioMetaBucket); err == nil {
+					unreferenced++
+				}
 			}
 		}
-		if writeQuorum := len(disks)/2 + 1; unreferenced < writeQuorum {
-			return fmt.Errorf("Keeping remote object of %s/%s on tier %s: only %d of %d disks confirm that it is no longer in use, need %d",
-				oi.Bucket, oi.Name, oi.TransitionedObject.Tier, unreferenced, len(disks), writeQuorum)
+
+		confirmed := unreferenced == len(disks)
+		if !confirmed && set.defaultParityCount > 0 {
+			confirmed = unreferenced > len(disks)/2
+			for _, count := range versions {
+				confirmed = confirmed && count > len(disks)/2
+			}
+		}
+		if !confirmed {
+			return fmt.Errorf("Keeping remote object of %s/%s on tier %s: unable to confirm that it is no longer in use, not referred to by %d of %d disks",
+				oi.Bucket, oi.Name, oi.TransitionedObject.Tier, unreferenced, len(disks))
 		}
 	}
 	return nil
