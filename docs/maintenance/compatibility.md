@@ -84,9 +84,12 @@ get default settings, delete and recreate the bucket.
   release that was never configured, is initialized as requested.
 - If the stored settings cannot be read, the request fails and changes
   nothing.
-- With site replication, creating a bucket again sends the peers its actual
-  object lock state, not the requested one, and keeps an existing default
-  retention. As before, peers take over the creation time and enable
-  versioning.
+- With site replication, creating a bucket again sends the peers its stored
+  object lock state, not the requested one. An existing default retention and
+  excluded versioning prefixes are kept. As before, peers take over the
+  creation time and enable versioning. If the stored state cannot be read, the
+  peers are not contacted, and a force create returns HTTP 503.
+- Importing an object lock configuration also enables versioning if the bucket
+  does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.

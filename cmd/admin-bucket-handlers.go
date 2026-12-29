@@ -708,6 +708,11 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 
 			bucketMap[bucket].ObjectLockConfigXML = configData
 			bucketMap[bucket].ObjectLockConfigUpdatedAt = updatedAt
+			// Object lock needs versioning.
+			if v, err := versioning.ParseConfig(bytes.NewReader(bucketMap[bucket].VersioningConfigXML)); err != nil || !v.Enabled() {
+				bucketMap[bucket].VersioningConfigXML = enabledBucketVersioningConfig
+				bucketMap[bucket].VersioningConfigUpdatedAt = updatedAt
+			}
 			rpt.SetStatus(bucket, fileName, nil)
 		}
 	}
@@ -747,7 +752,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 				continue
 			}
 
-			if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled && v.Suspended() {
+			// The lock may come from this archive.
+			if rcfg, _ := globalBucketObjectLockSys.Get(bucket); (rcfg.LockEnabled || len(bucketMap[bucket].ObjectLockConfigXML) > 0) && v.Suspended() {
 				rpt.SetStatus(bucket, fileName, fmt.Errorf("An Object Lock configuration is present on this bucket, so the versioning state cannot be suspended."))
 				continue
 			}

@@ -806,14 +806,6 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 		return nil
 	}
 
-	// The bucket may have existed before. Send the peers its actual lock state,
-	// not the requested one.
-	meta, _, err := globalBucketMetadataSys.GetConfig(ctx, bucket)
-	if err != nil {
-		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
-	}
-	opts.LockEnabled = meta.ObjectLocking()
-
 	optsMap := make(map[string]string)
 	if opts.LockEnabled {
 		optsMap["lockEnabled"] = "true"
@@ -926,8 +918,11 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 
 	meta.SetCreatedAt(opts.CreatedAt)
 
-	meta.VersioningConfigXML = enabledBucketVersioningConfig
-	if opts.LockEnabled && !meta.ObjectLocking() { // keep an existing default retention
+	// Keep excluded prefixes and a default retention.
+	if !meta.versioningConfig.Enabled() {
+		meta.VersioningConfigXML = enabledBucketVersioningConfig
+	}
+	if opts.LockEnabled && !meta.ObjectLocking() {
 		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
 	}
 

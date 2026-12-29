@@ -858,7 +858,7 @@ func (z *erasureServerPools) loadExistingBucketMetadata(ctx context.Context, buc
 		return meta, false, errBucketSettingsUnreadable
 	}
 	// Loading succeeds without any settings, and a migration stores this file.
-	err = checkConfig(ctx, z, path.Join(bucketMetaPrefix, bucket, bucketMetadataFile))
+	_, err = readConfig(ctx, z, path.Join(bucketMetaPrefix, bucket, bucketMetadataFile))
 	if err != nil && !errors.Is(err, errConfigNotFound) {
 		return meta, false, errBucketSettingsUnreadable
 	}
@@ -898,10 +898,13 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 			if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
 				return err
 			}
-			// Do not replace settings that were updated in the meantime.
-			if cur, err := globalBucketMetadataSys.Get(bucket); err != nil || !cur.lastUpdate().After(meta.lastUpdate()) {
-				globalBucketMetadataSys.Set(bucket, meta)
+			// Settings in memory may be newer than what was read above.
+			sys := globalBucketMetadataSys
+			sys.Lock()
+			if _, ok := sys.metadataMap[bucket]; !ok {
+				sys.metadataMap[bucket] = meta
 			}
+			sys.Unlock()
 			return nil
 		}
 	}

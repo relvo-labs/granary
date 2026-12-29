@@ -738,6 +738,21 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 }
 
+// storedBucketLockState sets the object lock state for the site replication
+// hook to the stored one, as an existing bucket ignores the requested state.
+func storedBucketLockState(ctx context.Context, bucket string, opts *MakeBucketOptions) error {
+	if !globalSiteReplicationSys.isEnabled() {
+		return nil
+	}
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+	if err != nil {
+		replLogIf(ctx, errBucketSettingsUnreadable)
+		return errBucketSettingsUnreadable
+	}
+	opts.LockEnabled = meta.ObjectLocking()
+	return nil
+}
+
 // PutBucketHandler - PUT Bucket
 // ----------
 // This implementation of the PUT operation creates a new bucket for authenticated request
@@ -882,7 +897,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	// Proceed to creating a bucket.
 	if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); ok {
+		if _, ok := err.(BucketExists); ok && storedBucketLockState(ctx, bucket, &opts) == nil {
 			// Though bucket exists locally, we send the site-replication
 			// hook to ensure all sites have this bucket. If the hook
 			// succeeds, the client will still receive a bucket exists
@@ -895,6 +910,12 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	// Load updated bucket metadata into memory.
 	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+
+	if forceCreate && storedBucketLockState(ctx, bucket, &opts) != nil {
+		// Repeating the request is safe, and calls the hook.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSlowDownRead), r.URL)
+		return
+	}
 
 	// Call site replication hook
 	replLogIf(ctx, globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts))
