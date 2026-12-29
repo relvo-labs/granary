@@ -19,11 +19,14 @@ package cmd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/minio/madmin-go/v3"
 	"golang.org/x/crypto/ssh"
@@ -345,5 +348,134 @@ func (s *TestSuiteIAM) SFTPValidLDAPLoginWithPassword(c *check) {
 		if err != nil {
 			c.Fatal("Password authentication failed for user (fahim):", err)
 		}
+	}
+}
+
+func newSFTPTestSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
+}
+
+func TestSFTPCertificateSourceAddress(t *testing.T) {
+	c := &check{t, "ErasureSD"}
+	suite := newTestSuiteIAM(TestSuiteCommon{serverType: "ErasureSD", signer: signerV4}, false)
+	suite.SetUpSuite(c)
+	t.Cleanup(func() { suite.TearDownSuite(c) })
+	ca, key, host := newSFTPTestSigner(t), newSFTPTestSigner(t), newSFTPTestSigner(t)
+	previousCA := globalSFTPTrustedCAPubkey
+	globalSFTPTrustedCAPubkey = ca.PublicKey()
+	t.Cleanup(func() { globalSFTPTrustedCAPubkey = previousCA })
+
+	for _, tc := range []struct {
+		name    string
+		options map[string]string
+		allowed bool
+	}{
+		{name: "outside", options: map[string]string{"source-address": "192.0.2.10/32"}},
+		{name: "inside", options: map[string]string{"source-address": "127.0.0.1/32"}, allowed: true},
+		{name: "multiple ranges", options: map[string]string{"source-address": "192.0.2.10/32,127.0.0.1/32"}, allowed: true},
+		{name: "unrestricted", allowed: true},
+		{name: "reserved critical option", options: map[string]string{"SessionToken": "certificate-field"}},
+		{name: "case variant", options: map[string]string{"Source-Address": "127.0.0.1/32"}},
+		{name: "encoded address", options: map[string]string{"source-address": "127%2E0%2E0%2E1/32"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := &ssh.Certificate{
+				Key:             key.PublicKey(),
+				CertType:        ssh.UserCert,
+				ValidPrincipals: []string{suite.accessKey},
+				ValidBefore:     ssh.CertTimeInfinity,
+				Permissions: ssh.Permissions{
+					CriticalOptions: tc.options,
+					Extensions: map[string]string{
+						"AccessKey":    "certificate-field",
+						"SecretKey":    "certificate-field",
+						"SessionToken": "certificate-field",
+					},
+				},
+			}
+			if err := cert.SignCert(rand.Reader, ca); err != nil {
+				t.Fatal(err)
+			}
+			certSigner, err := ssh.NewCertSigner(cert, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			if err = listener.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				perms *ssh.Permissions
+				err   error
+			}
+			serverResult := make(chan result, 1)
+			go func() {
+				conn, err := listener.AcceptTCP()
+				if err != nil {
+					serverResult <- result{err: err}
+					return
+				}
+				defer conn.Close()
+				if err = conn.SetDeadline(deadline); err != nil {
+					serverResult <- result{err: err}
+					return
+				}
+				config := &ssh.ServerConfig{PublicKeyCallback: sshPubKeyAuth}
+				config.AddHostKey(host)
+				server, _, _, err := ssh.NewServerConn(conn, config)
+				if err != nil {
+					serverResult <- result{err: err}
+					return
+				}
+				serverResult <- result{perms: server.Permissions}
+			}()
+			address := listener.Addr().String()
+			conn, err := net.DialTimeout("tcp4", address, time.Until(deadline))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err = conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			client, _, _, clientErr := ssh.NewClientConn(conn, address, &ssh.ClientConfig{
+				User:            suite.accessKey,
+				Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
+				HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			})
+			if client != nil {
+				defer client.Close()
+			}
+
+			got := <-serverResult
+			if !tc.allowed {
+				var authErr *ssh.ServerAuthError
+				if !errors.As(got.err, &authErr) || clientErr == nil {
+					t.Fatalf("wanted authentication rejection, client error = %v, server error = %v", clientErr, got.err)
+				}
+				return
+			}
+			if clientErr != nil || got.err != nil {
+				t.Fatalf("wanted successful login, client error = %v, server error = %v", clientErr, got.err)
+			}
+			opts := got.perms.CriticalOptions
+			if opts["AccessKey"] != suite.accessKey || opts["SecretKey"] != suite.secretKey || opts["SessionToken"] != "" {
+				t.Fatal("login did not use the account's credentials")
+			}
+		})
 	}
 }
