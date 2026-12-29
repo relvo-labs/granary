@@ -154,7 +154,13 @@ func testAPIReplicaLockedContent(obj ObjectLayer, instance, bucket string, route
 				h.Set(xhttp.AmzTagDirective, "REPLACE")
 				h.Set(xhttp.AmzObjectTagging, "synced=yes")
 				h.Set(xhttp.ContentType, "text/replicated")
-				h.Set(xhttp.AmzObjectLockMode, "COMPLIANCE")
+				// Changing the mode of an active GOVERNANCE retention needs a
+				// bypass; see TestAPIReplicaMetadataRetentionRules.
+				mode := objectlock.RetCompliance
+				if l.name == "governance" {
+					mode = objectlock.RetGovernance
+				}
+				h.Set(xhttp.AmzObjectLockMode, string(mode))
 				h.Set(xhttp.AmzObjectLockRetainUntilDate, future.Add(time.Hour).Format(time.RFC3339))
 				h.Set(xhttp.AmzObjectLockLegalHold, "ON")
 				for _, key := range []string{xhttp.MinIOSourceTaggingTimestamp, xhttp.MinIOSourceObjectRetentionTimestamp, xhttp.MinIOSourceObjectLegalHoldTimestamp} {
@@ -178,7 +184,7 @@ func testAPIReplicaLockedContent(obj ObjectLayer, instance, bucket string, route
 					t.Fatal(err)
 				}
 				ret := objectlock.GetObjectRetentionMeta(after.UserDefined)
-				if after.UserTags != "synced=yes" || after.ContentType != "text/replicated" || ret.Mode != objectlock.RetCompliance || !ret.RetainUntilDate.Equal(future.Add(time.Hour)) || objectlock.GetObjectLegalHoldMeta(after.UserDefined).Status != objectlock.LegalHoldOn {
+				if after.UserTags != "synced=yes" || after.ContentType != "text/replicated" || ret.Mode != mode || !ret.RetainUntilDate.Equal(future.Add(time.Hour)) || objectlock.GetObjectLegalHoldMeta(after.UserDefined).Status != objectlock.LegalHoldOn {
 					t.Errorf("metadata was not synchronized: tags=%q type=%q retention=%v hold=%v", after.UserTags, after.ContentType, ret, objectlock.GetObjectLegalHoldMeta(after.UserDefined))
 				}
 			})
