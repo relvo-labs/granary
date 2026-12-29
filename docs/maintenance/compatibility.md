@@ -91,9 +91,11 @@ Copies that rewrite data (including storage class or checksum changes) are
 content writes and are subject to the lock. Missing destination versions and
 unprotected versions continue to accept replica content.
 
-A destination version that a lifecycle rule has moved to a remote tier stays in
-that tier when its metadata is synchronized. Its storage class is compared with
-the class stored for the version, not with the name of the tier; asking for
+Synchronizing the metadata of a destination version that a lifecycle rule has
+moved to a remote tier leaves its content in that tier. If the version was
+restored, the temporary copy and its expiry date are kept as well. The requested
+storage class is compared with the class stored for the version. A tier name,
+which a restore stores in its place, counts as the default class. Asking for
 another class is a content write.
 
 Metadata replication treats the lock of the destination version as follows
@@ -131,6 +133,12 @@ Known limitations for protected destination versions:
   extensions and legal holds do not reach it. Apply them on the destination as
   well. Unprotected versions, other encryption types, unencrypted objects and
   the default mode are not affected.
+- **Restored source versions.** After a source version was restored from a remote
+  tier, replication sends the name of the tier as its storage class, also when
+  the restored copy has expired. The destination rejects such metadata updates
+  with `InvalidStorageClass`, whether or not the version is protected, unless a
+  storage class is configured for the replication target. Apply the changes on
+  the destination as well. Earlier releases behave the same.
 - **Identical content.** Sending the content of an existing protected version
   again as a replica returns the WORM error (`400`) instead of `412
   PreconditionFailed`. The stored version is unchanged in both cases.
