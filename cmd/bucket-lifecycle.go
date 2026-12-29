@@ -622,6 +622,10 @@ func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *Ob
 		// from the source, while leaving metadata behind. The data on
 		// transitioned tier lies untouched and still accessible
 		opts.Transition.ExpireRestored = true
+		// Always name the restored version. Without it, expiring the
+		// restored copy of the current version in a versioned bucket is
+		// handled as a regular delete and adds a delete marker.
+		opts.VersionID = oi.VersionID
 		_, err := objectAPI.DeleteObject(ctx, oi.Bucket, oi.Name, opts)
 		if err == nil {
 			// TODO consider including expiry of restored object to events we
@@ -631,17 +635,12 @@ func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *Ob
 		return err
 	}
 
-	// Delete remote object from warm-tier
-	err := deleteObjectFromRemoteTier(ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
-	if err == nil {
-		// Skip adding free version since we successfully deleted the
-		// remote object
-		opts.SkipFreeVersion = true
-	} else {
-		transitionLogIf(ctx, err)
-	}
-
-	// Now, delete object from hot-tier namespace
+	// Delete object from hot-tier namespace only. oi is the result of an
+	// earlier scan, so it can't tell whether the remote object is still
+	// needed: this delete may only add a delete marker, or be rejected.
+	// If it does remove the version, the same xl.meta update adds a free
+	// version, from which the scanner removes the remote object, retrying
+	// until it succeeds.
 	if _, err := objectAPI.DeleteObject(ctx, oi.Bucket, oi.Name, opts); err != nil {
 		return err
 	}
