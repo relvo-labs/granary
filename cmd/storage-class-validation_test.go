@@ -18,6 +18,8 @@ import (
 	"github.com/minio/minio-go/v7/pkg/signer"
 
 	"github.com/relvo-labs/granary/internal/auth"
+	"github.com/relvo-labs/granary/internal/config/storageclass"
+	"github.com/relvo-labs/granary/internal/hash"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 )
@@ -774,6 +776,211 @@ func TestStorageClassExtractConsecutivePAX(t *testing.T) {
 					}
 				}
 			})
+		}
+	}})
+}
+
+// Every spelling of the storage-class input must authorize the class the entry
+// point stores, or be rejected. Extraction for PUT, multipart and Copy REPLACE
+// canonicalizes query names, while Copy COPY reads only the lower-case one.
+func TestStorageClassQueryKeyPolicyMatrix(t *testing.T) {
+	const rrs = "REDUCED_REDUNDANCY"
+	const invalid = http.StatusBadRequest
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		if _, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		user := newTaggingTestUser(t)
+		variants := []struct {
+			name, query string
+			header      []string
+			class       string
+			copyIgnores bool // Copy COPY does not read this query name
+			status      int
+		}{
+			{name: "none"},
+			{name: "header", header: []string{rrs}, class: rrs},
+			{name: "lower", query: "x-amz-storage-class=" + rrs, class: rrs},
+			{name: "canonical", query: "X-Amz-Storage-Class=" + rrs, class: rrs, copyIgnores: true},
+			{name: "upper", query: "X-AMZ-STORAGE-CLASS=" + rrs, class: rrs, copyIgnores: true},
+			{name: "mixed", query: "x-Amz-sToRaGe-cLaSs=" + rrs, class: rrs, copyIgnores: true},
+			{name: "encoded-lower", query: "%78-amz-storage%2Dclass=" + rrs, class: rrs},
+			{name: "upper-standard", query: "X-AMZ-STORAGE-CLASS=STANDARD", class: "STANDARD", copyIgnores: true},
+			{name: "duplicate-upper", query: "X-AMZ-STORAGE-CLASS=STANDARD&X-AMZ-STORAGE-CLASS=" + rrs, status: invalid},
+			{name: "duplicate-lower", query: "x-amz-storage-class=" + rrs + "&x-amz-storage-class=STANDARD", status: invalid},
+			{name: "case-aliases", query: "X-AMZ-STORAGE-CLASS=STANDARD&x-amz-storage-class=" + rrs, status: invalid},
+			{name: "case-aliases-reversed", query: "x-amz-storage-class=STANDARD&X-Amz-Storage-Class=" + rrs, status: invalid},
+			{name: "encoded-alias", query: "x-amz-storage-class=STANDARD&%58-AMZ-STORAGE-CLASS=" + rrs, status: invalid},
+			{name: "header-and-upper", query: "X-AMZ-STORAGE-CLASS=" + rrs, header: []string{"STANDARD"}, status: invalid},
+			{name: "empty-header-and-lower", query: "x-amz-storage-class=" + rrs, header: []string{""}, status: invalid},
+			{name: "upper-space", query: "X-AMZ-STORAGE-CLASS=%20" + rrs, status: invalid},
+			{name: "upper-comma", query: "X-AMZ-STORAGE-CLASS=STANDARD%2C" + rrs, status: invalid},
+		}
+		for _, pol := range storageClassPolicies {
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(pol.statements, bucket))
+			for _, api := range []string{"put", "multipart", "copy", "copy-replace"} {
+				for _, tc := range variants {
+					for _, identity := range []string{"iam", "presigned", "anonymous"} {
+						name := strings.Join([]string{pol.name, api, tc.name, identity}, "-")
+						t.Run(instance+"/"+name, func(t *testing.T) {
+							method, body, query := http.MethodPut, "data", tc.query
+							header := http.Header{}
+							if tc.header != nil {
+								header[http.CanonicalHeaderKey(xhttp.AmzStorageClass)] = tc.header
+							}
+							class := tc.class
+							switch api {
+							case "multipart":
+								method, body = http.MethodPost, ""
+								query = strings.TrimPrefix(query+"&uploads=", "&")
+							case "copy", "copy-replace":
+								body = ""
+								header.Set(xhttp.AmzCopySource, "/"+bucket+"/source")
+								if api == "copy-replace" {
+									header.Set(xhttp.AmzMetadataDirective, "REPLACE")
+								} else if tc.copyIgnores {
+									class = ""
+								}
+							}
+							target := "/" + bucket + "/" + name
+							if query != "" {
+								target += "?" + query
+							}
+							var rec *httptest.ResponseRecorder
+							switch identity {
+							case "iam":
+								rec = existingTagsTestRequest(t, router, method, target, body, header, user)
+							case "anonymous":
+								rec = existingTagsTestRequest(t, router, method, target, body, header, auth.AnonymousCredentials)
+							case "presigned":
+								req := mustNewRequest(method, target, int64(len(body)), strings.NewReader(body), t)
+								for key, values := range header {
+									req.Header[key] = values
+								}
+								req.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+								req = signer.PreSignV4(*req, user.AccessKey, user.SecretKey, "", globalSite.Region(), 600)
+								rec = httptest.NewRecorder()
+								router.ServeHTTP(rec, req)
+							}
+							want := http.StatusOK
+							switch {
+							case tc.status != 0:
+								want = tc.status
+							case !pol.allowed(class):
+								want = http.StatusForbidden
+							}
+							assertStorageClassResponse(t, rec, want)
+
+							uploads, err := obj.ListMultipartUploads(t.Context(), bucket, name, "", "", "", 10)
+							if err != nil {
+								t.Fatal(err)
+							}
+							info, err := obj.GetObjectInfo(t.Context(), bucket, name, ObjectOptions{})
+							if want != http.StatusOK || api == "multipart" {
+								if !isErrObjectNotFound(err) {
+									t.Errorf("unexpected object: %v", err)
+								}
+							}
+							if want != http.StatusOK {
+								if len(uploads.Uploads) != 0 {
+									t.Error("rejected request created a multipart upload")
+								}
+								return
+							}
+							if api != "multipart" {
+								if err != nil {
+									t.Fatal(err)
+								}
+								if info.StorageClass != storedStorageClass(class) {
+									t.Errorf("stored class %q, authorized %q", info.StorageClass, class)
+								}
+								return
+							}
+							if len(uploads.Uploads) != 1 {
+								t.Fatalf("got %d uploads, want 1", len(uploads.Uploads))
+							}
+							upload, err := obj.GetMultipartInfo(t.Context(), bucket, name, uploads.Uploads[0].UploadID, ObjectOptions{})
+							if err != nil {
+								t.Fatal(err)
+							}
+							if stored := storedStorageClass(upload.UserDefined[xhttp.AmzStorageClass]); stored != storedStorageClass(class) {
+								t.Errorf("upload class %q, authorized %q", stored, class)
+							}
+						})
+					}
+				}
+			}
+		}
+	}})
+}
+
+// An in-place copy that changes the class must rewrite the data with the parity
+// of the authorized class, whichever source supplied it. Otherwise only the
+// recorded name changes and the object keeps its old redundancy.
+func TestStorageClassInPlaceCopyAppliesAuthorizedClass(t *testing.T) {
+	const rrs = "REDUCED_REDUNDANCY"
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		saved := storageclass.Config{Standard: globalStorageClass.Standard, RRS: globalStorageClass.RRS}
+		globalStorageClass.Update(storageclass.Config{Standard: storageclass.StorageClass{Parity: 4}, RRS: storageclass.StorageClass{Parity: 2}})
+		defer globalStorageClass.Update(saved)
+
+		user := newTaggingTestUser(t)
+		put := func(key, class string) ObjectInfo {
+			t.Helper()
+			info, err := obj.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+				UserDefined: map[string]string{xhttp.AmzStorageClass: class},
+				// Copying an object without a checksum always rewrites it to add
+				// one, which would hide a copy that only updates metadata.
+				WantChecksum: hash.NewChecksumFromData(hash.ChecksumCRC32C, []byte("data")),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return info
+		}
+		parity := map[string]int{"STANDARD": put("parity-standard", "STANDARD").ParityBlocks, rrs: put("parity-rrs", rrs).ParityBlocks}
+		if instance != ErasureSDStr && parity["STANDARD"] == parity[rrs] {
+			t.Fatal("fixture classes have the same parity")
+		}
+
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::%s/*"}`, bucket))
+		for _, classes := range [][2]string{{"STANDARD", rrs}, {rrs, "STANDARD"}} {
+			from, to := classes[0], classes[1]
+			for _, tc := range []struct {
+				name, query string
+				header      bool
+				replaceOnly bool // Copy COPY does not read this query name
+			}{
+				{name: "header", header: true},
+				{name: "lower", query: "x-amz-storage-class=" + to},
+				{name: "canonical", query: "X-Amz-Storage-Class=" + to, replaceOnly: true},
+				{name: "upper", query: "X-AMZ-STORAGE-CLASS=" + to, replaceOnly: true},
+			} {
+				for _, directive := range []string{"COPY", "REPLACE"} {
+					if tc.replaceOnly && directive == "COPY" {
+						continue
+					}
+					t.Run(strings.Join([]string{instance, to, tc.name, directive}, "/"), func(t *testing.T) {
+						key := strings.Join([]string{"in-place", to, tc.name, directive}, "-")
+						put(key, from)
+						header := http.Header{}
+						header.Set(xhttp.AmzCopySource, "/"+bucket+"/"+key)
+						header.Set(xhttp.AmzMetadataDirective, directive)
+						if tc.header {
+							header.Set(xhttp.AmzStorageClass, to)
+						}
+						rec := existingTagsTestRequest(t, router, http.MethodPut, "/"+bucket+"/"+key+"?"+tc.query, "", header, user)
+						assertStorageClassResponse(t, rec, http.StatusOK)
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if info.StorageClass != to || info.ParityBlocks != parity[to] {
+							t.Errorf("class %q with parity %d, want %q with parity %d", info.StorageClass, info.ParityBlocks, to, parity[to])
+						}
+					})
+				}
+			}
 		}
 	}})
 }
