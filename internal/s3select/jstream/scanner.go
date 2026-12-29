@@ -17,15 +17,13 @@ type scanner struct {
 	pos       int64 // position in reader
 	ipos      int64 // internal buffer position
 	ifill     int64 // internal buffer fill
-	atEOF     bool  // the last next call reached the end
 	end       int64
 	buf       [chunk + 1]byte // internal buffer (with a lookback size of 1)
 	nbuf      [chunk]byte     // next internal buffer
 	fillReq   chan struct{}
 	fillReady chan int64
-	stop      chan struct{}
-	done      chan struct{}
 	readerErr error // underlying reader error, if any
+	panicErr  error // published with end when a read panics
 }
 
 func newScanner(r io.Reader) *scanner {
@@ -33,63 +31,43 @@ func newScanner(r io.Reader) *scanner {
 		end:       maxInt,
 		fillReq:   make(chan struct{}),
 		fillReady: make(chan int64),
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
 	}
 
-	go sr.fill(r)
-	sr.fillReq <- struct{}{}
-	return sr
-}
+	go func() {
+		var rpos int64 // total bytes read into buffer
 
-func (s *scanner) fill(r io.Reader) {
-	var rpos int64
-	defer close(s.done)
-	defer close(s.fillReady)
-	defer func() {
-		if recover() != nil {
-			s.readerErr = errors.New("panic while reading JSON input")
+		defer func() {
+			if recover() != nil {
+				sr.panicErr = errors.New("panic while reading JSON input")
+			}
+			atomic.StoreInt64(&sr.end, rpos)
+			close(sr.fillReady)
+		}()
+
+		for range sr.fillReq {
+		scan:
+			n, err := r.Read(sr.nbuf[:])
+
+			if n == 0 {
+				switch err {
+				case io.EOF: // reader is exhausted
+					return
+				case nil: // no data and no error, retry fill
+					goto scan
+				default: // unexpected reader error
+					sr.readerErr = err
+					return
+				}
+			}
+
+			rpos += int64(n)
+			sr.fillReady <- int64(n)
 		}
-		atomic.StoreInt64(&s.end, rpos)
 	}()
 
-	for {
-		select {
-		case <-s.stop:
-			return
-		case <-s.fillReq:
-		}
-		for {
-			n, err := r.Read(s.nbuf[:])
-			if err != nil && err != io.EOF {
-				s.readerErr = err
-			}
-			if n > 0 {
-				rpos += int64(n)
-				select {
-				case s.fillReady <- int64(n):
-				case <-s.stop:
-					return
-				}
-			} else if err == nil {
-				select {
-				case <-s.stop:
-					return
-				default:
-					continue
-				}
-			}
-			if err != nil {
-				return
-			}
-			break
-		}
-	}
-}
+	sr.fillReq <- struct{}{} // initial fill
 
-func (s *scanner) stopScan() {
-	close(s.stop)
-	<-s.done
+	return sr
 }
 
 // remaining returns the number of unread bytes
@@ -108,28 +86,21 @@ func (s *scanner) cur() byte { return s.buf[s.ipos] }
 // read next byte
 func (s *scanner) next() byte {
 	if s.pos >= atomic.LoadInt64(&s.end) {
-		s.atEOF = true
 		return nullByte
 	}
-	if s.ipos == s.ifill { // internal buffer is exhausted
-		n, ok := <-s.fillReady
-		if !ok {
-			s.atEOF = true
-			return nullByte
-		}
-		s.ifill = n
+	s.ipos++
 
-		s.buf[0] = s.buf[s.ipos]   // copy current last item to guarantee lookback
-		copy(s.buf[1:], s.nbuf[:]) // copy contents of pre-filled next buffer
-		s.ipos = 1                 // move to beginning of internal buffer
+	if s.ipos > s.ifill { // internal buffer is exhausted
+		s.ifill = <-s.fillReady
+
+		s.buf[0] = s.buf[len(s.buf)-1] // copy current last item to guarantee lookback
+		copy(s.buf[1:], s.nbuf[:])     // copy contents of pre-filled next buffer
+		s.ipos = 1                     // move to beginning of internal buffer
 
 		// request next fill to be prepared
-		select {
-		case s.fillReq <- struct{}{}:
-		case <-s.done:
+		if s.end == maxInt {
+			s.fillReq <- struct{}{}
 		}
-	} else {
-		s.ipos++
 	}
 
 	s.pos++
@@ -140,9 +111,6 @@ func (s *scanner) next() byte {
 // as we only guarantee a lookback buffer size of one, any subsequent calls to back()
 // before calling next() may panic
 func (s *scanner) back() {
-	if s.atEOF {
-		return // The end marker did not advance the scanner.
-	}
 	if s.ipos <= 0 {
 		panic("back buffer exhausted")
 	}

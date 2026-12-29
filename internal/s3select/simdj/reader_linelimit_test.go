@@ -203,3 +203,34 @@ func TestSIMDReaderPanic(t *testing.T) {
 		}
 	})
 }
+
+type closeBlockedInput struct {
+	started chan struct{}
+	closed  chan struct{}
+}
+
+func (r closeBlockedInput) Read([]byte) (int, error) {
+	close(r.started)
+	<-r.closed
+	return 0, io.EOF
+}
+
+func (r closeBlockedInput) Close() error {
+	close(r.closed)
+	return nil
+}
+
+func TestSIMDReaderCloseUnblocksRead(t *testing.T) {
+	requireSIMD(t)
+	synctest.Test(t, func(t *testing.T) {
+		input := closeBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+		r := NewReader(input, linesArgs())
+		<-input.started
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Read(nil); err != io.EOF {
+			t.Fatalf("Read after Close: %v", err)
+		}
+	})
+}

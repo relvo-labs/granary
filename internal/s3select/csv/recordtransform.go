@@ -20,6 +20,7 @@ package csv
 import (
 	"bytes"
 	"io"
+	"unicode/utf8"
 )
 
 // recordTransform normalizes the full delimiter byte sequence to a newline.
@@ -33,7 +34,7 @@ type recordTransform struct {
 
 	// matched bytes are a prefix of recordDelimiter. If the match fails,
 	// literal contains the bytes to emit before consuming any more input.
-	fallback []int
+	fallback [maxRecordDelimiterRunes * utf8.UTFMax]int
 	matched  int
 	literal  []byte
 }
@@ -126,8 +127,7 @@ func (rr *recordTransform) Read(p []byte) (int, error) {
 
 // delimiterFallback gives the longest proper prefix of the delimiter that is
 // also a suffix of each scanned prefix. This keeps overlapping matches linear.
-func delimiterFallback(delimiter []byte) []int {
-	fallback := make([]int, len(delimiter))
+func delimiterFallback(delimiter []byte) (fallback [maxRecordDelimiterRunes * utf8.UTFMax]int) {
 	for i := 1; i < len(delimiter); i++ {
 		keep := fallback[i-1]
 		for keep > 0 && delimiter[keep] != delimiter[i] {

@@ -263,9 +263,7 @@ func (r *PReader) parse(in *queueItem) {
 	//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
 	r.bufferPool.Put(in.input)
 	in.input = nil
-	if err := d.Err(); err != nil {
-		in.err = err
-	}
+	in.err = d.Err()
 	in.dst <- all
 }
 

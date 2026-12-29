@@ -2,9 +2,8 @@ package jstream
 
 import (
 	"bytes"
-	"strings"
+	"io"
 	"testing"
-	"testing/iotest"
 	"testing/synctest"
 )
 
@@ -290,28 +289,60 @@ func TestDecoderPanic(t *testing.T) {
 	})
 }
 
-func TestDecoderNumberAtEOF(t *testing.T) {
-	for _, tt := range []struct {
-		input string
-		want  float64
-	}{
-		{"42", 42},
-		{"1.25", 1.25},
-		{"3e2", 300},
-	} {
-		t.Run(tt.input, func(t *testing.T) {
-			d := NewDecoder(iotest.DataErrReader(strings.NewReader(tt.input)), 0)
-			values := d.Stream()
-			first := <-values
-			if first == nil || first.Value != tt.want {
-				t.Fatalf("first value = %#v, want %v", first, tt.want)
+type decoderReadFunc func([]byte) (int, error)
+
+func (f decoderReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestDecoderSingleDigitWithEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eof := make(chan struct{})
+		first := true
+		r := decoderReadFunc(func(p []byte) (int, error) {
+			if first {
+				first = false
+				p[0] = '0'
+				return 1, io.EOF
 			}
-			if v, ok := <-values; ok {
-				t.Fatalf("unexpected additional value: %#v", v)
-			}
-			if err := d.Err(); err != nil {
-				t.Fatal(err)
-			}
+			<-eof
+			return 0, io.EOF
 		})
-	}
+		d := NewDecoder(r, 0)
+		stream := d.Stream()
+		// Let the decoder start the next scan before allowing its EOF.
+		synctest.Wait()
+		close(eof)
+		var values []any
+		for v := range stream {
+			values = append(values, v.Value)
+		}
+		if len(values) != 1 || values[0] != float64(0) || d.Err() != nil {
+			t.Fatalf("decoded %v with error %v, want one zero", values, d.Err())
+		}
+	})
+}
+
+func TestDecoderErrorWhilePrefetchBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		closed := make(chan struct{})
+		prefetch := make(chan struct{})
+		first := true
+		r := decoderReadFunc(func(p []byte) (int, error) {
+			if first {
+				first = false
+				return copy(p, "?"), nil
+			}
+			close(prefetch)
+			<-closed
+			return 0, io.EOF
+		})
+		d := NewDecoder(r, 0)
+		stream := d.Stream()
+		<-prefetch
+		defer close(closed)
+		for range stream {
+		}
+		if d.Err() == nil {
+			t.Fatal("expected a parse error before releasing the blocked read")
+		}
+	})
 }

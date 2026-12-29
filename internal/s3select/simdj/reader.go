@@ -37,9 +37,9 @@ type Reader struct {
 	decoded chan simdjson.Object
 
 	// err will only be returned after decoded has been closed.
-	err         *error
-	readCloser  io.ReadCloser
-	streamInput *safeCloser
+	err          *error
+	readCloser   io.ReadCloser
+	onReaderExit func()
 
 	exitReader chan struct{}
 	readerWg   sync.WaitGroup
@@ -68,11 +68,16 @@ func (r *Reader) Read(dst sql.Record) (sql.Record, error) {
 
 // Close - closes underlying reader.
 func (r *Reader) Close() error {
+	// Close the input.
+	// Potentially racy if the stream decoder is still reading.
+	if r.readCloser != nil {
+		r.readCloser.Close()
+	}
 	if r.exitReader != nil {
 		close(r.exitReader)
-		r.streamInput.Close()
 		r.readerWg.Wait()
 		r.exitReader = nil
+		r.input = nil
 	}
 	return nil
 }
@@ -83,31 +88,18 @@ func (r *Reader) Close() error {
 // When this function returns r.readerWg will be decremented and r.decoded will be closed.
 // On errors, r.err will be set. This should only be accessed after r.decoded has been closed.
 func (r *Reader) startReader() {
-	defer r.readerWg.Done()
-	defer close(r.decoded)
+	defer r.onReaderExit()
 	defer func() {
 		if recover() != nil {
 			err := errors.New("panic while decoding SIMD JSON input")
 			r.err = &err
 		}
 	}()
-	defer func() {
-		r.streamInput.Close()
-		// Drain queued results and wait for the library's last read before
-		// closing the underlying input.
-		for range r.input {
-		}
-		r.readCloser.Close()
-	}()
 	var tmpObj simdjson.Object
 	for {
 		var in simdjson.Stream
 		select {
-		case result, ok := <-r.input:
-			if !ok {
-				return
-			}
-			in = result
+		case in = <-r.input:
 		case <-r.exitReader:
 			return
 		}
@@ -173,17 +165,26 @@ func (r *Reader) startReader() {
 // NewReader - creates new JSON reader using readCloser.
 func NewReader(readCloser io.ReadCloser, args *json.ReaderArgs) *Reader {
 	r := Reader{
-		args:        args,
-		readCloser:  readCloser,
-		streamInput: &safeCloser{r: readCloser},
-		decoded:     make(chan simdjson.Object, 1000),
-		input:       make(chan simdjson.Stream, 2),
-		exitReader:  make(chan struct{}),
+		args:       args,
+		readCloser: &safeCloser{r: io.Reader(readCloser)},
+		decoded:    make(chan simdjson.Object, 1000),
+		input:      make(chan simdjson.Stream, 2),
+		exitReader: make(chan struct{}),
 	}
+	r.onReaderExit = func() {
+		close(r.decoded)
+		readCloser.Close()
+		for range r.input {
+			// Read until EOF trickles through.
+			// Otherwise, we risk the decoder hanging.
+		}
+		r.readerWg.Done()
+	}
+
 	// We cannot reuse as we are sending parsed objects elsewhere.
 	// ParseNDStream reads a block and then calls bufio.Reader.ReadBytes('\n')
 	// without any bound, so limit the line length before handing it the input.
-	simdjson.ParseNDStream(newLineLimitReader(r.streamInput, maxLineSize), r.input, nil)
+	simdjson.ParseNDStream(newLineLimitReader(readCloser, maxLineSize), r.input, nil)
 	r.readerWg.Add(1)
 	go r.startReader()
 	return &r

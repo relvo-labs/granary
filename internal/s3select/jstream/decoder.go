@@ -153,13 +153,8 @@ func (d *Decoder) decode() {
 	defer func() {
 		if recover() != nil {
 			d.err = errors.New("panic while decoding JSON input")
-		}
-		d.stopScan()
-		if parseErr, ok := d.err.(DecoderError); ok {
-			parseErr.readerErr = d.readerErr
-			d.err = parseErr
-		} else if d.err == nil {
-			d.err = d.readerErr
+		} else if atomic.LoadInt64(&d.end) != maxInt && d.panicErr != nil {
+			d.err = d.panicErr
 		}
 	}()
 	d.skipSpaces()
@@ -395,6 +390,9 @@ func (d *Decoder) number() (float64, error) {
 		d.scratch.add(c)
 
 		for {
+			if d.remaining() == 0 {
+				return 0, d.mkError(ErrUnexpectedEOF)
+			}
 			if c = d.next(); c < '0' || c > '9' {
 				break
 			}
@@ -680,5 +678,6 @@ func (d *Decoder) mkError(err DecoderError, context ...string) error {
 	err.atChar = d.cur()
 	err.pos[0] = d.lineNo + 1
 	err.pos[1] = int(d.pos - d.lineStart)
+	err.readerErr = d.readerErr
 	return err
 }

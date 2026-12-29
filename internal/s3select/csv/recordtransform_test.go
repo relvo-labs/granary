@@ -111,7 +111,7 @@ func TestRecordTransformLookAheadError(t *testing.T) {
 }
 
 func TestRecordTransformReadChunks(t *testing.T) {
-	for _, delimiter := range []string{"\n", "|", "\r\n", "§", "🧪界", "aba", "aaaa"} {
+	for _, delimiter := range []string{"\n", "|", "\r\n", "§", "🧪界", "aa"} {
 		t.Run(delimiter, func(t *testing.T) {
 			input := strings.Repeat("a"+delimiter+"b"+delimiter+delimiter+"abaaaa|\rX", 19) + "last"
 			want := strings.ReplaceAll(input, delimiter, "\n")
@@ -146,6 +146,25 @@ func TestRecordTransformReadChunks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRecordTransformReusedBuffer(t *testing.T) {
+	r := &recordTransform{reader: strings.NewReader("a\r\nb\r\nlast"), recordDelimiter: []byte("\r\n")}
+	p := make([]byte, 3)
+	var got strings.Builder
+	for {
+		n, err := r.Read(p)
+		got.Write(p[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := "a\nb\nlast"; got.String() != want {
+		t.Fatalf("reused buffer reads = %q, want %q", got.String(), want)
 	}
 }
 

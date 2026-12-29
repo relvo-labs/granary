@@ -2015,30 +2015,54 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 	}
 }
 
-type panicOnceResponseWriter struct {
+type panicResponseWriter struct {
 	*httptest.ResponseRecorder
-	panicked bool
+	partial bool
+	writes  int
+	flushes int
 }
 
-func (w *panicOnceResponseWriter) Write(p []byte) (int, error) {
-	if !w.panicked {
-		w.panicked = true
-		panic("synthetic response failure")
+func (w *panicResponseWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.partial && w.writes == 1 {
+		w.ResponseRecorder.Write(p[:3])
+		panic("synthetic partial write failure")
 	}
 	return w.ResponseRecorder.Write(p)
 }
 
+func (w *panicResponseWriter) Flush() {
+	w.flushes++
+	if !w.partial && w.flushes == 1 {
+		panic("synthetic flush failure")
+	}
+	w.ResponseRecorder.Flush()
+}
+
 func TestMessageWriterPanic(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		response := &panicOnceResponseWriter{ResponseRecorder: httptest.NewRecorder()}
-		writer := newMessageWriter(response, nil)
-		err := writer.Finish(0, 0)
-		if err == nil || err.Error() != "panic while writing S3 Select response" {
-			t.Fatalf("Finish() = %v, want a response error", err)
-		}
-		want := newErrorMessage([]byte("InternalError"), []byte(err.Error()))
-		if !bytes.Equal(response.Body.Bytes(), want) {
-			t.Fatalf("expected the terminal error event, got %q", response.Body.Bytes())
-		}
-	})
+	stats := newStatsMessage(0, 0, 0)
+	for _, tt := range []struct {
+		name    string
+		partial bool
+		want    []byte
+		flushes int
+	}{
+		{"partial-write", true, stats[:3], 0},
+		{"flush", false, stats, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				response := &panicResponseWriter{ResponseRecorder: httptest.NewRecorder(), partial: tt.partial}
+				writer := newMessageWriter(response, nil)
+				// Finish retains the same return flow once the worker signals done.
+				if err := writer.Finish(0, 0); err != nil {
+					t.Fatal(err)
+				}
+				if response.writes != 1 || response.flushes != tt.flushes || !bytes.Equal(response.Body.Bytes(), tt.want) {
+					t.Fatalf("writes=%d flushes=%d body=%q, want one write, %d flushes, body=%q",
+						response.writes, response.flushes, response.Body.Bytes(), tt.flushes, tt.want)
+				}
+			})
+		})
+	}
 }
