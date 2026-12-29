@@ -20,6 +20,8 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -56,27 +58,27 @@ func fieldClasses(returned, redacted, endpoint string) map[string]fieldClass {
 	return classes
 }
 
-// walkFields visits every exported field reachable from v that is not itself
-// a structure, pointer or slice, whatever its type. With fill set, it first
+// walkFields visits every exported field reachable from v that has no further
+// exported fields to look at, whatever its type. With fill set, it first
 // allocates pointers and slices, so that nothing stays hidden behind them.
 func walkFields(v reflect.Value, path string, fill bool, visit func(path string, v reflect.Value)) {
-	switch {
-	case v.Kind() == reflect.Struct && v.Type() != reflect.TypeFor[time.Time]():
-		for i := range v.NumField() {
-			// Exported fields of an unexported embedded structure are
-			// marshaled as well.
-			if f := v.Type().Field(i); f.IsExported() || f.Anonymous {
-				walkFields(v.Field(i), strings.TrimPrefix(path+"."+f.Name, "."), fill, visit)
-			}
+	if isOpaque(v.Type()) || fill && !v.CanSet() {
+		visit(path, v)
+		return
+	}
+	switch v.Kind() {
+	case reflect.Struct:
+		for _, f := range marshaledFields(v.Type()) {
+			walkFields(v.FieldByIndex(f.Index), strings.TrimPrefix(path+"."+f.Name, "."), fill, visit)
 		}
-	case v.Kind() == reflect.Pointer:
+	case reflect.Pointer:
 		if fill {
 			v.Set(reflect.New(v.Type().Elem()))
 		}
 		if !v.IsNil() {
 			walkFields(v.Elem(), path, fill, visit)
 		}
-	case v.Kind() == reflect.Slice:
+	case reflect.Slice:
 		if fill {
 			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
 		}
@@ -86,6 +88,32 @@ func walkFields(v reflect.Value, path string, fill bool, visit func(path string,
 	default:
 		visit(path, v)
 	}
+}
+
+// marshaledFields returns the exported fields of a structure, and embedded
+// ones, since exported fields of an unexported embedded structure are
+// marshaled as well.
+func marshaledFields(typ reflect.Type) (fields []reflect.StructField) {
+	for i := range typ.NumField() {
+		if f := typ.Field(i); f.IsExported() || f.Anonymous {
+			fields = append(fields, f)
+		}
+	}
+	return fields
+}
+
+// isOpaque reports whether the exported fields of typ do not tell what is
+// returned for it, because it has none or marshals itself.
+func isOpaque(typ reflect.Type) bool {
+	for _, method := range []string{"MarshalYAML", "MarshalJSON", "MarshalXML", "MarshalText"} {
+		if _, ok := reflect.PointerTo(typ).MethodByName(method); ok {
+			return true
+		}
+		if _, ok := typ.MethodByName(method); ok {
+			return true
+		}
+	}
+	return typ.Kind() == reflect.Struct && len(marshaledFields(typ)) == 0
 }
 
 // fillFields sets all fields of the structure v to distinct non-zero values
@@ -98,6 +126,9 @@ func fillFields(v reflect.Value, classes map[string]fieldClass, endpoint string)
 		switch {
 		case classes[path] == 0:
 			problems = append(problems, fmt.Sprintf("%s (%s) is not classified: decide whether an admin API may return it", path, v.Type()))
+			return
+		case !v.CanSet():
+			problems = append(problems, fmt.Sprintf("%s (%s) cannot be set", path, v.Type()))
 			return
 		case classes[path] == fieldEndpoint && v.Kind() == reflect.String:
 			v.SetString(endpoint)
@@ -123,6 +154,27 @@ func fillFields(v reflect.Value, classes map[string]fieldClass, endpoint string)
 	return values, problems
 }
 
+// Types whose content is not visible as exported fields.
+type (
+	opaqueState struct{ secret string }
+	opaqueYAML  struct{ secret string }
+	opaqueJSON  struct{ Public string }
+	opaqueXML   struct{ Public string }
+	opaqueText  []string
+)
+
+func (o opaqueState) String() string { return o.secret }
+
+func (o opaqueYAML) MarshalYAML() (any, error) { return o.secret, nil }
+
+func (o *opaqueJSON) MarshalJSON() ([]byte, error) { return json.Marshal("secret " + o.Public) }
+
+func (o opaqueXML) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	return e.EncodeElement("secret "+o.Public, start)
+}
+
+func (o opaqueText) MarshalText() ([]byte, error) { return []byte(strings.Join(o, "")), nil }
+
 // The structure tests below rely on fillFields to notice any new field.
 func TestFillFieldsReportsUnclassified(t *testing.T) {
 	type embedded struct{ Promoted string }
@@ -139,6 +191,11 @@ func TestFillFieldsReportsUnclassified(t *testing.T) {
 		Raw           []byte
 		Headers       map[string]string
 		Any           any
+		State         opaqueState
+		YAML          opaqueYAML
+		JSON          []*opaqueJSON
+		XML           *opaqueXML
+		Text          opaqueText
 		unexported    string
 	}
 	v.unexported = "not marshaled"
@@ -149,7 +206,7 @@ func TestFillFieldsReportsUnclassified(t *testing.T) {
 		got = append(got, path)
 	}
 	slices.Sort(got)
-	want := strings.Fields("Any Count Enabled Expires Headers Names[] Nested.List[].Value Raw[] Removed SessionCookie embedded.Promoted")
+	want := strings.Fields("Any Count Enabled Expires Headers JSON[] Names[] Nested.List[].Value Raw[] Removed SessionCookie State Text XML YAML embedded.Promoted")
 	if !slices.Equal(got, want) {
 		t.Errorf("reported %q, want %q", got, want)
 	}
@@ -224,7 +281,7 @@ func TestBatchJobRedactSensitiveAllFields(t *testing.T) {
 		case fieldEndpoint:
 			want = "https://" + redactedText + "@h.example.com/hook?a=b"
 		}
-		if got := v.Interface(); got != want {
+		if got := v.Interface(); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s = %v, want %v", path, got, want)
 		}
 	})
@@ -246,6 +303,14 @@ var endpointTests = []struct{ endpoint, want string }{
 	{"h.example.com:9000/user@example.com", "h.example.com:9000/user@example.com"},
 	{"h.example.com:9000//a@b", "h.example.com:9000//a@b"},
 	{"h.example.com//a@b", "h.example.com//a@b"},
+	// A host that is named like a scheme.
+	{"http://http:/hooks/user@example.com", "http://http:/hooks/user@example.com"},
+	{"http://http:/user@example.com", "http://http:/user@example.com"},
+	{"http://https:?to=a@b", "http://https:?to=a@b"},
+	{"https://HTTPS:8443/a@b", "https://HTTPS:8443/a@b"},
+	{"http:9000/a@b", "http:9000/a@b"},
+	{"http:/hooks/user@example.com", "http:/hooks/user@example.com"},
+	{"http://http://h.example.com/a@b", "http://http://h.example.com/a@b"},
 	{"h.example.com:9000?to=a:b@example.com", "h.example.com:9000?to=a:b@example.com"},
 	{"h.example.com:9000#a@b", "h.example.com:9000#a@b"},
 	{"https://h.example.com/a%40b", "https://h.example.com/a%40b"},
@@ -283,9 +348,10 @@ var endpointTests = []struct{ endpoint, want string }{
 	{"https://user:FAKE%zzpassword@h.example.com", redactedText},
 	{"https://user:FAKE pass\\word@h.example.com", redactedText},
 	{"https://user:FAKE-password%40h.example.com", redactedText},
-	{"https:/FAKE-token:x@h.example.com", redactedText},
-	{"https:///FAKE-token:x@h.example.com", redactedText},
-	{"http://https://FAKE-token:x@h.example.com", redactedText},
+	{"https:/FAKE-token:x@h.example.com", "https:/" + redactedText + "@h.example.com"},
+	{"https:///FAKE-token:x@h.example.com", "https:///" + redactedText + "@h.example.com"},
+	{"http://https://FAKE-token:x@h.example.com", "http://https://" + redactedText + "@h.example.com"},
+	{"http://HTTP:FAKE-token:x@h.example.com", "http://" + redactedText + "@h.example.com"},
 }
 
 // batchJobEndpoints returns a job of each type, by ID, with all endpoints set.

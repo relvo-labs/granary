@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -247,7 +248,7 @@ func TestBucketTargetResponseFields(t *testing.T) {
 			case fieldEndpoint:
 				want = redactedText + "@h.example.com:9000"
 			}
-			if got := v.Interface(); got != want {
+			if got := v.Interface(); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s: %s = %v, want %v", name, path, got, want)
 			}
 		})
@@ -296,6 +297,61 @@ func TestBucketTargetResponseFields(t *testing.T) {
 
 func first[A, B any](a A, _ B) A { return a }
 
+// fakeRemote is a minimal replication target that can be made to fail.
+type fakeRemote struct {
+	*httptest.Server
+	fail atomic.Pointer[http.HandlerFunc] // handles all requests if set
+}
+
+func newFakeRemote(t *testing.T) *fakeRemote {
+	t.Helper()
+	remote := &fakeRemote{}
+	remote.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail := remote.fail.Load(); fail != nil {
+			(*fail)(w, r)
+			return
+		}
+		serveFakeRemote(w, r)
+	}))
+	t.Cleanup(remote.Close)
+	return remote
+}
+
+func serveFakeRemote(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Query().Has("location"):
+		io.WriteString(w, "<LocationConstraint></LocationConstraint>")
+	case r.URL.Query().Has("versioning"):
+		io.WriteString(w, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+	}
+}
+
+func (f *fakeRemote) host() string {
+	return strings.TrimPrefix(f.URL, "http://")
+}
+
+// setRemoteTarget sends a set-remote-target request.
+func setRemoteTarget(t *testing.T, bed *adminErasureTestBed, query string, target madmin.BucketTarget) *httptest.ResponseRecorder {
+	t.Helper()
+	data, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err = madmin.EncryptData(globalActiveCred.SecretKey, data); err != nil {
+		t.Fatal(err)
+	}
+	return adminTestRequest(t, bed, http.MethodPut, "/set-remote-target", query, data)
+}
+
+func fakeRemoteTarget(endpoint string) madmin.BucketTarget {
+	return madmin.BucketTarget{
+		Endpoint:     endpoint,
+		TargetBucket: "remote-bucket",
+		Type:         madmin.ReplicationService,
+		Credentials:  &madmin.Credentials{AccessKey: "fake-target-access", SecretKey: "FAKE-target-secret"},
+	}
+}
+
 // A target whose endpoint contains credentials is accepted, keeps working
 // after its configuration was returned, and is never returned unredacted, not
 // even by a failing update.
@@ -308,86 +364,206 @@ func TestRemoteTargetEndpointCredentials(t *testing.T) {
 	}
 	defer bed.TearDown()
 
-	const bucket = "export-bucket"
+	closeConnection := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	for i, userinfo := range []string{
+		"FAKE-token:FAKE-password",
+		"FAKE-token",
+		":FAKE-password",
+		// Go decodes the user name when it quotes a URL in an error.
+		"FAKE1%2FFAKE2:FAKE3%2FFAKE4",
+		"FAKE1%3FFAKE2:FAKE3%3FFAKE4",
+		"FAKE1%23FAKE2:FAKE3%23FAKE4",
+		"FAKE1%40FAKE2:FAKE3%40FAKE4",
+		"FAKE1%20FAKE2:FAKE3%20FAKE4",
+		"FAKE1%22FAKE2:FAKE3%22FAKE4",
+		"FAKE1%2F%3F%23%40%20%22%0A%5CFAKE2:x",
+	} {
+		t.Run(userinfo, func(t *testing.T) {
+			bucket := fmt.Sprintf("source-bucket-%d", i)
+			if err := bed.objLayer.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+				t.Fatal(err)
+			}
+			remote := newFakeRemote(t)
+			target := fakeRemoteTarget(userinfo + "@" + remote.host())
+			set := setRemoteTarget(t, bed, "bucket="+bucket, target)
+			if set.Code != http.StatusOK {
+				t.Fatalf("set target: HTTP %d: %s", set.Code, set.Body)
+			}
+			if err := json.Unmarshal(set.Body.Bytes(), &target.Arn); err != nil {
+				t.Fatal(err)
+			}
+			list := adminTestRequest(t, bed, http.MethodGet, "/list-remote-targets", "bucket="+bucket+"&type=replication", nil)
+			export := adminTestRequest(t, bed, http.MethodGet, "/export-bucket-metadata", "bucket="+bucket, nil)
+
+			// The caller does not send, and may not know, the stored endpoint.
+			remote.fail.Store(&closeConnection)
+			update := setRemoteTarget(t, bed, "bucket="+bucket+"&update=true&sync=true", madmin.BucketTarget{Arn: target.Arn, Type: target.Type})
+			remote.fail.Store(nil)
+			checkRemoteConnectionError(t, update, "Remote service endpoint offline, target bucket: remote-bucket or remote service credentials: "+
+				"fake-target-access invalid \n\t"+redactedText+"@"+remote.host()+": connection failed")
+
+			for name, body := range map[string]string{
+				"set target":    set.Body.String(),
+				"list targets":  list.Body.String(),
+				"export":        string(exportedTargets(t, export.Body.Bytes(), bucket)),
+				"failed update": update.Body.String(),
+			} {
+				if strings.Contains(body, "FAKE") {
+					t.Errorf("%s contains credentials: %s", name, body)
+				}
+			}
+
+			disk, err := loadBucketMetadata(ctx, bed.objLayer, bucket)
+			if err != nil || len(disk.bucketTargetConfig.Targets) != 1 {
+				t.Fatalf("stored targets %v, err %v", disk.bucketTargetConfig, err)
+			}
+			for name, got := range map[string]madmin.BucketTarget{
+				"stored":      disk.bucketTargetConfig.Targets[0],
+				"replication": globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn),
+			} {
+				if got.Endpoint != target.Endpoint || got.Credentials == nil || got.Credentials.SecretKey != "FAKE-target-secret" {
+					t.Errorf("%s target changed", name)
+				}
+			}
+			client := globalBucketTargetSys.GetRemoteTargetClient(bucket, target.Arn)
+			if client == nil {
+				t.Fatal("no replication client")
+			}
+			if ok, err := client.BucketExists(ctx, target.TargetBucket); err != nil || !ok {
+				t.Errorf("replication client no longer works: %v", err)
+			}
+		})
+	}
+}
+
+// checkRemoteConnectionError requires the complete error response for a failed
+// connection to a remote target.
+func checkRemoteConnectionError(t *testing.T, rec *httptest.ResponseRecorder, detail string) {
+	t.Helper()
+	var got APIErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "XMinioAdminReplicationRemoteConnectionError"; rec.Code != http.StatusServiceUnavailable || got.Code != want {
+		t.Errorf("HTTP %d %s, want 503 %s", rec.Code, got.Code, want)
+	}
+	if want := "Remote service connection error (" + detail + ")"; got.Message != want {
+		t.Errorf("message %q, want %q", got.Message, want)
+	}
+}
+
+// Errors from setting a target name the kind of failure, but never quote the
+// original error, except for texts that Granary itself defines.
+func TestSetRemoteTargetErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bed, err := prepareAdminErasureTestBed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+
+	const bucket, unversioned = "source-bucket", "unversioned-bucket"
 	if err := bed.objLayer.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	var unhealthy atomic.Bool
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case unhealthy.Load():
-			panic(http.ErrAbortHandler) // close the connection
-		case r.URL.Query().Has("location"):
-			io.WriteString(w, "<LocationConstraint></LocationConstraint>")
-		case r.URL.Query().Has("versioning"):
-			io.WriteString(w, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
-		}
-	}))
-	defer remote.Close()
-
-	endpoint := "FAKE-token:FAKE-password@" + strings.TrimPrefix(remote.URL, "http://")
-	set := func(query string, target madmin.BucketTarget) *httptest.ResponseRecorder {
-		t.Helper()
-		data, err := json.Marshal(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if data, err = madmin.EncryptData(globalActiveCred.SecretKey, data); err != nil {
-			t.Fatal(err)
-		}
-		return adminTestRequest(t, bed, http.MethodPut, "/set-remote-target", "bucket="+bucket+query, data)
-	}
-	target := madmin.BucketTarget{
-		Endpoint:     endpoint,
-		TargetBucket: "remote-bucket",
-		Type:         madmin.ReplicationService,
-		Credentials:  &madmin.Credentials{AccessKey: "fake-target-access", SecretKey: "FAKE-target-secret"},
-	}
-	rec := set("", target)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("set target: HTTP %d: %s", rec.Code, rec.Body)
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &target.Arn); err != nil {
+	if err := bed.objLayer.MakeBucket(ctx, unversioned, MakeBucketOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	const offline = "Remote service endpoint offline, target bucket: remote-bucket or remote service credentials: fake-target-access invalid \n\t"
+	remote := newFakeRemote(t)
+	endpoint := "FAKE%2Ftoken:FAKE-password@" + remote.host()
+	redacted := redactedText + "@" + remote.host()
 
-	list := adminTestRequest(t, bed, http.MethodGet, "/list-remote-targets", "bucket="+bucket+"&type=replication", nil)
-	export := adminTestRequest(t, bed, http.MethodGet, "/export-bucket-metadata", "bucket="+bucket, nil)
-	unhealthy.Store(true)
-	// The caller does not send, and may not know, the stored endpoint.
-	update := set("&update=true&sync=true", madmin.BucketTarget{Arn: target.Arn, Type: target.Type})
-	unhealthy.Store(false)
-	if update.Code == http.StatusOK || !strings.Contains(update.Body.String(), strings.TrimPrefix(remote.URL, "http://")) {
-		t.Errorf("update of unhealthy target: HTTP %d: %s", update.Code, update.Body)
-	}
-	for name, body := range map[string]string{
-		"set target":    rec.Body.String(),
-		"list targets":  list.Body.String(),
-		"export":        string(exportedTargets(t, export.Body.Bytes(), bucket)),
-		"failed update": update.Body.String(),
-	} {
-		if strings.Contains(body, "FAKE") {
-			t.Errorf("%s contains credentials: %s", name, body)
+	// status answers requests selected by match with an S3 error.
+	status := func(match func(r *http.Request) bool, status int, code string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !match(r) {
+				serveFakeRemote(w, r)
+				return
+			}
+			w.WriteHeader(status)
+			if r.Method != http.MethodHead {
+				fmt.Fprintf(w, "<Error><Code>%s</Code><Message>FAKE remote message</Message></Error>", code)
+			}
 		}
 	}
+	location := func(r *http.Request) bool { return r.URL.Query().Has("location") }
+	versioning := func(r *http.Request) bool { return r.URL.Query().Has("versioning") }
+	head := func(r *http.Request) bool { return r.Method == http.MethodHead }
+	health := func(r *http.Request) bool { return strings.HasPrefix(r.URL.Path, "/minio/health/") }
 
-	disk, err := loadBucketMetadata(ctx, bed.objLayer, bucket)
-	if err != nil || len(disk.bucketTargetConfig.Targets) != 1 {
-		t.Fatalf("stored targets %v, err %v", disk.bucketTargetConfig, err)
-	}
-	for name, got := range map[string]madmin.BucketTarget{
-		"stored":      disk.bucketTargetConfig.Targets[0],
-		"replication": globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn),
+	for _, tc := range []struct {
+		name   string
+		fail   http.HandlerFunc
+		detail string
+	}{
+		{"access denied", status(head, http.StatusForbidden, ""), offline + redacted + ": AccessDenied (HTTP 403)"},
+		{"bad key", status(versioning, http.StatusForbidden, "InvalidAccessKeyId"), offline + redacted + ": InvalidAccessKeyId (HTTP 403)"},
+		{"unknown code", status(versioning, http.StatusBadRequest, "FAKE"), offline + redacted + ": HTTP 400"},
+		{"region lookup", status(location, http.StatusForbidden, "SignatureDoesNotMatch"), offline + redacted + ": SignatureDoesNotMatch (HTTP 403)"},
+		{"health check closed", func(w http.ResponseWriter, r *http.Request) {
+			if health(r) {
+				panic(http.ErrAbortHandler)
+			}
+			serveFakeRemote(w, r)
+		}, offline + redacted + ": connection failed"},
+		// This description never contained the endpoint, and is kept.
+		{"unhealthy", status(health, http.StatusServiceUnavailable, ""), "Remote service endpoint  not available\n\tHealth check timed out after 3 seconds"},
 	} {
-		if got.Endpoint != endpoint || got.Credentials == nil || got.Credentials.SecretKey != "FAKE-target-secret" {
-			t.Errorf("%s target changed", name)
+		t.Run(tc.name, func(t *testing.T) {
+			remote.fail.Store(&tc.fail)
+			defer remote.fail.Store(nil)
+			rec := setRemoteTarget(t, bed, "bucket="+bucket, fakeRemoteTarget(endpoint))
+			checkRemoteConnectionError(t, rec, tc.detail)
+			if strings.Contains(rec.Body.String(), "FAKE") {
+				t.Errorf("response quotes the original error: %s", rec.Body)
+			}
+		})
+	}
+	t.Run("refused", func(t *testing.T) {
+		closed := httptest.NewServer(nil)
+		closed.Close()
+		host := strings.TrimPrefix(closed.URL, "http://")
+		rec := setRemoteTarget(t, bed, "bucket="+bucket, fakeRemoteTarget("FAKE%2Ftoken@"+host))
+		checkRemoteConnectionError(t, rec, offline+redactedText+"@"+host+": connection refused")
+	})
+
+	// All other errors have fixed descriptions, which must not change.
+	notVersioned := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if versioning(r) {
+			io.WriteString(w, "<VersioningConfiguration></VersioningConfiguration>")
+			return
 		}
-	}
-	client := globalBucketTargetSys.GetRemoteTargetClient(bucket, target.Arn)
-	if client == nil {
-		t.Fatal("no replication client")
-	}
-	if ok, err := client.BucketExists(ctx, target.TargetBucket); err != nil || !ok {
-		t.Errorf("replication client no longer works: %v", err)
+		serveFakeRemote(w, r)
+	})
+	noBucket := status(func(r *http.Request) bool { return head(r) || location(r) }, http.StatusNotFound, "NoSuchBucket")
+	target := fakeRemoteTarget(endpoint)
+	for _, tc := range []struct {
+		name, bucket string
+		target       madmin.BucketTarget
+		fail         http.HandlerFunc
+		code         APIErrorCode
+	}{
+		{"invalid endpoint", bucket, fakeRemoteTarget("FAKE%2Ftoken@h.example.com/path"), nil, ErrRemoteTargetNotFoundError},
+		{"no remote bucket", bucket, target, noBucket, ErrRemoteTargetNotFoundError},
+		{"remote not versioned", bucket, target, notVersioned, ErrRemoteTargetNotVersionedError},
+		{"source not versioned", unversioned, target, nil, ErrReplicationSourceNotVersionedError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fail != nil {
+				remote.fail.Store(&tc.fail)
+				defer remote.fail.Store(nil)
+			}
+			rec := setRemoteTarget(t, bed, "bucket="+tc.bucket, tc.target)
+			var got APIErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := errorCodes.ToAPIErr(tc.code)
+			if rec.Code != want.HTTPStatusCode || got.Code != want.Code || got.Message != want.Description {
+				t.Errorf("HTTP %d %s %q, want %d %s %q", rec.Code, got.Code, got.Message, want.HTTPStatusCode, want.Code, want.Description)
+			}
+		})
 	}
 }
