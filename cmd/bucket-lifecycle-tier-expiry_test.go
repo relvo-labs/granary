@@ -9,14 +9,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/event"
 	"github.com/relvo-labs/granary/internal/pubsub"
@@ -253,42 +257,67 @@ type tierExpiryFixture struct {
 	tier      *memTier
 	rec       *opRecorder
 	versioned bool
+	suspended bool
+}
+
+// opts returns options naming versionID under the current versioning state.
+func (f *tierExpiryFixture) opts(versionID string) ObjectOptions {
+	return ObjectOptions{VersionID: versionID, Versioned: f.versioned, VersionSuspended: f.suspended}
+}
+
+// configure sets the versioning state and lifecycle rules of the bucket.
+func (f *tierExpiryFixture) configure(t *testing.T, state versioning.State, lifecycleXML string) {
+	t.Helper()
+	f.versioned, f.suspended = state == versioning.Enabled, state == versioning.Suspended
+	setTierExpiryBucket(t, state, lifecycleXML)
 }
 
 func newTierExpiryFixture(t *testing.T, versioned bool, lifecycleXML string) *tierExpiryFixture {
 	t.Helper()
-	prevLayer := newObjectLayerFn()
 	obj, dirs, err := prepareErasure(t.Context(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newTierExpiryFixtureWithLayer(t, obj, dirs, versioned, lifecycleXML)
+}
+
+func newTierExpiryFixtureWithLayer(t *testing.T, obj ObjectLayer, dirs []string, versioned bool, lifecycleXML string) *tierExpiryFixture {
+	t.Helper()
+	prevLayer := newObjectLayerFn()
 	t.Cleanup(func() {
 		setObjectLayer(prevLayer)
 		obj.Shutdown(context.Background())
 		removeRoots(dirs)
 	})
 	setObjectLayer(obj)
-	if err = obj.MakeBucket(t.Context(), tierExpiryTestBucket, MakeBucketOptions{VersioningEnabled: versioned}); err != nil {
+	if err := obj.MakeBucket(t.Context(), tierExpiryTestBucket, MakeBucketOptions{VersioningEnabled: versioned}); err != nil {
 		t.Fatal(err)
 	}
 	var state versioning.State
 	if versioned {
 		state = versioning.Enabled
 	}
-	setTierExpiryBucket(t, state, lifecycleXML)
-
 	rec := &opRecorder{}
 	tier := newMemTier(rec)
 	useMemTier(t, tier)
-	return &tierExpiryFixture{obj: obj, tier: tier, rec: rec, versioned: versioned}
+	f := &tierExpiryFixture{obj: obj, tier: tier, rec: rec}
+	f.configure(t, state, lifecycleXML)
+	return f
 }
 
 // put uploads an object version that was last modified age ago.
 func (f *tierExpiryFixture) put(t *testing.T, data string, age time.Duration) ObjectInfo {
 	t.Helper()
+	return f.putWithMetadata(t, data, age, nil)
+}
+
+func (f *tierExpiryFixture) putWithMetadata(t *testing.T, data string, age time.Duration, metadata map[string]string) ObjectInfo {
+	t.Helper()
+	opts := f.opts("")
+	opts.MTime = UTCNow().Add(-age)
+	opts.UserDefined = metadata
 	oi, err := f.obj.PutObject(t.Context(), tierExpiryTestBucket, tierExpiryTestObject,
-		mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""),
-		ObjectOptions{Versioned: f.versioned, MTime: UTCNow().Add(-age)})
+		mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,12 +327,10 @@ func (f *tierExpiryFixture) put(t *testing.T, data string, age time.Duration) Ob
 // transition moves oi to the remote tier and returns its updated info.
 func (f *tierExpiryFixture) transition(t *testing.T, oi ObjectInfo) ObjectInfo {
 	t.Helper()
-	if err := f.obj.TransitionObject(t.Context(), oi.Bucket, oi.Name, ObjectOptions{
-		VersionID:  oi.VersionID,
-		Versioned:  f.versioned,
-		MTime:      oi.ModTime,
-		Transition: TransitionOptions{Status: lifecycle.TransitionPending, Tier: tierExpiryTestTier, ETag: oi.ETag},
-	}); err != nil {
+	opts := f.opts(oi.VersionID)
+	opts.MTime = oi.ModTime
+	opts.Transition = TransitionOptions{Status: lifecycle.TransitionPending, Tier: tierExpiryTestTier, ETag: oi.ETag}
+	if err := f.obj.TransitionObject(t.Context(), oi.Bucket, oi.Name, opts); err != nil {
 		t.Fatal(err)
 	}
 	oi = f.info(t, oi.VersionID)
@@ -315,7 +342,7 @@ func (f *tierExpiryFixture) transition(t *testing.T, oi ObjectInfo) ObjectInfo {
 
 func (f *tierExpiryFixture) info(t *testing.T, versionID string) ObjectInfo {
 	t.Helper()
-	oi, err := f.obj.GetObjectInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, ObjectOptions{VersionID: versionID, Versioned: f.versioned})
+	oi, err := f.obj.GetObjectInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, f.opts(versionID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +351,7 @@ func (f *tierExpiryFixture) info(t *testing.T, versionID string) ObjectInfo {
 
 func (f *tierExpiryFixture) read(t *testing.T, versionID string) string {
 	t.Helper()
-	gr, err := f.obj.GetObjectNInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, nil, nil, ObjectOptions{VersionID: versionID, Versioned: f.versioned})
+	gr, err := f.obj.GetObjectNInfo(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, nil, nil, f.opts(versionID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +367,13 @@ func (f *tierExpiryFixture) read(t *testing.T, versionID string) string {
 // does into regular and free versions.
 func (f *tierExpiryFixture) committed(t *testing.T) FileInfoVersions {
 	t.Helper()
-	disk := f.obj.(*erasureServerPools).serverPools[0].sets[0].getDisks()[0]
+	return f.committedOn(t, 0, 0)
+}
+
+// committedOn returns the versions stored on one disk of a pool.
+func (f *tierExpiryFixture) committedOn(t *testing.T, pool, diskIdx int) FileInfoVersions {
+	t.Helper()
+	disk := f.obj.(*erasureServerPools).serverPools[pool].sets[0].getDisks()[diskIdx]
 	raw, err := disk.ReadXL(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, false)
 	if errors.Is(err, errFileNotFound) {
 		return FileInfoVersions{}
@@ -388,7 +421,7 @@ func (f *tierExpiryFixture) sweep(t *testing.T, fivs FileInfoVersions) {
 	t.Helper()
 	tasks := make(chan expiryOp, len(fivs.FreeVersions))
 	for _, fv := range fivs.FreeVersions {
-		tasks <- freeVersionTask{ObjectInfo: fv.ToObjectInfo(tierExpiryTestBucket, tierExpiryTestObject, f.versioned)}
+		tasks <- freeVersionTask{ObjectInfo: fv.ToObjectInfo(tierExpiryTestBucket, tierExpiryTestObject, f.versioned || f.suspended)}
 	}
 	close(tasks)
 	(&expiryState{ctx: t.Context(), objAPI: f.obj}).Worker(tasks)
@@ -417,6 +450,29 @@ func (f *tierExpiryFixture) assertDelegatedCleanup(t *testing.T, versions int, r
 	if f.tier.has(remoteName) {
 		t.Fatal("remote object must be reclaimed by the retried cleanup")
 	}
+}
+
+// restore creates a local copy of oi that has already expired.
+func (f *tierExpiryFixture) restore(t *testing.T, oi ObjectInfo) {
+	t.Helper()
+	opts := f.opts(oi.VersionID)
+	opts.Transition.RestoreRequest = &RestoreObjectRequest{Days: -2}
+	if err := f.obj.RestoreTransitionedObject(t.Context(), oi.Bucket, oi.Name, opts); err != nil {
+		t.Fatal(err)
+	}
+	if f.info(t, oi.VersionID).RestoreExpires.IsZero() {
+		t.Fatal("expected a restored copy")
+	}
+}
+
+// scanned returns the i-th latest version the way the scanner sees it.
+func (f *tierExpiryFixture) scanned(t *testing.T, i int) ObjectInfo {
+	t.Helper()
+	vc, err := globalBucketVersioningSys.Get(tierExpiryTestBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.committed(t).Versions[i].ToObjectInfo(tierExpiryTestBucket, tierExpiryTestObject, vc.Versioned(tierExpiryTestObject))
 }
 
 // TestExpireTransitionedObjectCommittedState verifies the outcome of lifecycle
@@ -487,18 +543,8 @@ func TestExpireTransitionedObjectCommittedState(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newTierExpiryFixture(t, versioned, tierExpiryNotDue)
 			oi := f.transition(t, f.put(t, data, age))
-			// Negative days yield a restored copy that has already expired.
-			if err := f.obj.RestoreTransitionedObject(t.Context(), oi.Bucket, oi.Name, ObjectOptions{
-				VersionID:  oi.VersionID,
-				Versioned:  versioned,
-				Transition: TransitionOptions{RestoreRequest: &RestoreObjectRequest{Days: -2}},
-			}); err != nil {
-				t.Fatal(err)
-			}
+			f.restore(t, oi)
 			oi = f.info(t, oi.VersionID)
-			if oi.RestoreExpires.IsZero() {
-				t.Fatal("expected a restored copy")
-			}
 			f.expire(t, oi, lifecycle.DeleteRestoredAction)
 
 			fivs := f.assertCommitted(t, 1, 0)
@@ -512,5 +558,363 @@ func TestExpireTransitionedObjectCommittedState(t *testing.T) {
 				t.Fatalf("expected transitioned version to be readable, got %q", got)
 			}
 		})
+	}
+}
+
+// faultyDisk returns ordinary disk errors while the toggles are set.
+type faultyDisk struct {
+	StorageAPI
+	failDelete atomic.Bool
+	failRead   atomic.Bool
+}
+
+func (d *faultyDisk) DeleteVersion(ctx context.Context, volume, path string, fi FileInfo, forceDelMarker bool, opts DeleteOptions) error {
+	if d.failDelete.Load() {
+		return errFaultyDisk
+	}
+	return d.StorageAPI.DeleteVersion(ctx, volume, path, fi, forceDelMarker, opts)
+}
+
+func (d *faultyDisk) ReadXL(ctx context.Context, volume, path string, readData bool) (RawFileInfo, error) {
+	if d.failRead.Load() {
+		return RawFileInfo{}, errFaultyDisk
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, path, readData)
+}
+
+// wrapDisks makes the disks of the first erasure set fail on demand.
+func (f *tierExpiryFixture) wrapDisks() []*faultyDisk {
+	sets := f.obj.(*erasureServerPools).serverPools[0]
+	sets.erasureDisksMu.Lock()
+	defer sets.erasureDisksMu.Unlock()
+	disks := make([]*faultyDisk, len(sets.erasureDisks[0]))
+	for i, disk := range sets.erasureDisks[0] {
+		disks[i] = &faultyDisk{StorageAPI: disk}
+		sets.erasureDisks[0][i] = disks[i]
+	}
+	return disks
+}
+
+func (f *tierExpiryFixture) assertRemoteUntouched(t *testing.T, remoteName string) {
+	t.Helper()
+	if got := f.rec.list(); len(got) != 0 {
+		t.Fatalf("expected no remote operation, got %v", got)
+	}
+	if !f.tier.has(remoteName) {
+		t.Fatal("expected the remote object to remain")
+	}
+}
+
+// TestFreeVersionCleanupRequiresCommittedRemoval verifies that a free version
+// only leads to the removal of the remote object once a write quorum of disks
+// no longer has a version that refers to it.
+func TestFreeVersionCleanupRequiresCommittedRemoval(t *testing.T) {
+	const (
+		data = "transitioned object data"
+		age  = 72 * time.Hour
+	)
+
+	// setup returns a noncurrent transitioned version that is due.
+	setup := func(t *testing.T) (*tierExpiryFixture, []*faultyDisk, ObjectInfo) {
+		f := newTierExpiryFixture(t, true, tierExpiryExpireNoncurrent)
+		oi := f.transition(t, f.put(t, data, age))
+		f.put(t, "current", age-time.Hour)
+		return f, f.wrapDisks(), f.info(t, oi.VersionID)
+	}
+	expire := func(t *testing.T, f *tierExpiryFixture, oi ObjectInfo) error {
+		return expireTransitionedObject(t.Context(), f.obj, &oi, lifecycle.Event{Action: lifecycle.DeleteVersionAction}, lcEventSrc_Scanner)
+	}
+
+	for _, failing := range []int{2, 3} {
+		t.Run(fmt.Sprintf("delete fails on %d of 4 disks", failing), func(t *testing.T) {
+			f, disks, oi := setup(t)
+			for _, disk := range disks[4-failing:] {
+				disk.failDelete.Store(true)
+			}
+			if err := expire(t, f, oi); err == nil {
+				t.Fatal("expected the local delete to miss write quorum")
+			}
+			partial := f.assertCommitted(t, 1, 1)
+
+			f.sweep(t, partial)
+			f.assertRemoteUntouched(t, oi.TransitionedObject.Name)
+			f.assertCommitted(t, 1, 1) // kept for the next attempt
+			if got := f.read(t, oi.VersionID); got != data {
+				t.Fatalf("expected version to be readable, got %q", got)
+			}
+
+			// Once the disks have recovered, healing brings the version back
+			// to the disks missing it and the expiry goes through.
+			for _, disk := range disks {
+				disk.failDelete.Store(false)
+			}
+			if _, err := f.obj.HealObject(t.Context(), oi.Bucket, oi.Name, oi.VersionID, madmin.HealOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := expire(t, f, f.info(t, oi.VersionID)); err != nil {
+				t.Fatal(err)
+			}
+			f.sweep(t, f.committedOn(t, 0, 3))
+			if f.tier.has(oi.TransitionedObject.Name) {
+				t.Fatal("expected the remote object to be reclaimed")
+			}
+			if got := f.committedOn(t, 0, 3); len(got.Versions) != 1 || len(got.FreeVersions) != 0 {
+				t.Fatal("expected only the current version to remain")
+			}
+		})
+	}
+
+	t.Run("delete fails on a minority of disks", func(t *testing.T) {
+		f, disks, oi := setup(t)
+		disks[3].failDelete.Store(true)
+		if err := expire(t, f, oi); err != nil {
+			t.Fatal(err)
+		}
+		disks[3].failDelete.Store(false)
+		f.sweep(t, f.assertCommitted(t, 1, 1))
+		if f.tier.has(oi.TransitionedObject.Name) {
+			t.Fatal("expected the remote object to be reclaimed")
+		}
+	})
+
+	t.Run("removal can't be confirmed", func(t *testing.T) {
+		f, disks, oi := setup(t)
+		if err := expire(t, f, oi); err != nil {
+			t.Fatal(err)
+		}
+		fivs := f.assertCommitted(t, 1, 1)
+		disks[2].failRead.Store(true)
+		disks[3].failRead.Store(true)
+		f.sweep(t, fivs)
+		f.assertRemoteUntouched(t, oi.TransitionedObject.Name)
+
+		disks[2].failRead.Store(false)
+		disks[3].failRead.Store(false)
+		f.assertDelegatedCleanup(t, 1, oi.TransitionedObject.Name)
+	})
+
+	t.Run("another version refers to the remote object", func(t *testing.T) {
+		f, _, oi := setup(t)
+		// A metadata-only copy as a new version shares the tiered data.
+		src := f.info(t, oi.VersionID)
+		src.metadataOnly = true
+		src.versionOnly = true
+		set := f.obj.(*erasureServerPools).serverPools[0].sets[0]
+		shared, err := set.CopyObject(t.Context(), oi.Bucket, oi.Name, oi.Bucket, oi.Name, src, f.opts(oi.VersionID), ObjectOptions{Versioned: true, MTime: UTCNow().Add(-age / 2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := expire(t, f, f.info(t, oi.VersionID)); err != nil {
+			t.Fatal(err)
+		}
+		f.sweep(t, f.assertCommitted(t, 2, 1))
+		f.assertRemoteUntouched(t, oi.TransitionedObject.Name)
+		if got := f.read(t, shared.VersionID); got != data {
+			t.Fatalf("expected sharing version to be readable, got %q", got)
+		}
+	})
+
+	t.Run("version in another pool refers to the remote object", func(t *testing.T) {
+		obj, dirs, err := prepareErasurePools()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := newTierExpiryFixtureWithLayer(t, obj, dirs, true, tierExpiryExpireNoncurrent)
+		pools := obj.(*erasureServerPools).serverPools
+		oi := f.transition(t, f.put(t, data, age))
+		src := 0
+		if len(f.committedOn(t, 0, 0).Versions) == 0 {
+			src = 1
+		}
+		// Moving a tiered version between pools copies its metadata only.
+		if err = pools[1-src].DecomTieredObject(t.Context(), oi.Bucket, oi.Name, f.committedOn(t, src, 0).Versions[0], ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		remove := func(pool int) {
+			t.Helper()
+			if _, err := pools[pool].DeleteObject(t.Context(), oi.Bucket, oi.Name, f.opts(oi.VersionID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		remove(src)
+		fivs := f.committedOn(t, src, 0)
+		if len(fivs.Versions) != 0 || len(fivs.FreeVersions) != 1 {
+			t.Fatal("expected only a free version in the source pool")
+		}
+		f.sweep(t, fivs)
+		f.assertRemoteUntouched(t, oi.TransitionedObject.Name)
+
+		remove(1 - src)
+		f.sweep(t, fivs)
+		if f.tier.has(oi.TransitionedObject.Name) {
+			t.Fatal("expected the remote object to be reclaimed")
+		}
+	})
+}
+
+// TestExpireTransitionedObjectSuspended verifies that expiry in a bucket with
+// suspended versioning has the same result for transitioned objects as for
+// objects that weren't transitioned.
+func TestExpireTransitionedObjectSuspended(t *testing.T) {
+	const (
+		data = "transitioned object data"
+		age  = 72 * time.Hour
+	)
+
+	for _, transitioned := range []bool{false, true} {
+		kind := "regular"
+		if transitioned {
+			kind = "transitioned"
+		}
+		expireCurrent := func(t *testing.T, f *tierExpiryFixture) {
+			t.Helper()
+			oi := f.scanned(t, 0)
+			ev := lifecycle.Event{Action: lifecycle.DeleteAction}
+			if transitioned {
+				if !applyExpiryOnTransitionedObject(t.Context(), f.obj, oi, ev, lcEventSrc_Scanner) {
+					t.Fatal("expected the object to be expired")
+				}
+			} else if !applyExpiryOnNonTransitionedObjects(t.Context(), f.obj, oi, ev, lcEventSrc_Scanner) {
+				t.Fatal("expected the object to be expired")
+			}
+			if got := f.rec.list(); len(got) != 0 {
+				t.Fatalf("expected no remote operation during expiry, got %v", got)
+			}
+			if versions := f.committed(t).Versions; len(versions) == 0 || !versions[0].Deleted || versions[0].VersionID != "" {
+				t.Fatal("expected a null delete marker as the latest version")
+			}
+		}
+
+		t.Run(kind+" current version with an ID", func(t *testing.T) {
+			f := newTierExpiryFixture(t, true, tierExpiryExpireCurrent)
+			oi := f.put(t, data, age)
+			if transitioned {
+				oi = f.transition(t, oi)
+			}
+			f.configure(t, versioning.Suspended, tierExpiryExpireCurrent)
+			expireCurrent(t, f)
+			f.assertCommitted(t, 2, 0)
+			if got := f.read(t, oi.VersionID); got != data {
+				t.Fatalf("expected retained version to be readable, got %q", got)
+			}
+		})
+
+		t.Run(kind+" current null version", func(t *testing.T) {
+			f := newTierExpiryFixture(t, true, tierExpiryExpireCurrent)
+			f.configure(t, versioning.Suspended, tierExpiryExpireCurrent)
+			oi := f.put(t, data, age)
+			if transitioned {
+				oi = f.transition(t, oi)
+			}
+			if got := f.scanned(t, 0).VersionID; got != nullVersionID {
+				t.Fatalf("expected null version, got %q", got)
+			}
+			expireCurrent(t, f)
+			if transitioned {
+				f.assertDelegatedCleanup(t, 1, oi.TransitionedObject.Name)
+			} else {
+				f.assertCommitted(t, 1, 0)
+			}
+		})
+	}
+
+	t.Run("restored copy of noncurrent null version", func(t *testing.T) {
+		f := newTierExpiryFixture(t, true, tierExpiryNotDue)
+		f.configure(t, versioning.Suspended, tierExpiryNotDue)
+		oi := f.transition(t, f.put(t, data, age))
+		f.restore(t, oi)
+		f.configure(t, versioning.Enabled, tierExpiryNotDue)
+		f.put(t, "current", age-time.Hour)
+		f.configure(t, versioning.Suspended, tierExpiryNotDue)
+
+		oi = f.scanned(t, 1)
+		if oi.VersionID != nullVersionID {
+			t.Fatalf("expected null version, got %q", oi.VersionID)
+		}
+		f.expire(t, oi, lifecycle.DeleteRestoredVersionAction)
+
+		fivs := f.assertCommitted(t, 2, 0)
+		if !fivs.Versions[1].IsRemote() || !f.info(t, nullVersionID).RestoreExpires.IsZero() {
+			t.Fatal("expected only the restored copy to be removed")
+		}
+		if got := f.read(t, nullVersionID); got != data {
+			t.Fatalf("expected transitioned version to be readable, got %q", got)
+		}
+	})
+}
+
+// TestExpireTransitionedObjectMaxVersions verifies that an object with more
+// versions than a since lowered limit can still be expired.
+func TestExpireTransitionedObjectMaxVersions(t *testing.T) {
+	const age = 72 * time.Hour
+	f := newTierExpiryFixture(t, true, tierExpiryExpireNoncurrent)
+	oi := f.transition(t, f.put(t, "transitioned object data", age))
+	f.put(t, "noncurrent", age-time.Hour)
+	f.put(t, "current", age-2*time.Hour)
+
+	setMaxVersions := func(n int64) int64 {
+		globalAPIConfig.mu.Lock()
+		defer globalAPIConfig.mu.Unlock()
+		prev := globalAPIConfig.objectMaxVersions
+		globalAPIConfig.objectMaxVersions = n
+		return prev
+	}
+	prev := setMaxVersions(1)
+	t.Cleanup(func() { setMaxVersions(prev) })
+
+	put := func() error {
+		_, err := f.obj.PutObject(t.Context(), tierExpiryTestBucket, tierExpiryTestObject,
+			mustGetPutObjReader(t, strings.NewReader("new"), 3, "", ""), f.opts(""))
+		return err
+	}
+	if err := put(); !errors.Is(err, errMaxVersionsExceeded) {
+		t.Fatalf("expected a new version to be rejected, got %v", err)
+	}
+	f.expire(t, f.info(t, oi.VersionID), lifecycle.DeleteVersionAction)
+	f.assertDelegatedCleanup(t, 2, oi.TransitionedObject.Name)
+	if err := put(); !errors.Is(err, errMaxVersionsExceeded) {
+		t.Fatalf("expected a new version to be rejected, got %v", err)
+	}
+	f.assertCommitted(t, 2, 0)
+}
+
+// TestExpireTransitionedObjectRetention verifies that expiry of a current
+// version under Object Lock retention keeps its data and retention.
+func TestExpireTransitionedObjectRetention(t *testing.T) {
+	const data = "retained object data"
+	f := newTierExpiryFixture(t, true, tierExpiryExpireCurrent)
+	meta, err := globalBucketMetadataSys.Get(tierExpiryTestBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.objectLockConfig, err = objectlock.ParseObjectLockConfig(strings.NewReader(`<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalBucketMetadataSys.Set(tierExpiryTestBucket, meta)
+
+	until := UTCNow().Add(30 * 24 * time.Hour).Truncate(time.Second)
+	oi := f.transition(t, f.putWithMetadata(t, data, 72*time.Hour, map[string]string{
+		strings.ToLower(objectlock.AmzObjectLockMode):            string(objectlock.RetCompliance),
+		strings.ToLower(objectlock.AmzObjectLockRetainUntilDate): until.Format(time.RFC3339),
+	}))
+	if !enforceRetentionForDeletion(t.Context(), oi) {
+		t.Fatal("expected the version to be under retention")
+	}
+	f.expire(t, oi, lifecycle.DeleteAction)
+
+	fivs := f.assertCommitted(t, 2, 0)
+	if !fivs.Versions[0].Deleted {
+		t.Fatal("expected a delete marker as the latest version")
+	}
+	f.sweep(t, fivs)
+	f.assertRemoteUntouched(t, oi.TransitionedObject.Name)
+	retained := f.info(t, oi.VersionID)
+	ret := objectlock.GetObjectRetentionMeta(retained.UserDefined)
+	if ret.Mode != objectlock.RetCompliance || !ret.RetainUntilDate.Equal(until) {
+		t.Fatalf("expected retention to be unchanged, got %v until %v", ret.Mode, ret.RetainUntilDate)
+	}
+	if got := f.read(t, oi.VersionID); got != data {
+		t.Fatalf("expected retained version to be readable, got %q", got)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -369,8 +370,18 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 					}
 					return err
 				}
+				// This free version was read from a single disk. Keep it
+				// for a later attempt unless the removal of the version
+				// it stands for is known to be committed.
+				err := checkTierObjectUnreferenced(es.ctx, es.objAPI, oi)
+				if err != nil {
+					transitionLogIf(es.ctx, err)
+					traceFn(ILMFreeVersionDelete, nil, err)
+					continue
+				}
+
 				// Remove the remote object
-				err := deleteObjectFromRemoteTier(es.ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
+				err = deleteObjectFromRemoteTier(es.ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
 				if ignoreNotFoundErr(err) != nil {
 					transitionLogIf(es.ctx, err)
 					traceFn(ILMFreeVersionDelete, nil, err)
@@ -393,6 +404,55 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 			}
 		}
 	}
+}
+
+// checkTierObjectUnreferenced returns nil only if no version of the object can
+// still refer to the remote object tracked by the free version oi.
+//
+// A delete that missed write quorum leaves free versions on some disks while
+// the version itself remains readable from the others. Hence in every pool a
+// write quorum of disks must be read and have no version referring to the
+// remote object. The remaining disks are then too few to serve, or to heal,
+// such a version, so the result holds after the lock is released.
+func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo) error {
+	z, ok := objAPI.(*erasureServerPools)
+	if !ok {
+		return errServerNotInitialized
+	}
+
+	object := encodeDirObject(oi.Name)
+	lk := z.NewNSLock(oi.Bucket, object)
+	lkctx, err := lk.GetRLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	ctx = lkctx.Context()
+	defer lk.RUnlock(lkctx)
+
+	for _, pool := range z.serverPools {
+		disks := pool.getHashedSet(object).getDisks()
+		raw, errs := readAllRawFileInfo(ctx, disks, oi.Bucket, object, false)
+		var unreferenced int
+		for i := range disks {
+			switch {
+			case errs[i] == nil:
+				fivs, err := getFileInfoVersions(raw[i].Buf, oi.Bucket, object, false)
+				if err == nil && !slices.ContainsFunc(fivs.Versions, func(fi FileInfo) bool {
+					return fi.TransitionedObjName == oi.TransitionedObject.Name && fi.TransitionTier == oi.TransitionedObject.Tier
+				}) {
+					unreferenced++
+				}
+				metaDataPoolPut(raw[i].Buf)
+			case errors.Is(errs[i], errFileNotFound):
+				unreferenced++
+			}
+		}
+		if writeQuorum := len(disks)/2 + 1; unreferenced < writeQuorum {
+			return fmt.Errorf("Keeping remote object of %s/%s on tier %s: only %d of %d disks confirm that it is no longer in use, need %d",
+				oi.Bucket, oi.Name, oi.TransitionedObject.Tier, unreferenced, len(disks), writeQuorum)
+		}
+	}
+	return nil
 }
 
 func initBackgroundExpiry(ctx context.Context, objectAPI ObjectLayer) {
@@ -610,8 +670,9 @@ func enqueueTransitionImmediate(obj ObjectInfo, src lcEventSrc) {
 func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *ObjectInfo, lcEvent lifecycle.Event, src lcEventSrc) error {
 	traceFn := globalLifecycleSys.trace(*oi)
 	opts := ObjectOptions{
-		Versioned:  globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
-		Expiration: ExpirationOptions{Expire: true},
+		Versioned:        globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
+		VersionSuspended: globalBucketVersioningSys.PrefixSuspended(oi.Bucket, oi.Name),
+		Expiration:       ExpirationOptions{Expire: true},
 	}
 	if lcEvent.Action.DeleteVersioned() {
 		opts.VersionID = oi.VersionID
