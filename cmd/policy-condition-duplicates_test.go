@@ -323,7 +323,8 @@ func TestAPIPolicyConditionDuplicateWriteHeaders(t *testing.T) {
 			}{
 				{"rrs", []string{"REDUCED_REDUNDANCY"}, http.StatusOK},
 				{"standard", []string{"STANDARD"}, http.StatusForbidden},
-				{"duplicate", []string{"STANDARD", "REDUCED_REDUNDANCY"}, http.StatusForbidden},
+				// Several storage classes are rejected before authorization (#147).
+				{"duplicate", []string{"STANDARD", "REDUCED_REDUNDANCY"}, http.StatusBadRequest},
 			} {
 				t.Run(instance+"/storage-class/"+tc.name+"/"+identity.name, func(t *testing.T) {
 					header := http.Header{http.CanonicalHeaderKey(xhttp.AmzStorageClass): tc.classes}
