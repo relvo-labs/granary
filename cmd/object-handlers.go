@@ -2358,6 +2358,51 @@ func extractObjectModTime(mtime, now time.Time) time.Time {
 	return time.Unix(0, ns).UTC()
 }
 
+// extractEntryError is an error of a single Extract entry that is answered
+// with a specific API error code.
+type extractEntryError struct {
+	code APIErrorCode
+	err  error
+}
+
+func newExtractEntryError(code APIErrorCode) *extractEntryError {
+	return &extractEntryError{code: code, err: errors.New(errorCodes.ToAPIErr(code).Code)}
+}
+
+func (e *extractEntryError) Error() string { return e.err.Error() }
+
+func (e *extractEntryError) Unwrap() error { return e.err }
+
+// newExtractEntryContext returns a context with a separate ReqInfo for one
+// Extract entry: authorization and logging update it while other entries are
+// written. mergeTags adds the tags recorded for the entry, such as its erasure
+// set, to the request's ReqInfo for the audit log.
+func newExtractEntryContext(ctx context.Context) (entryCtx context.Context, mergeTags func()) {
+	req := logger.GetReqInfo(ctx)
+	req.RLock()
+	defer req.RUnlock()
+	entry := &logger.ReqInfo{
+		RemoteHost:   req.RemoteHost,
+		Host:         req.Host,
+		UserAgent:    req.UserAgent,
+		DeploymentID: req.DeploymentID,
+		RequestID:    req.RequestID,
+		API:          req.API,
+		BucketName:   req.BucketName,
+		ObjectName:   req.ObjectName,
+		VersionID:    req.VersionID,
+		Cred:         req.Cred,
+		Region:       req.Region,
+		Owner:        req.Owner,
+		AuthType:     req.AuthType,
+	}
+	return logger.SetReqInfo(ctx, entry), func() {
+		for _, tag := range entry.GetTags() {
+			req.AppendTags(tag.Key, tag.Val)
+		}
+	}
+}
+
 // PutObjectExtractHandler - PUT Object extract is an extended API
 // based off from AWS Snowball feature to auto extract compressed
 // stream will be extracted in the same directory it is stored in
@@ -2523,7 +2568,20 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		sc = storageclass.STANDARD
 	}
 
+	// untar writes small entries concurrently while it reads the request body,
+	// and reading the body updates r.Trailer. Entries must therefore not use r,
+	// w or the ReqInfo in ctx: each works on its own copy of this snapshot,
+	// which nothing modifies, with its own ReqInfo, and returns its error.
+	entryReq := r.Clone(r.Context())
+	// First entry denied s3:PutObject. It decides the response even if entry
+	// errors are ignored.
+	var putDenied atomic.Pointer[extractEntryError]
+
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
+		r := entryReq.Clone(entryReq.Context())
+		ctx, mergeTags := newExtractEntryContext(ctx)
+		defer mergeTags()
+
 		size := info.Size()
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc, // save same storage-class as incoming stream.
@@ -2617,16 +2675,17 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if versionSet && !authorizedReplication {
 			return InvalidArgument{Bucket: bucket, Object: object}
 		}
-		if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.PutObjectAction); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return errors.New(errorCodes.ToAPIErr(s3Err).Code)
+		if s3Err := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.PutObjectAction); s3Err != ErrNone {
+			err := newExtractEntryError(s3Err)
+			putDenied.CompareAndSwap(nil, err)
+			return err
 		}
 		// Archive entries can carry the status in PAX records, so check the
 		// value that will be stored as well as the header (#138).
 		if r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() ||
 			metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String() {
-			if s3Err = isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.ReplicateObjectAction); s3Err != ErrNone {
-				return errors.New(errorCodes.ToAPIErr(s3Err).Code)
+			if s3Err := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authReq, policy.ReplicateObjectAction); s3Err != ErrNone {
+				return newExtractEntryError(s3Err)
 			}
 			metadata[ReservedMetadataPrefixLower+ReplicaStatus] = replication.Replica.String()
 			metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
@@ -2659,8 +2718,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		if s3err != ErrNone {
-			s3Err = s3err
-			return ObjectLocked{}
+			return &extractEntryError{code: s3err, err: ObjectLocked{}}
 		}
 
 		if dsc := mustReplicate(ctx, bucket, object, getMustReplicateOptions(metadata, "", "", replication.ObjectReplicationType, opts)); dsc.ReplicateAny() {
@@ -2748,10 +2806,19 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return nil
 	}
 
-	if err = untar(ctx, hreader, putObjectTar, opts); err != nil {
-		apiErr := errorCodes.ToAPIErr(s3Err)
-		// If not set, convert or use BadRequest
-		if s3Err == ErrNone {
+	err = untar(ctx, hreader, putObjectTar, opts)
+	if denied := putDenied.Load(); opts.ignoreErrs && denied != nil {
+		err = denied
+	}
+	if err != nil {
+		var (
+			apiErr   APIError
+			entryErr *extractEntryError
+		)
+		if errors.As(err, &entryErr) {
+			apiErr = errorCodes.ToAPIErr(entryErr.code)
+		} else {
+			// Convert or use BadRequest
 			apiErr = toAPIError(ctx, err)
 			if apiErr.Code == "InternalError" {
 				// Convert generic internal errors to bad requests.
