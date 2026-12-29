@@ -25,8 +25,10 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
@@ -156,9 +158,23 @@ func TestExportBucketMetadataOmitsTargetSecrets(t *testing.T) {
 	checkUnchanged("after import")
 }
 
-// Any credential added to madmin.BucketTarget must be left out of the export,
-// and every other field must still be exported.
-func TestExportBucketMetadataTargetFields(t *testing.T) {
+// bucketTargetFields lists every field of a replication target.
+var bucketTargetFields = fieldClasses(`
+	SourceBucket TargetBucket Credentials.AccessKey Secure Path API Arn Type Region
+	BandwidthLimit ReplicationSync StorageClass HealthCheckDuration DisableProxy
+	ResetBeforeDate ResetID TotalDowntime LastOnline Online
+	Latency.Curr Latency.Avg Latency.Max
+	DeploymentID Edge EdgeSyncBeforeExpiry OfflineCount
+`, `
+	Credentials.SecretKey Credentials.SessionToken Credentials.Expiration
+`, `
+	Endpoint
+`)
+
+// Every field of a target must be classified, and the export and the list of
+// remote targets must treat it as classified. A field of any type added to
+// madmin.BucketTarget fails this test.
+func TestBucketTargetResponseFields(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	bed, err := prepareAdminErasureTestBed(ctx)
@@ -171,46 +187,207 @@ func TestExportBucketMetadataTargetFields(t *testing.T) {
 	if err := bed.objLayer.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	export := func(targets ...madmin.BucketTarget) string {
-		t.Helper()
+	// install makes targets current without requiring a reachable remote.
+	install := func(targets ...madmin.BucketTarget) {
 		meta := newBucketMetadata(bucket)
 		meta.bucketTargetConfig = &madmin.BucketTargets{Targets: targets}
 		globalBucketMetadataSys.Set(bucket, meta)
+		globalBucketTargetSys.Lock()
+		globalBucketTargetSys.targetsMap[bucket] = targets
+		globalBucketTargetSys.Unlock()
+	}
+	export := func() (string, []madmin.BucketTarget) {
+		t.Helper()
 		rec := adminTestRequest(t, bed, http.MethodGet, "/export-bucket-metadata", "bucket="+bucket, nil)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+			t.Fatalf("export: HTTP %d: %s", rec.Code, rec.Body)
 		}
-		return string(exportedTargets(t, rec.Body.Bytes(), bucket))
-	}
-	marshal := func(targets ...madmin.BucketTarget) string {
-		t.Helper()
-		data, err := xml.Marshal(&madmin.BucketTargets{Targets: targets})
-		if err != nil {
+		data := exportedTargets(t, rec.Body.Bytes(), bucket)
+		var targets madmin.BucketTargets
+		if err := xml.Unmarshal(data, &targets); err != nil {
 			t.Fatal(err)
 		}
-		return string(data)
+		return string(data), targets.Targets
+	}
+	list := func(query string) (string, []madmin.BucketTarget) {
+		t.Helper()
+		rec := adminTestRequest(t, bed, http.MethodGet, "/list-remote-targets", query, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list: HTTP %d: %s", rec.Code, rec.Body)
+		}
+		var targets []madmin.BucketTarget
+		if err := json.Unmarshal(rec.Body.Bytes(), &targets); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Body.String(), targets
+	}
+	responses := map[string]func() (string, []madmin.BucketTarget){
+		"export":           export,
+		"list bucket":      func() (string, []madmin.BucketTarget) { return list("bucket=" + bucket + "&type=") },
+		"list all buckets": func() (string, []madmin.BucketTarget) { return list("bucket=&type=") },
 	}
 
 	var full madmin.BucketTarget
-	fields := walkStringFields(t, reflect.ValueOf(&full).Elem(), true)
-	got := export(full)
-	for _, f := range fields {
-		if f.sensitive && f.path != "Credentials.AccessKey" && strings.Contains(got, f.value.String()) {
-			t.Errorf("export contains %s", f.path)
-		}
+	values, problems := fillFields(reflect.ValueOf(&full).Elem(), bucketTargetFields, "FAKE-token:x@h.example.com:9000")
+	for _, problem := range problems {
+		t.Error(problem)
 	}
-	redacted := full
-	redacted.Credentials = &madmin.Credentials{AccessKey: full.Credentials.AccessKey}
-	if want := marshal(redacted); got != want {
-		t.Errorf("export\n%s\nwant\n%s", got, want)
+	install(full)
+	for name, response := range responses {
+		_, targets := response()
+		if len(targets) != 1 {
+			t.Errorf("%s: %d targets, want 1", name, len(targets))
+			continue
+		}
+		walkFields(reflect.ValueOf(&targets[0]).Elem(), "", false, func(path string, v reflect.Value) {
+			want := values[path]
+			switch bucketTargetFields[path] {
+			case fieldRedacted:
+				want = reflect.Zero(v.Type()).Interface()
+			case fieldEndpoint:
+				want = redactedText + "@h.example.com:9000"
+			}
+			if got := v.Interface(); got != want {
+				t.Errorf("%s: %s = %v, want %v", name, path, got, want)
+			}
+		})
 	}
 
-	// Buckets without targets, and targets without credentials, are unchanged.
-	if got, want := export(), marshal(); got != want {
+	targets := make([]madmin.BucketTarget, len(endpointTests))
+	for i, tc := range endpointTests {
+		targets[i] = madmin.BucketTarget{Endpoint: tc.endpoint, Credentials: &madmin.Credentials{SecretKey: "FAKE-secret"}}
+	}
+	install(targets...)
+	for name, response := range responses {
+		text, targets := response()
+		if strings.Contains(text, "FAKE") {
+			t.Errorf("%s contains credentials: %s", name, text)
+		}
+		if len(targets) != len(endpointTests) {
+			t.Errorf("%s: %d targets, want %d", name, len(targets), len(endpointTests))
+			continue
+		}
+		for i, tc := range endpointTests {
+			if got := targets[i].Endpoint; got != tc.want {
+				t.Errorf("%s: endpoint %q returned as %q, want %q", name, tc.endpoint, got, tc.want)
+			}
+		}
+	}
+	shared, err := globalBucketMetadataSys.GetBucketTargetsConfig(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range endpointTests {
+		if got := shared.Targets[i]; got.Endpoint != tc.endpoint || got.Credentials.SecretKey != "FAKE-secret" {
+			t.Errorf("shared target %q changed to %q", tc.endpoint, got.Endpoint)
+		}
+	}
+
+	// Buckets without targets, and targets without credentials.
+	install()
+	if got, want := first(export()), "<BucketTargets></BucketTargets>"; got != want {
 		t.Errorf("export without targets %q, want %q", got, want)
 	}
-	bare := madmin.BucketTarget{Endpoint: "target.example.com", TargetBucket: "remote-bucket"}
-	if got, want := export(bare), marshal(bare); got != want {
-		t.Errorf("export without credentials %q, want %q", got, want)
+	install(madmin.BucketTarget{Endpoint: "FAKE-token:x@h.example.com", TargetBucket: "remote-bucket"})
+	if _, got := export(); len(got) != 1 || got[0].Credentials != nil || got[0].Endpoint != redactedText+"@h.example.com" || got[0].TargetBucket != "remote-bucket" {
+		t.Errorf("export of target without credentials: %+v", got)
+	}
+}
+
+func first[A, B any](a A, _ B) A { return a }
+
+// A target whose endpoint contains credentials is accepted, keeps working
+// after its configuration was returned, and is never returned unredacted, not
+// even by a failing update.
+func TestRemoteTargetEndpointCredentials(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bed, err := prepareAdminErasureTestBed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+
+	const bucket = "export-bucket"
+	if err := bed.objLayer.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	var unhealthy atomic.Bool
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case unhealthy.Load():
+			panic(http.ErrAbortHandler) // close the connection
+		case r.URL.Query().Has("location"):
+			io.WriteString(w, "<LocationConstraint></LocationConstraint>")
+		case r.URL.Query().Has("versioning"):
+			io.WriteString(w, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+		}
+	}))
+	defer remote.Close()
+
+	endpoint := "FAKE-token:FAKE-password@" + strings.TrimPrefix(remote.URL, "http://")
+	set := func(query string, target madmin.BucketTarget) *httptest.ResponseRecorder {
+		t.Helper()
+		data, err := json.Marshal(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data, err = madmin.EncryptData(globalActiveCred.SecretKey, data); err != nil {
+			t.Fatal(err)
+		}
+		return adminTestRequest(t, bed, http.MethodPut, "/set-remote-target", "bucket="+bucket+query, data)
+	}
+	target := madmin.BucketTarget{
+		Endpoint:     endpoint,
+		TargetBucket: "remote-bucket",
+		Type:         madmin.ReplicationService,
+		Credentials:  &madmin.Credentials{AccessKey: "fake-target-access", SecretKey: "FAKE-target-secret"},
+	}
+	rec := set("", target)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set target: HTTP %d: %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &target.Arn); err != nil {
+		t.Fatal(err)
+	}
+
+	list := adminTestRequest(t, bed, http.MethodGet, "/list-remote-targets", "bucket="+bucket+"&type=replication", nil)
+	export := adminTestRequest(t, bed, http.MethodGet, "/export-bucket-metadata", "bucket="+bucket, nil)
+	unhealthy.Store(true)
+	// The caller does not send, and may not know, the stored endpoint.
+	update := set("&update=true&sync=true", madmin.BucketTarget{Arn: target.Arn, Type: target.Type})
+	unhealthy.Store(false)
+	if update.Code == http.StatusOK || !strings.Contains(update.Body.String(), strings.TrimPrefix(remote.URL, "http://")) {
+		t.Errorf("update of unhealthy target: HTTP %d: %s", update.Code, update.Body)
+	}
+	for name, body := range map[string]string{
+		"set target":    rec.Body.String(),
+		"list targets":  list.Body.String(),
+		"export":        string(exportedTargets(t, export.Body.Bytes(), bucket)),
+		"failed update": update.Body.String(),
+	} {
+		if strings.Contains(body, "FAKE") {
+			t.Errorf("%s contains credentials: %s", name, body)
+		}
+	}
+
+	disk, err := loadBucketMetadata(ctx, bed.objLayer, bucket)
+	if err != nil || len(disk.bucketTargetConfig.Targets) != 1 {
+		t.Fatalf("stored targets %v, err %v", disk.bucketTargetConfig, err)
+	}
+	for name, got := range map[string]madmin.BucketTarget{
+		"stored":      disk.bucketTargetConfig.Targets[0],
+		"replication": globalBucketTargetSys.GetRemoteBucketTargetByArn(ctx, bucket, target.Arn),
+	} {
+		if got.Endpoint != endpoint || got.Credentials == nil || got.Credentials.SecretKey != "FAKE-target-secret" {
+			t.Errorf("%s target changed", name)
+		}
+	}
+	client := globalBucketTargetSys.GetRemoteTargetClient(bucket, target.Arn)
+	if client == nil {
+		t.Fatal("no replication client")
+	}
+	if ok, err := client.BucketExists(ctx, target.TargetBucket); err != nil || !ok {
+		t.Errorf("replication client no longer works: %v", err)
 	}
 }

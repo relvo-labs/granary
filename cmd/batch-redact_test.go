@@ -20,11 +20,13 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,197 +34,326 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// sensitiveFieldName matches names of fields that may hold a credential. It is
-// intentionally broad: a field that matches but is safe to return must be
-// listed as an exception together with the reason.
-var sensitiveFieldName = regexp.MustCompile(`(?i)secret|token|passw|pwd|cred|key|auth|private|signature`)
+// fieldClass states how an admin API response treats a field.
+type fieldClass int
 
-// stringField is a string found while walking a structure.
-type stringField struct {
-	path      string
-	sensitive bool // any path element looks like a credential
-	endpoint  bool // may carry user:password@
-	value     reflect.Value
+const (
+	fieldReturned fieldClass = iota + 1 // not a secret, returned as is
+	fieldRedacted                       // secret, never returned
+	fieldEndpoint                       // returned without user:password@
+)
+
+// fieldClasses classifies fields by path. Slice elements have a [] suffix.
+func fieldClasses(returned, redacted, endpoint string) map[string]fieldClass {
+	classes := make(map[string]fieldClass)
+	for class, paths := range map[fieldClass]string{
+		fieldReturned: returned, fieldRedacted: redacted, fieldEndpoint: endpoint,
+	} {
+		for _, path := range strings.Fields(paths) {
+			classes[path] = class
+		}
+	}
+	return classes
 }
 
-// walkStringFields visits every exported string reachable from v. With fill
-// set, it first gives all exported fields a non-zero value, so that nothing is
-// hidden behind a nil pointer or an empty slice.
-func walkStringFields(t *testing.T, v reflect.Value, fill bool) (fields []stringField) {
-	t.Helper()
-	var walk func(v reflect.Value, path string, sensitive bool)
-	walk = func(v reflect.Value, path string, sensitive bool) {
-		if v.Type() == reflect.TypeFor[time.Time]() {
-			if fill {
-				v.Set(reflect.ValueOf(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)))
+// walkFields visits every exported field reachable from v that is not itself
+// a structure, pointer or slice, whatever its type. With fill set, it first
+// allocates pointers and slices, so that nothing stays hidden behind them.
+func walkFields(v reflect.Value, path string, fill bool, visit func(path string, v reflect.Value)) {
+	switch {
+	case v.Kind() == reflect.Struct && v.Type() != reflect.TypeFor[time.Time]():
+		for i := range v.NumField() {
+			// Exported fields of an unexported embedded structure are
+			// marshaled as well.
+			if f := v.Type().Field(i); f.IsExported() || f.Anonymous {
+				walkFields(v.Field(i), strings.TrimPrefix(path+"."+f.Name, "."), fill, visit)
 			}
+		}
+	case v.Kind() == reflect.Pointer:
+		if fill {
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		if !v.IsNil() {
+			walkFields(v.Elem(), path, fill, visit)
+		}
+	case v.Kind() == reflect.Slice:
+		if fill {
+			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+		}
+		for i := range v.Len() {
+			walkFields(v.Index(i), path+"[]", fill, visit)
+		}
+	default:
+		visit(path, v)
+	}
+}
+
+// fillFields sets all fields of the structure v to distinct non-zero values
+// and returns them by path. Endpoints get the value of endpoint. It reports
+// every field that classes does not list and every entry without a field.
+func fillFields(v reflect.Value, classes map[string]fieldClass, endpoint string) (values map[string]any, problems []string) {
+	values = make(map[string]any)
+	walkFields(v, "", true, func(path string, v reflect.Value) {
+		n := len(values) + 1
+		switch {
+		case classes[path] == 0:
+			problems = append(problems, fmt.Sprintf("%s (%s) is not classified: decide whether an admin API may return it", path, v.Type()))
+			return
+		case classes[path] == fieldEndpoint && v.Kind() == reflect.String:
+			v.SetString(endpoint)
+		case v.Kind() == reflect.String:
+			v.SetString("fake:" + path)
+		case v.Kind() == reflect.Bool:
+			v.SetBool(true)
+		case v.CanInt():
+			v.SetInt(int64(n))
+		case v.Type() == reflect.TypeFor[time.Time]():
+			v.Set(reflect.ValueOf(time.Date(2020, 1, 2, 3, 4, n, 0, time.UTC)))
+		default:
+			problems = append(problems, fmt.Sprintf("%s: extend fillFields to set a %s", path, v.Type()))
 			return
 		}
-		switch v.Kind() {
-		case reflect.String:
-			endpoint := strings.HasSuffix(strings.ToLower(path), "endpoint")
-			if fill {
-				if endpoint {
-					v.SetString("https://fake-user:fake-password@" + strings.ToLower(path) + ".example.com/hook?a=b")
-				} else {
-					v.SetString("fake:" + path)
-				}
-			}
-			fields = append(fields, stringField{path, sensitive, endpoint, v})
-		case reflect.Struct:
-			for i := range v.NumField() {
-				f := v.Type().Field(i)
-				if !f.IsExported() {
-					continue
-				}
-				name := strings.TrimPrefix(path+"."+f.Name, ".")
-				tags := f.Tag.Get("yaml") + " " + f.Tag.Get("json") + " " + f.Tag.Get("xml")
-				walk(v.Field(i), name, sensitive || sensitiveFieldName.MatchString(f.Name+" "+tags))
-			}
-		case reflect.Pointer:
-			if fill {
-				v.Set(reflect.New(v.Type().Elem()))
-			}
-			if !v.IsNil() {
-				walk(v.Elem(), path, sensitive)
-			}
-		case reflect.Slice:
-			if fill {
-				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
-			}
-			for i := range v.Len() {
-				walk(v.Index(i), path+"[]", sensitive)
-			}
-		case reflect.Bool:
-			if fill {
-				v.SetBool(true)
-			}
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			if fill {
-				v.SetInt(7)
-			}
-		default:
-			t.Fatalf("%s: extend walkStringFields to handle kind %s", path, v.Kind())
+		values[path] = v.Interface()
+	})
+	for path := range classes {
+		if _, ok := values[path]; !ok {
+			problems = append(problems, path+" is classified but was not found")
 		}
 	}
-	walk(v, "", false)
-	return fields
+	return values, problems
 }
 
-// Every string in a batch job definition whose name looks like a credential
-// must be redacted. A new field fails this test until it is either redacted or
-// listed below with a reason.
+// The structure tests below rely on fillFields to notice any new field.
+func TestFillFieldsReportsUnclassified(t *testing.T) {
+	type embedded struct{ Promoted string }
+	type inner struct{ Value string }
+	var v struct {
+		embedded
+		Known         string
+		SessionCookie *string
+		Names         []string
+		Nested        struct{ List []*inner }
+		Count         int
+		Enabled       *bool
+		Expires       time.Time
+		Raw           []byte
+		Headers       map[string]string
+		Any           any
+		unexported    string
+	}
+	v.unexported = "not marshaled"
+	_, problems := fillFields(reflect.ValueOf(&v).Elem(), fieldClasses("Known Removed", "", ""), "")
+	got := make([]string, 0, len(problems))
+	for _, problem := range problems {
+		path, _, _ := strings.Cut(problem, " ")
+		got = append(got, path)
+	}
+	slices.Sort(got)
+	want := strings.Fields("Any Count Enabled Expires Headers Names[] Nested.List[].Value Raw[] Removed SessionCookie embedded.Promoted")
+	if !slices.Equal(got, want) {
+		t.Errorf("reported %q, want %q", got, want)
+	}
+}
+
+// batchJobFields lists every field of a batch job definition. Access keys
+// identify an account, KMS keys are named by their ID, and the KMS context is
+// authenticated but not secret; the keys and values of filters are object
+// names, tags and metadata to match.
+var batchJobFields = fieldClasses(`
+	ID User Started
+
+	Replicate.APIVersion
+	Replicate.Source.Type Replicate.Source.Bucket Replicate.Source.Prefix[] Replicate.Source.Path
+	Replicate.Source.Creds.AccessKey
+	Replicate.Source.Snowball.Disable Replicate.Source.Snowball.Batch Replicate.Source.Snowball.InMemory
+	Replicate.Source.Snowball.Compress Replicate.Source.Snowball.SmallerThan Replicate.Source.Snowball.SkipErrs
+	Replicate.Target.Type Replicate.Target.Bucket Replicate.Target.Prefix Replicate.Target.Path
+	Replicate.Target.Creds.AccessKey
+	Replicate.Flags.Filter.NewerThan Replicate.Flags.Filter.OlderThan
+	Replicate.Flags.Filter.CreatedAfter Replicate.Flags.Filter.CreatedBefore
+	Replicate.Flags.Filter.Tags[].Key Replicate.Flags.Filter.Tags[].Value
+	Replicate.Flags.Filter.Metadata[].Key Replicate.Flags.Filter.Metadata[].Value
+	Replicate.Flags.Retry.Attempts Replicate.Flags.Retry.Delay
+
+	KeyRotate.APIVersion KeyRotate.Bucket KeyRotate.Prefix
+	KeyRotate.Encryption.Type KeyRotate.Encryption.Key KeyRotate.Encryption.Context
+	KeyRotate.Flags.Filter.NewerThan KeyRotate.Flags.Filter.OlderThan
+	KeyRotate.Flags.Filter.CreatedAfter KeyRotate.Flags.Filter.CreatedBefore
+	KeyRotate.Flags.Filter.Tags[].Key KeyRotate.Flags.Filter.Tags[].Value
+	KeyRotate.Flags.Filter.Metadata[].Key KeyRotate.Flags.Filter.Metadata[].Value
+	KeyRotate.Flags.Filter.KMSKeyID
+	KeyRotate.Flags.Retry.Attempts KeyRotate.Flags.Retry.Delay
+
+	Expire.APIVersion Expire.Bucket Expire.Prefix[]
+	Expire.Retry.Attempts Expire.Retry.Delay
+	Expire.Rules[].OlderThan Expire.Rules[].CreatedBefore
+	Expire.Rules[].Tags[].Key Expire.Rules[].Tags[].Value
+	Expire.Rules[].Metadata[].Key Expire.Rules[].Metadata[].Value
+	Expire.Rules[].Size.UpperBound Expire.Rules[].Size.LowerBound
+	Expire.Rules[].Type Expire.Rules[].Name Expire.Rules[].Purge.RetainVersions
+`, `
+	Replicate.Source.Creds.SecretKey Replicate.Source.Creds.SessionToken
+	Replicate.Target.Creds.SecretKey Replicate.Target.Creds.SessionToken
+	Replicate.Flags.Notify.Token
+	KeyRotate.Flags.Notify.Token
+	Expire.NotificationCfg.Token
+`, `
+	Replicate.Source.Endpoint Replicate.Target.Endpoint
+	Replicate.Flags.Notify.Endpoint
+	KeyRotate.Flags.Notify.Endpoint
+	Expire.NotificationCfg.Endpoint
+`)
+
+// Every field of a batch job definition must be classified, and treated by
+// RedactSensitive as classified. A new field of any type fails this test.
 func TestBatchJobRedactSensitiveAllFields(t *testing.T) {
-	const (
-		accessKey = "identifies the account, is not a secret"
-		kmsKeyID  = "KMS key name, not key material"
-		filterKey = "name of an object tag or metadata entry"
-	)
-	for _, tc := range []struct {
-		name string
-		job  interface{ RedactSensitive() }
-		safe map[string]string
-	}{
-		{"replicate", &BatchJobReplicateV1{}, map[string]string{
-			"Source.Creds.AccessKey":      accessKey,
-			"Target.Creds.AccessKey":      accessKey,
-			"Flags.Filter.Tags[].Key":     filterKey,
-			"Flags.Filter.Metadata[].Key": filterKey,
-		}},
-		{"keyrotate", &BatchJobKeyRotateV1{}, map[string]string{
-			"Encryption.Key":              kmsKeyID,
-			"Flags.Filter.KMSKeyID":       kmsKeyID,
-			"Flags.Filter.Tags[].Key":     filterKey,
-			"Flags.Filter.Metadata[].Key": filterKey,
-		}},
-		{"expire", &BatchJobExpire{}, map[string]string{
-			"Rules[].Tags[].Key":     filterKey,
-			"Rules[].Metadata[].Key": filterKey,
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			v := reflect.ValueOf(tc.job).Elem()
-			before := make(map[string]string)
-			for _, f := range walkStringFields(t, v, true) {
-				before[f.path] = f.value.String()
-			}
-
-			tc.job.RedactSensitive()
-
-			for _, f := range walkStringFields(t, v, false) {
-				_, safe := tc.safe[f.path]
-				delete(tc.safe, f.path)
-				got, want := f.value.String(), before[f.path]
-				switch {
-				case f.sensitive && !safe:
-					want = redactedText
-				case f.endpoint:
-					want = strings.Replace(want, "fake-password", redactedText, 1)
-				}
-				if got != want {
-					t.Errorf("%s = %q, want %q", f.path, got, want)
-				}
-			}
-			for path := range tc.safe {
-				t.Errorf("exception for %s does not match any field", path)
-			}
-		})
+	var job BatchJobRequest
+	v := reflect.ValueOf(&job).Elem()
+	values, problems := fillFields(v, batchJobFields, "https://FAKE-user:FAKE-password@h.example.com/hook?a=b")
+	for _, problem := range problems {
+		t.Error(problem)
 	}
 
-	// The three definitions above must be all there are.
-	req := reflect.TypeFor[BatchJobRequest]()
-	for i := range req.NumField() {
-		f := req.Field(i)
-		if !f.IsExported() || f.Tag.Get("yaml") == "-" {
-			continue
+	job.RedactSensitive()
+
+	walkFields(v, "", false, func(path string, v reflect.Value) {
+		want := values[path]
+		switch batchJobFields[path] {
+		case fieldRedacted:
+			want = redactedText
+		case fieldEndpoint:
+			want = "https://" + redactedText + "@h.example.com/hook?a=b"
 		}
-		switch f.Name {
-		case "Replicate", "KeyRotate", "Expire":
-		default:
-			t.Errorf("BatchJobRequest.%s is returned by DescribeBatchJob but not covered here", f.Name)
+		if got := v.Interface(); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
 		}
+	})
+}
+
+// endpointTests is used for all endpoints returned by admin APIs. Secrets in
+// it start with FAKE.
+var endpointTests = []struct{ endpoint, want string }{
+	// No user information: unchanged, including any @ in a path or query.
+	{"", ""},
+	{"https://h.example.com", "https://h.example.com"},
+	{"h.example.com", "h.example.com"},
+	{"h.example.com:9000", "h.example.com:9000"},
+	{"h.example.com:9000/", "h.example.com:9000/"},
+	{"127.0.0.1:9000", "127.0.0.1:9000"},
+	{"[2001:db8::1]:9000", "[2001:db8::1]:9000"},
+	{"http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag", "http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag"},
+	{"https://h.example.com/user@example.com?to=a:b@example.com#c@d", "https://h.example.com/user@example.com?to=a:b@example.com#c@d"},
+	{"h.example.com:9000/user@example.com", "h.example.com:9000/user@example.com"},
+	{"h.example.com:9000?to=a:b@example.com", "h.example.com:9000?to=a:b@example.com"},
+	{"h.example.com:9000#a@b", "h.example.com:9000#a@b"},
+	{"https://h.example.com/a%40b", "https://h.example.com/a%40b"},
+	{"https://h.example.com/a//b@c", "https://h.example.com/a//b@c"},
+	{"h.example.com?u=http://a@b", "h.example.com?u=http://a@b"},
+	{"https://@h.example.com", "https://@h.example.com"},
+	{"not a url", "not a url"},
+
+	// A token may be in the user name, with a fixed or no password.
+	{"https://FAKE-token:x-oauth-basic@h.example.com:8443/p?q=1#f", "https://" + redactedText + "@h.example.com:8443/p?q=1#f"},
+	{"https://user:FAKE-password@h.example.com", "https://" + redactedText + "@h.example.com"},
+	{"HTTPS://FAKE-token:x@h.example.com", "HTTPS://" + redactedText + "@h.example.com"},
+	{"https://FAKE-token@h.example.com", "https://" + redactedText + "@h.example.com"},
+	{"https://FAKE-token:@h.example.com", "https://" + redactedText + "@h.example.com"},
+	{"https://:FAKE-password@h.example.com", "https://" + redactedText + "@h.example.com"},
+	{"https://FAKE%2Dtoken:FAKE%40pass%2Fword@h.example.com/a%2Fb", "https://" + redactedText + "@h.example.com/a%2Fb"},
+	{"https://user:FAKE:pass@word@h.example.com?a@b", "https://" + redactedText + "@h.example.com?a@b"},
+	{"//FAKE-token:x@h.example.com", "//" + redactedText + "@h.example.com"},
+
+	// Without a scheme, as in replication targets.
+	{"FAKE-token:x@h.example.com:9000", redactedText + "@h.example.com:9000"},
+	{"user:FAKE-password@h.example.com", redactedText + "@h.example.com"},
+	{"FAKE-token@h.example.com:9000", redactedText + "@h.example.com:9000"},
+	{"FAKE-token:@127.0.0.1:9000/", redactedText + "@127.0.0.1:9000/"},
+	{":FAKE-password@[2001:db8::1]:9000", redactedText + "@[2001:db8::1]:9000"},
+	{"FAKE%2Dtoken:FAKE%40password@h.example.com:9000", redactedText + "@h.example.com:9000"},
+	{"FAKE-token:x@h.example.com?a=b@c", redactedText + "@h.example.com?a=b@c"},
+	{"http:FAKE-token:x@h.example.com", redactedText + "@h.example.com"},
+
+	// Not usable as an endpoint, but still stored and returned.
+	{"FAKE-token://x@h.example.com", redactedText + "@h.example.com"},
+	{"ftp://FAKE-token:x@h.example.com", redactedText + "@h.example.com"},
+	{"https://user:FAKE/password@h.example.com", redactedText},
+	{"user:FAKE/password@h.example.com", redactedText},
+	{"https://user:FAKE%zzpassword@h.example.com", redactedText},
+	{"https://user:FAKE pass\\word@h.example.com", redactedText},
+	{"https://user:FAKE-password%40h.example.com", redactedText},
+	{"https:/FAKE-token:x@h.example.com", redactedText},
+	{"https:///FAKE-token:x@h.example.com", redactedText},
+	{"http://https://FAKE-token:x@h.example.com", redactedText},
+}
+
+// batchJobEndpoints returns a job of each type, by ID, with all endpoints set.
+func batchJobEndpoints(endpoint string) map[string]*BatchJobRequest {
+	repl, rotate, expire := &BatchJobReplicateV1{}, &BatchJobKeyRotateV1{}, &BatchJobExpire{}
+	repl.Source.Endpoint, repl.Target.Endpoint, repl.Flags.Notify.Endpoint = endpoint, endpoint, endpoint
+	rotate.Flags.Notify.Endpoint = endpoint
+	expire.NotificationCfg.Endpoint = endpoint
+	return map[string]*BatchJobRequest{
+		"replicate-test": {ID: "replicate-test", Replicate: repl},
+		"keyrotate-test": {ID: "keyrotate-test", KeyRotate: rotate},
+		"expire-test":    {ID: "expire-test", Expire: expire},
 	}
 }
 
 func TestBatchJobRedactSensitiveEndpoint(t *testing.T) {
+	for _, tc := range endpointTests {
+		want := batchJobEndpoints(tc.want)
+		for id, job := range batchJobEndpoints(tc.endpoint) {
+			job.RedactSensitive()
+			if !reflect.DeepEqual(job, want[id]) {
+				got, _ := yaml.Marshal(job)
+				t.Errorf("%s with endpoint %q, want %q:\n%s", id, tc.endpoint, tc.want, got)
+			}
+			// Redacting twice changes nothing.
+			job.RedactSensitive()
+			if !reflect.DeepEqual(job, want[id]) {
+				t.Errorf("%s with endpoint %q: second redaction differs", id, tc.endpoint)
+			}
+		}
+	}
+}
+
+// DescribeBatchJob must not return credentials that are part of an endpoint.
+// Storing jobs is slow, so this uses only some of endpointTests.
+func TestDescribeBatchJobRedactsEndpoints(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bed, err := prepareAdminErasureTestBed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+
 	for _, tc := range []struct{ endpoint, want string }{
-		{"", ""},
-		{"https://notify.example.com", "https://notify.example.com"},
-		{"http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag", "http://127.0.0.1:9000/a%2Fb/?x=1&x=2#frag"},
-		{"https://notify.example.com/user@example.com?to=a:b@example.com", "https://notify.example.com/user@example.com?to=a:b@example.com"},
-		{"not a url", "not a url"},
-		{"https://user:fake-password@h.example.com:8443/p?q=1#f", "https://user:" + redactedText + "@h.example.com:8443/p?q=1#f"},
-		{"HTTPS://user:fake-password@h.example.com", "HTTPS://user:" + redactedText + "@h.example.com"},
-		{"https://user:fake%2Dpassword@h.example.com", "https://user:" + redactedText + "@h.example.com"},
-		{"https://user:fake:password@h.example.com?a@b", "https://user:" + redactedText + "@h.example.com?a@b"},
-		// A lone name is the whole credential, as with API tokens.
-		{"https://fake-token@h.example.com", "https://" + redactedText + "@h.example.com"},
-		{"https://fake-token:@h.example.com", "https://" + redactedText + "@h.example.com"},
-		{"https://:fake-password@h.example.com", "https://:" + redactedText + "@h.example.com"},
-		// Not usable as a URL, but still stored and returned.
-		{"https://user:fake/password@h.example.com", redactedText},
-		{"user:fake-password@h.example.com", redactedText},
-		{"https://user:fake%zzpassword@h.example.com", redactedText},
+		{"https://h.example.com/a%2Fb/user@example.com?to=a:b@example.com", "https://h.example.com/a%2Fb/user@example.com?to=a:b@example.com"},
+		{"https://FAKE-token:x-oauth-basic@h.example.com/hook", "https://" + redactedText + "@h.example.com/hook"},
+		{"https://FAKE-token@h.example.com/hook", "https://" + redactedText + "@h.example.com/hook"},
+		{"https://FAKE%2Dtoken:FAKE%40password@h.example.com/hook", "https://" + redactedText + "@h.example.com/hook"},
+		{"FAKE-token:x@h.example.com:9000", redactedText + "@h.example.com:9000"},
 	} {
-		job := BatchJobRequest{
-			Replicate: &BatchJobReplicateV1{},
-			KeyRotate: &BatchJobKeyRotateV1{},
-			Expire:    &BatchJobExpire{},
-		}
-		endpoints := map[string]*string{
-			"replicate source": &job.Replicate.Source.Endpoint,
-			"replicate target": &job.Replicate.Target.Endpoint,
-			"replicate notify": &job.Replicate.Flags.Notify.Endpoint,
-			"keyrotate notify": &job.KeyRotate.Flags.Notify.Endpoint,
-			"expire notify":    &job.Expire.NotificationCfg.Endpoint,
-		}
-		for _, endpoint := range endpoints {
-			*endpoint = tc.endpoint
-		}
-		job.RedactSensitive()
-		for name, endpoint := range endpoints {
-			if *endpoint != tc.want {
-				t.Errorf("%s: %q redacted to %q, want %q", name, tc.endpoint, *endpoint, tc.want)
+		expected := batchJobEndpoints(tc.want)
+		for id, job := range batchJobEndpoints(tc.endpoint) {
+			stored, err := job.MarshalMsg(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := saveConfig(ctx, bed.objLayer, getJobPath(*job), stored); err != nil {
+				t.Fatal(err)
+			}
+			want, err := yaml.Marshal(expected[id])
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := adminTestRequest(t, bed, http.MethodGet, "/describe-job", "jobId="+id, nil)
+			if got := rec.Body.String(); rec.Code != http.StatusOK || got != string(want) || strings.Contains(got, "FAKE") {
+				t.Errorf("%s with endpoint %q: HTTP %d\n%s\nwant\n%s", id, tc.endpoint, rec.Code, got, want)
+			}
+			if got, err := readConfig(ctx, bed.objLayer, getJobPath(*job)); err != nil || !bytes.Equal(got, stored) {
+				t.Errorf("%s with endpoint %q: stored job changed (err %v)", id, tc.endpoint, err)
 			}
 		}
 	}
@@ -391,6 +522,11 @@ func adminTestRequest(t *testing.T, bed *adminErasureTestBed, method, path, rawQ
 	req, err := newTestSignedRequestV4(method, adminPathPrefix+adminAPIVersionPrefix+path+"?"+rawQuery,
 		int64(len(body)), bytes.NewReader(body), globalActiveCred.AccessKey, globalActiveCred.SecretKey, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Some handlers read the form first. The global middlewares, which are not
+	// part of the admin router, have parsed it by then.
+	if err := req.ParseForm(); err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
