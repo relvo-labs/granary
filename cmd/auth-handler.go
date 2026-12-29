@@ -699,8 +699,12 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 	})
 }
 
-func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate time.Time, retMode objectlock.RetMode, byPassSet bool, r *http.Request, cred auth.Credentials, owner bool) (s3Err APIErrorCode) {
-	var retSet bool
+// isPutRetentionAllowed checks that cred may store the given retention on an
+// object. s3:PutObjectRetention is always required. If bypassGovernance is set,
+// the change weakens an active GOVERNANCE retention and also requires
+// s3:BypassGovernanceRetention. Callers must derive bypassGovernance from the
+// stored retention: the bypass header alone grants nothing (issue #187).
+func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate time.Time, retMode objectlock.RetMode, bypassGovernance bool, r *http.Request, cred auth.Credentials, owner bool) (s3Err APIErrorCode) {
 	if cred.AccessKey == "" {
 		return ErrAccessDenied
 	}
@@ -712,19 +716,7 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 	if retDays > 0 {
 		conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
 	}
-	if retMode == objectlock.RetGovernance && byPassSet {
-		byPassSet = globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.BypassGovernanceRetentionAction,
-			BucketName:      bucketName,
-			ObjectName:      objectName,
-			ConditionValues: conditions,
-			IsOwner:         owner,
-			Claims:          cred.Claims,
-		})
-	}
-	if globalIAMSys.IsAllowed(policy.Args{
+	args := policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
 		Action:          policy.PutObjectRetentionAction,
@@ -733,13 +725,17 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 		ObjectName:      objectName,
 		IsOwner:         owner,
 		Claims:          cred.Claims,
-	}) {
-		retSet = true
 	}
-	if byPassSet || retSet {
-		return ErrNone
+	if !globalIAMSys.IsAllowed(args) {
+		return ErrAccessDenied
 	}
-	return ErrAccessDenied
+	if bypassGovernance {
+		args.Action = policy.BypassGovernanceRetentionAction
+		if !globalIAMSys.IsAllowed(args) {
+			return ErrAccessDenied
+		}
+	}
+	return ErrNone
 }
 
 // isPutActionAllowed - check if PUT operation is allowed on the resource, this

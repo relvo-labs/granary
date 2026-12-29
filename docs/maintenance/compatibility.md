@@ -71,3 +71,24 @@ Also:
   them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
+
+## PutObjectRetention requires its own permission
+
+Since [issue #187](https://github.com/relvo-labs/granary/issues/187), every
+`PutObjectRetention` request requires `s3:PutObjectRetention`, as on AWS.
+Accounts that hold only `s3:BypassGovernanceRetention` can no longer change
+retention.
+
+Removing or shortening an active GOVERNANCE retention, or changing its mode,
+requires the `x-amz-bypass-governance-retention: true` header,
+`s3:BypassGovernanceRetention` and `s3:PutObjectRetention`. Extending a
+GOVERNANCE retention requires only `s3:PutObjectRetention`; the header is then
+ignored.
+
+When upgrading, add `s3:PutObjectRetention` to policies of accounts that
+change retention but hold only `s3:BypassGovernanceRetention`, and
+`s3:BypassGovernanceRetention` to those that weaken GOVERNANCE retention but
+hold only `s3:PutObjectRetention`. Deny statements and conditions on either
+action now also apply to requests with the header. A request that removes the
+retention has no `s3:object-lock-remaining-retention-days` value; it was
+previously evaluated with a very large number of days.
