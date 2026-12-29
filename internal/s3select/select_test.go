@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/klauspost/cpuid/v2"
 	"github.com/minio/minio-go/v7"
@@ -2011,4 +2013,32 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 			}
 		})
 	}
+}
+
+type panicOnceResponseWriter struct {
+	*httptest.ResponseRecorder
+	panicked bool
+}
+
+func (w *panicOnceResponseWriter) Write(p []byte) (int, error) {
+	if !w.panicked {
+		w.panicked = true
+		panic("synthetic response failure")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestMessageWriterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		response := &panicOnceResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+		writer := newMessageWriter(response, nil)
+		err := writer.Finish(0, 0)
+		if err == nil || err.Error() != "panic while writing S3 Select response" {
+			t.Fatalf("Finish() = %v, want a response error", err)
+		}
+		want := newErrorMessage([]byte("InternalError"), []byte(err.Error()))
+		if !bytes.Equal(response.Body.Bytes(), want) {
+			t.Fatalf("expected the terminal error event, got %q", response.Body.Bytes())
+		}
+	})
 }

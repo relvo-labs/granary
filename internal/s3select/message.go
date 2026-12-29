@@ -20,6 +20,7 @@ package s3select
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
@@ -257,6 +258,7 @@ type messageWriter struct {
 
 	errCh  chan []byte
 	doneCh chan struct{}
+	err    error // read after doneCh is closed
 }
 
 func (writer *messageWriter) write(data []byte) bool {
@@ -269,14 +271,32 @@ func (writer *messageWriter) write(data []byte) bool {
 }
 
 func (writer *messageWriter) start() {
+	var activePayload *bytes.Buffer
+	defer close(writer.doneCh)
+	defer func() {
+		if recover() != nil {
+			writer.err = errors.New("panic while writing S3 Select response")
+			writer.writePanicError()
+		}
+		if activePayload != nil {
+			bufPool.Put(activePayload)
+		}
+		// Return queued buffers when the response ends early.
+		for len(writer.payloadCh) > 0 {
+			bufPool.Put(<-writer.payloadCh)
+		}
+	}()
 	keepAliveTicker := time.NewTicker(1 * time.Second)
+	defer keepAliveTicker.Stop()
 	var progressTicker *time.Ticker
 	var progressTickerC <-chan time.Time
 	if writer.getProgressFunc != nil {
 		progressTicker = time.NewTicker(1 * time.Minute)
+		defer progressTicker.Stop()
 		progressTickerC = progressTicker.C
 	}
 	recordStagingTicker := time.NewTicker(500 * time.Millisecond)
+	defer recordStagingTicker.Stop()
 
 	// Exit conditions:
 	//
@@ -317,6 +337,7 @@ func (writer *messageWriter) start() {
 				}
 				writer.write(endMessage)
 			} else {
+				activePayload = payload
 				for payload.Len() > 0 {
 					copiedLen := copy(writer.payloadBuffer[writer.payloadBufferIndex:], payload.Bytes())
 					writer.payloadBufferIndex += copiedLen
@@ -333,6 +354,7 @@ func (writer *messageWriter) start() {
 				}
 
 				bufPool.Put(payload)
+				activePayload = nil
 			}
 
 		case <-recordStagingTicker.C:
@@ -353,19 +375,13 @@ func (writer *messageWriter) start() {
 			}
 		}
 	}
-	close(writer.doneCh)
+}
 
-	recordStagingTicker.Stop()
-	keepAliveTicker.Stop()
-	if progressTicker != nil {
-		progressTicker.Stop()
-	}
-
-	// Whatever drain the payloadCh to prevent from memory leaking.
-	for len(writer.payloadCh) > 0 {
-		payload := <-writer.payloadCh
-		bufPool.Put(payload)
-	}
+// The response writer itself may have panicked. A failed attempt to send a
+// terminal error must still let the request finish.
+func (writer *messageWriter) writePanicError() {
+	defer func() { _ = recover() }()
+	writer.write(newErrorMessage([]byte("InternalError"), []byte(writer.err.Error())))
 }
 
 // Sends a single whole record.
@@ -374,6 +390,9 @@ func (writer *messageWriter) SendRecord(payload *bytes.Buffer) error {
 	case writer.payloadCh <- payload:
 		return nil
 	case <-writer.doneCh:
+		if writer.err != nil {
+			return writer.err
+		}
 		return fmt.Errorf("messageWriter is done")
 	}
 }
@@ -396,6 +415,9 @@ func (writer *messageWriter) flushRecords() bool {
 func (writer *messageWriter) Finish(bytesScanned, bytesProcessed int64) error {
 	select {
 	case <-writer.doneCh:
+		if writer.err != nil {
+			return writer.err
+		}
 		return fmt.Errorf("messageWriter is done")
 	default:
 		writer.finBytesScanned = bytesScanned
@@ -403,18 +425,21 @@ func (writer *messageWriter) Finish(bytesScanned, bytesProcessed int64) error {
 		close(writer.payloadCh)
 		// Wait until the `start` go-routine is done.
 		<-writer.doneCh
-		return nil
+		return writer.err
 	}
 }
 
 func (writer *messageWriter) FinishWithError(errorCode, errorMessage string) error {
 	select {
 	case <-writer.doneCh:
+		if writer.err != nil {
+			return writer.err
+		}
 		return fmt.Errorf("messageWriter is done")
 	case writer.errCh <- newErrorMessage([]byte(errorCode), []byte(errorMessage)):
 		// Wait until the `start` go-routine is done.
 		<-writer.doneCh
-		return nil
+		return writer.err
 	}
 }
 

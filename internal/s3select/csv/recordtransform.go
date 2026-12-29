@@ -22,73 +22,121 @@ import (
 	"io"
 )
 
-// recordTransform will convert records to always have newline records.
+// recordTransform normalizes the full delimiter byte sequence to a newline.
 type recordTransform struct {
-	reader io.Reader
-	// recordDelimiter can be up to 2 characters.
+	reader          io.Reader
 	recordDelimiter []byte
-	oneByte         []byte
-	useOneByte      bool
+
+	buffer  []byte
+	input   []byte
+	readErr error
+
+	// matched bytes are a prefix of recordDelimiter. If the match fails,
+	// literal contains the bytes to emit before consuming any more input.
+	fallback []int
+	matched  int
+	literal  []byte
 }
 
-func (rr *recordTransform) Read(p []byte) (n int, err error) {
-	if rr.useOneByte {
-		p[0] = rr.oneByte[0]
-		rr.useOneByte = false
-		n, err = rr.reader.Read(p[1:])
-		n++
-	} else {
-		n, err = rr.reader.Read(p)
+func (rr *recordTransform) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-
-	if err != nil {
-		return n, err
-	}
-
-	// Do nothing if record-delimiter is already newline.
-	if string(rr.recordDelimiter) == "\n" {
-		return n, nil
-	}
-
-	// Change record delimiters to newline.
-	if len(rr.recordDelimiter) == 1 {
-		for idx := 0; idx < len(p); {
-			i := bytes.Index(p[idx:], rr.recordDelimiter)
-			if i < 0 {
-				break
+	switch len(rr.recordDelimiter) {
+	case 0:
+		return rr.reader.Read(p)
+	case 1:
+		n, err := rr.reader.Read(p)
+		if delimiter := rr.recordDelimiter[0]; delimiter != '\n' {
+			for i, b := range p[:n] {
+				if b == delimiter {
+					p[i] = '\n'
+				}
 			}
-			idx += i
-			p[idx] = '\n'
 		}
-		return n, nil
-	}
-
-	// 2 characters...
-	for idx := 0; idx < len(p); {
-		i := bytes.Index(p[idx:], rr.recordDelimiter)
-		if i < 0 {
-			break
-		}
-		idx += i
-
-		p[idx] = '\n'
-		p = append(p[:idx+1], p[idx+2:]...)
-		n--
-	}
-
-	if p[n-1] != rr.recordDelimiter[0] {
-		return n, nil
-	}
-
-	if _, err = rr.reader.Read(rr.oneByte); err != nil {
 		return n, err
 	}
 
-	if rr.oneByte[0] == rr.recordDelimiter[1] {
-		p[n-1] = '\n'
-		return n, nil
+	if rr.buffer == nil {
+		rr.buffer = make([]byte, 32<<10)
+		rr.fallback = delimiterFallback(rr.recordDelimiter)
 	}
 
-	rr.useOneByte = true
+	var n int
+	for n < len(p) {
+		if len(rr.literal) > 0 {
+			copied := copy(p[n:], rr.literal)
+			n += copied
+			rr.literal = rr.literal[copied:]
+			continue
+		}
+		if len(rr.input) == 0 {
+			if rr.readErr != nil {
+				if rr.matched > 0 {
+					// No more bytes can complete this match.
+					rr.literal = rr.recordDelimiter[:rr.matched]
+					rr.matched = 0
+					continue
+				}
+				err := rr.readErr
+				rr.readErr = nil
+				return n, err
+			}
+			if n > 0 {
+				return n, nil
+			}
+			read, err := rr.reader.Read(rr.buffer)
+			if read == 0 && err == nil {
+				return 0, nil
+			}
+			rr.input, rr.readErr = rr.buffer[:read], err
+			continue
+		}
+
+		if rr.matched == 0 {
+			// Copy ordinary bytes in bulk up to the next possible delimiter.
+			i := bytes.IndexByte(rr.input, rr.recordDelimiter[0])
+			if i != 0 {
+				if i < 0 {
+					i = len(rr.input)
+				}
+				copied := copy(p[n:], rr.input[:i])
+				n += copied
+				rr.input = rr.input[copied:]
+				continue
+			}
+		}
+
+		if rr.input[0] != rr.recordDelimiter[rr.matched] {
+			keep := rr.fallback[rr.matched-1]
+			rr.literal = rr.recordDelimiter[:rr.matched-keep]
+			rr.matched = keep
+			continue
+		}
+		rr.input = rr.input[1:]
+		rr.matched++
+		if rr.matched == len(rr.recordDelimiter) {
+			p[n] = '\n'
+			n++
+			rr.matched = 0
+		}
+	}
 	return n, nil
+}
+
+// delimiterFallback gives the longest proper prefix of the delimiter that is
+// also a suffix of each scanned prefix. This keeps overlapping matches linear.
+func delimiterFallback(delimiter []byte) []int {
+	fallback := make([]int, len(delimiter))
+	for i := 1; i < len(delimiter); i++ {
+		keep := fallback[i-1]
+		for keep > 0 && delimiter[keep] != delimiter[i] {
+			keep = fallback[keep-1]
+		}
+		if delimiter[keep] == delimiter[i] {
+			keep++
+		}
+		fallback[i] = keep
+	}
+	return fallback
 }

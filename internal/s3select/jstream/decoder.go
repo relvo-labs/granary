@@ -3,6 +3,7 @@ package jstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strconv"
 	"sync/atomic"
@@ -149,6 +150,18 @@ func (d *Decoder) MaxDepth(n int) *Decoder {
 // Decode parses the JSON-encoded data and returns an interface value
 func (d *Decoder) decode() {
 	defer close(d.metaCh)
+	defer func() {
+		if recover() != nil {
+			d.err = errors.New("panic while decoding JSON input")
+		}
+		d.stopScan()
+		if parseErr, ok := d.err.(DecoderError); ok {
+			parseErr.readerErr = d.readerErr
+			d.err = parseErr
+		} else if d.err == nil {
+			d.err = d.readerErr
+		}
+	}()
 	d.skipSpaces()
 	for d.remaining() > 0 {
 		_, err := d.emitAny()
@@ -382,9 +395,6 @@ func (d *Decoder) number() (float64, error) {
 		d.scratch.add(c)
 
 		for {
-			if d.remaining() == 0 {
-				return 0, d.mkError(ErrUnexpectedEOF)
-			}
 			if c = d.next(); c < '0' || c > '9' {
 				break
 			}
@@ -670,6 +680,5 @@ func (d *Decoder) mkError(err DecoderError, context ...string) error {
 	err.atChar = d.cur()
 	err.pos[0] = d.lineNo + 1
 	err.pos[1] = int(d.pos - d.lineStart)
-	err.readerErr = d.readerErr
 	return err
 }

@@ -22,6 +22,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/minio/simdjson-go"
 	"github.com/relvo-labs/granary/internal/s3select/json"
@@ -183,4 +184,22 @@ func TestReaderValidInputUnchanged(t *testing.T) {
 	if len(recs) != n {
 		t.Fatalf("want %d records, got %d", n, len(recs))
 	}
+}
+
+type panicInput struct{}
+
+func (panicInput) Read([]byte) (int, error) { panic("synthetic read failure") }
+
+func TestSIMDReaderPanic(t *testing.T) {
+	requireSIMD(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := NewReader(io.NopCloser(panicInput{}), linesArgs())
+		defer r.Close()
+		_, err := r.Read(nil)
+		var parsingErr *s3Error
+		if !errors.As(err, &parsingErr) || parsingErr.ErrorCode() != "JSONParsingError" ||
+			parsingErr.Cause().Error() != "panic while reading SIMD JSON input" {
+			t.Fatalf("expected a query error after injected panic, got %v", err)
+		}
+	})
 }

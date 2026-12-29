@@ -2,7 +2,10 @@ package jstream
 
 import (
 	"bytes"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 )
 
 func mkReader(s string) *bytes.Reader { return bytes.NewReader([]byte(s)) }
@@ -272,5 +275,43 @@ func TestDecoderMaxDepth(t *testing.T) {
 		if !test.mustFail && err != nil {
 			t.Fatalf("unexpected error: %q", err)
 		}
+	}
+}
+
+func TestDecoderPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := NewDecoder(mkReader(`"text"`), 0)
+		d.scratch = nil // Inject a failure in the decoding goroutine.
+		for range d.Stream() {
+		}
+		if err := d.Err(); err == nil || err.Error() != "panic while decoding JSON input" {
+			t.Fatalf("Err() = %v, want a decoder error", err)
+		}
+	})
+}
+
+func TestDecoderNumberAtEOF(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  float64
+	}{
+		{"42", 42},
+		{"1.25", 1.25},
+		{"3e2", 300},
+	} {
+		t.Run(tt.input, func(t *testing.T) {
+			d := NewDecoder(iotest.DataErrReader(strings.NewReader(tt.input)), 0)
+			values := d.Stream()
+			first := <-values
+			if first == nil || first.Value != tt.want {
+				t.Fatalf("first value = %#v, want %v", first, tt.want)
+			}
+			if v, ok := <-values; ok {
+				t.Fatalf("unexpected additional value: %#v", v)
+			}
+			if err := d.Err(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
