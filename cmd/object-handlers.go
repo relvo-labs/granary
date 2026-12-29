@@ -1313,7 +1313,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	dstSc := r.Header.Get(xhttp.AmzStorageClass)
+	// Use the class that was authorized and will be recorded, which can come
+	// from the query, so that changing it in place also rewrites the data (#147).
+	var dstSc string
+	if class := copyObjectStorageClassCondition(r); len(class) > 0 {
+		dstSc = class[0]
+	}
 
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(dstBucket)
