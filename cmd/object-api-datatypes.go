@@ -366,8 +366,9 @@ type ReplicateObjectInfo struct {
 // - encrypted
 // - compressed
 type MultipartInfo struct {
-	// Destination version selected at initiation, also used by completion.
-	VersionID string
+	// Version that completing the upload writes, set only by GetMultipartInfo.
+	// It never leaves this server, so it is not part of the encoded form.
+	VersionID string `msg:"-"`
 
 	// Name of the bucket.
 	Bucket string

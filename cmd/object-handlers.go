@@ -1422,11 +1422,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 	}
 
+	// Preparing the new metadata removes the lock stored with the source.
+	storedLock := storedObjectLockMetadata(srcInfo.UserDefined)
+
+	// CopyObject updates the source version in place only if the destination
+	// names the same version, or if the bucket keeps a single version.
+	// Otherwise the copy creates a version.
+	sameVersion := cpSrcDstSame && srcOpts.VersionID == dstOpts.VersionID &&
+		(dstOpts.VersionID != "" || !dstOpts.Versioned) &&
+		(srcInfo.VersionID == dstOpts.VersionID || (srcInfo.VersionID == "" && dstOpts.VersionID == nullVersionID))
+
 	// The replica-status gate above checked ReplicateObject permission.
 	// Metadata replication is a self-copy of the exact destination version.
-	metadataReplication := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() && cpSrcDstSame &&
-		srcOpts.VersionID == dstOpts.VersionID &&
-		(srcInfo.VersionID == dstOpts.VersionID || (srcInfo.VersionID == "" && dstOpts.VersionID == nullVersionID))
+	metadataReplication := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() && sameVersion
 
 	// maximum Upload size for object in a single CopyObject operation.
 	if isMaxObjectSize(srcInfo.Size) {
@@ -1683,6 +1691,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// Keep the existing self-copy validation rule, which precedes checksum
 	// recalculation, while resolving the final write type for Object Lock.
 	metadataOnlyForCopyValidation := srcInfo.metadataOnly && !srcInfo.Legacy
+	replicationOp := replication.ObjectReplicationType
+	if srcInfo.metadataOnly {
+		replicationOp = replication.MetadataReplicationType
+	}
 	if srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet() {
 		srcInfo.metadataOnly = false
 	}
@@ -1750,46 +1762,39 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	// apply default bucket configuration/governance headers for dest side.
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowedWithOpts(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, dstOpts, metadataReplication && srcInfo.metadataOnly)
-	if s3Err == ErrNone && retentionMode.Valid() {
-		lastretentionTimestamp := srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp]
-		if dstOpts.ReplicationRequest {
-			srcTimestamp := dstOpts.ReplicationSourceRetentionTimestamp
-			if !srcTimestamp.IsZero() {
-				ondiskTimestamp, err := time.Parse(time.RFC3339Nano, lastretentionTimestamp)
-				// update retention metadata only if replica  timestamp is newer than what's on disk
-				if err != nil || (err == nil && ondiskTimestamp.Before(srcTimestamp)) {
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
-					srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = srcTimestamp.UTC().Format(time.RFC3339Nano)
-				}
+	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+		opts:         &dstOpts,
+		metadataOnly: metadataReplication && srcInfo.metadataOnly,
+	})
+	if s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+	if dstOpts.ReplicationRequest || metadataReplication {
+		lock := replicatedObjectLock{
+			mode: retentionMode, date: retentionDate, legalHold: legalHold,
+			retentionTime: dstOpts.ReplicationSourceRetentionTimestamp,
+			legalHoldTime: dstOpts.ReplicationSourceLegalholdTimestamp,
+		}
+		if sameVersion {
+			oi := ObjectInfo{Bucket: dstBucket, Name: dstObject, VersionID: dstOpts.VersionID}
+			if err = lock.applyToStoredVersion(ctx, r, oi, storedLock, srcInfo.UserDefined); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
 			}
 		} else {
+			lock.applyToNewVersion(srcInfo.UserDefined)
+		}
+	} else {
+		if retentionMode.Valid() {
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
 			srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
-	}
-
-	if s3Err == ErrNone && legalHold.Status.Valid() {
-		lastLegalHoldTimestamp := srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp]
-		if dstOpts.ReplicationRequest {
-			srcTimestamp := dstOpts.ReplicationSourceLegalholdTimestamp
-			if !srcTimestamp.IsZero() {
-				ondiskTimestamp, err := time.Parse(time.RFC3339Nano, lastLegalHoldTimestamp)
-				// update legalhold metadata only if replica timestamp is newer than what's on disk
-				if err != nil || (err == nil && ondiskTimestamp.Before(srcTimestamp)) {
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(legalHold.Status)
-					srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = srcTimestamp.Format(time.RFC3339Nano)
-				}
-			}
-		} else {
+		if legalHold.Status.Valid() {
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(legalHold.Status)
+			srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
-	}
-	if s3Err != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
 	}
 	if rs := r.Header.Get(xhttp.AmzBucketReplicationStatus); rs == replication.Replica.String() {
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicaStatus] = replication.Replica.String()
@@ -1797,11 +1802,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.UserDefined[xhttp.AmzBucketReplicationStatus] = rs
 	}
 
-	op := replication.ObjectReplicationType
-	if srcInfo.metadataOnly {
-		op = replication.MetadataReplicationType
-	}
-	if dsc := mustReplicate(ctx, dstBucket, dstObject, srcInfo.getMustReplicateOptions(op, dstOpts)); dsc.ReplicateAny() {
+	if dsc := mustReplicate(ctx, dstBucket, dstObject, srcInfo.getMustReplicateOptions(replicationOp, dstOpts)); dsc.ReplicateAny() {
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp] = UTCNow().Format(time.RFC3339Nano)
 	}
@@ -2227,7 +2228,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms)
+	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+		opts:    &opts,
+		replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
+	})
 	if s3Err == ErrNone && retentionMode.Valid() {
 		metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 		metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
@@ -2686,13 +2690,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
-		// putOpts synthesizes a null version for directory markers. As before,
-		// only an explicit entry selector checks an ordinary entry's version.
-		lockOpts := opts
-		if versionID == "" && !authorizedReplication {
-			lockOpts.VersionID = ""
-		}
-		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedWithOpts(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, lockOpts, false)
+		retentionMode, retentionDate, legalHold, s3err := checkObjectLockWriteAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+			opts:    &opts,
+			replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
+		})
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())

@@ -1459,8 +1459,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
 			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
 		}
-		if _, _, _, code := checkPutObjectLockAllowedWithGovernance(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, opts, false, func() APIErrorCode {
-			return postGovernanceBypass
+		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+			opts:             &opts,
+			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
 		}); code != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 			return

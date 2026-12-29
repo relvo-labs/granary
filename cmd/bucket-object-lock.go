@@ -20,8 +20,11 @@ package cmd
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -265,30 +268,36 @@ func replicaRetentionIncomplete(h http.Header, err error) bool {
 // For objects with legal hold header set, the s3:PutObjectLegalHold permission is expected to be set
 // Both legal hold and retention can be applied independently on an object
 func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
-	var opts ObjectOptions
-	// Buckets without Object Lock never parse the request options here.
-	if rcfg, err := globalBucketObjectLockSys.Get(bucket); err == nil && rcfg.LockEnabled {
-		if opts, err = getOpts(ctx, rq, bucket, object); err != nil {
-			return "", objectlock.RetentionDate{}, objectlock.ObjectLegalHold{}, toAPIErrorCode(ctx, err)
-		}
-	}
-	return checkPutObjectLockAllowedWithOpts(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, opts, false)
+	return checkObjectLockWriteAllowed(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, objectLockWrite{})
 }
 
-// checkPutObjectLockAllowedWithOpts checks the effective destination version.
-// Only CopyObject may pass metadataOnly, after resolving the source version and
-// all options that can turn a self-copy into a content write. Request headers
-// alone must never grant the metadata replication exception (#178).
-func checkPutObjectLockAllowedWithOpts(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, opts ObjectOptions, metadataOnly bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
-	return checkPutObjectLockAllowedWithGovernance(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, opts, metadataOnly, func() APIErrorCode {
-		return isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction)
-	})
+// objectLockWrite describes what a request guarded by
+// checkObjectLockWriteAllowed is about to write.
+type objectLockWrite struct {
+	// opts are the options passed to the object layer; their version is the
+	// one being replaced. If nil, they are derived from the request, after
+	// the check that the bucket has Object Lock enabled.
+	opts *ObjectOptions
+
+	// replica is set if the write is stored as a replica although neither the
+	// request headers nor opts say so.
+	replica bool
+
+	// metadataOnly is set by CopyObject after resolving the source version
+	// and every option that can turn a self-copy into a content write.
+	// Request headers alone must never grant this exception (#178).
+	metadataOnly bool
+
+	// governanceBypass decides whether the caller may bypass GOVERNANCE
+	// retention. If nil, the request credentials are checked.
+	governanceBypass func() APIErrorCode
 }
 
-// checkPutObjectLockAllowedWithGovernance also supports POST's already verified
-// policy credentials, which cannot be recovered from an Authorization header.
-// The caller supplies the bypass decision for the effective destination.
-func checkPutObjectLockAllowedWithGovernance(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, opts ObjectOptions, metadataOnly bool, governanceBypass func() APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
+// checkObjectLockWriteAllowed is checkPutObjectLockAllowed for a write whose
+// destination the caller has already resolved. Authorized replication may not
+// replace protected content either; it may only update the metadata of the
+// same version, subject to replicatedObjectLock.
+func checkObjectLockWriteAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, write objectLockWrite) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	var mode objectlock.RetMode
 	var retainDate objectlock.RetentionDate
 	var legalHold objectlock.ObjectLegalHold
@@ -310,13 +319,34 @@ func checkPutObjectLockAllowedWithGovernance(ctx context.Context, rq *http.Reque
 		return mode, retainDate, legalHold, ErrNone
 	}
 
+	var opts ObjectOptions
+	if write.opts != nil {
+		opts = *write.opts
+	} else {
+		if opts, err = getOpts(ctx, rq, bucket, object); err != nil {
+			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
+		}
+		opts.VersionID = putVersionID(object, opts.VersionID)
+	}
+
 	// Only authorized replicas may inherit retention from the source instead of
 	// the bucket default, regardless of which write handler called this guard.
 	replica := rq.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() &&
 		isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.ReplicateObjectAction) == ErrNone
 
-	if opts.VersionID != "" && (!replica || !metadataOnly) {
-		if objInfo, err := getObjectInfoFn(ctx, bucket, object, opts); err == nil {
+	versionID := opts.VersionID
+	if isDirObject(object) && versionID == nullVersionID && !replica && !write.replica && !opts.ReplicationRequest {
+		// Only replication can name a version, so this is the null version
+		// implied for a directory object. Whether ordinary writes may replace
+		// a protected one is tracked in #177.
+		versionID = ""
+	}
+	if versionID != "" && (!replica || !write.metadataOnly) {
+		if objInfo, err := getObjectInfoFn(ctx, bucket, object, ObjectOptions{
+			VersionID:        versionID,
+			Versioned:        opts.Versioned,
+			VersionSuspended: opts.VersionSuspended,
+		}); err == nil {
 			r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
 			t, err := objectlock.UTCNowNTP()
 			if err != nil {
@@ -329,6 +359,12 @@ func checkPutObjectLockAllowedWithGovernance(ctx context.Context, rq *http.Reque
 			if r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
 				if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
 					return mode, retainDate, legalHold, ErrObjectLocked
+				}
+				governanceBypass := write.governanceBypass
+				if governanceBypass == nil {
+					governanceBypass = func() APIErrorCode {
+						return isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction)
+					}
 				}
 				if code := governanceBypass(); code != ErrNone {
 					return mode, retainDate, legalHold, code
@@ -389,6 +425,147 @@ func checkPutObjectLockAllowedWithGovernance(ctx context.Context, rq *http.Reque
 		return "", objectlock.RetentionDate{}, legalHold, ErrNone
 	}
 	return mode, retainDate, legalHold, ErrNone
+}
+
+// Object Lock metadata of a stored version, including the times at which its
+// retention and legal hold were last changed.
+var objectLockMetadataKeys = []string{
+	strings.ToLower(xhttp.AmzObjectLockMode),
+	strings.ToLower(xhttp.AmzObjectLockRetainUntilDate),
+	strings.ToLower(xhttp.AmzObjectLockLegalHold),
+	ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp,
+	ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp,
+}
+
+// storedObjectLockMetadata returns a copy of the Object Lock metadata in
+// metadata, under lowercase keys.
+func storedObjectLockMetadata(metadata map[string]string) map[string]string {
+	stored := make(map[string]string, len(objectLockMetadataKeys))
+	for _, key := range objectLockMetadataKeys {
+		if value, ok := caseInsensitiveMap(metadata).Lookup(key); ok {
+			stored[key] = value
+		}
+	}
+	return stored
+}
+
+// replicatedObjectLock is the Object Lock part of a CopyObject request sent
+// by replication.
+type replicatedObjectLock struct {
+	// Lock requested by the headers, as returned by checkObjectLockWriteAllowed.
+	mode      objectlock.RetMode
+	date      objectlock.RetentionDate
+	legalHold objectlock.ObjectLegalHold
+
+	// Times of the last changes on the source, zero if not sent.
+	retentionTime, legalHoldTime time.Time
+}
+
+// applyToNewVersion sets the requested lock in the metadata of a version that
+// replaces nothing but unprotected content. There is no earlier lock to
+// compare timestamps with.
+func (l replicatedObjectLock) applyToNewVersion(metadata map[string]string) {
+	for _, key := range objectLockMetadataKeys {
+		delete(metadata, key)
+	}
+	if l.mode.Valid() {
+		l.setRetention(metadata, objectlock.ObjectRetention{Mode: l.mode, RetainUntilDate: l.date})
+	}
+	if l.legalHold.Status.Valid() {
+		l.setLegalHold(metadata)
+	}
+}
+
+// applyToStoredVersion merges the requested lock into the metadata of the
+// version oi, whose current lock is stored. A retention or legal hold is
+// replaced only by an explicit value with a newer source timestamp and is
+// otherwise kept as stored, never dropped (#194). A replicated retention
+// follows the same rules as PutObjectRetention (#178).
+func (l replicatedObjectLock) applyToStoredVersion(ctx context.Context, r *http.Request, oi ObjectInfo, stored, metadata map[string]string) error {
+	for _, key := range objectLockMetadataKeys {
+		delete(metadata, key)
+	}
+	maps.Copy(metadata, stored)
+
+	retentionTimeKey := ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp
+	legalHoldTimeKey := ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp
+	// A missing or unreadable time is older than any other.
+	storedRetentionTime, _ := time.Parse(time.RFC3339Nano, stored[retentionTimeKey])
+	storedLegalHoldTime, _ := time.Parse(time.RFC3339Nano, stored[legalHoldTimeKey])
+	storedRetention := objectlock.GetObjectRetentionMeta(stored)
+	storedLegalHold := objectlock.GetObjectLegalHoldMeta(stored)
+
+	// Earlier releases recorded the time of a replicated legal hold as that of
+	// the retention. The stored time then bounds the legal hold, but says
+	// little about the retention.
+	misplaced := storedLegalHold.Status.Valid() && storedLegalHoldTime.IsZero() && !storedRetentionTime.IsZero()
+	if misplaced {
+		storedLegalHoldTime = storedRetentionTime
+	}
+
+	if requested, ok := l.requestedRetention(r.Header); ok && !l.retentionTime.IsZero() {
+		apply := l.retentionTime.After(storedRetentionTime)
+		if !apply && misplaced {
+			apply = requested.Mode.Valid() && requested.Mode == storedRetention.Mode &&
+				!requested.RetainUntilDate.Before(storedRetention.RetainUntilDate.Time)
+		}
+		if apply {
+			if storedRetention.Mode.Valid() {
+				reqInfo := logger.GetReqInfo(ctx)
+				oi.UserDefined = stored
+				if err := enforceRetentionBypassForPut(ctx, r, oi, &requested, reqInfo.Cred, reqInfo.Owner); err != nil {
+					return err
+				}
+			}
+			l.setRetention(metadata, requested)
+		}
+	}
+
+	if objectlock.IsObjectLockLegalHoldRequested(r.Header) && l.legalHold.Status.Valid() && !l.legalHoldTime.IsZero() {
+		switch {
+		case l.legalHoldTime.After(storedLegalHoldTime),
+			misplaced && l.legalHold.Status == objectlock.LegalHoldOn && storedLegalHold.Status != objectlock.LegalHoldOn:
+			l.setLegalHold(metadata)
+		case misplaced:
+			metadata[legalHoldTimeKey] = stored[retentionTimeKey]
+		}
+	}
+	return nil
+}
+
+// requestedRetention returns the retention that the headers explicitly ask
+// for. Replication sends both headers empty after the retention was removed
+// on the source; a missing or incomplete pair requests nothing.
+func (l replicatedObjectLock) requestedRetention(h http.Header) (objectlock.ObjectRetention, bool) {
+	if !objectlock.IsObjectLockRetentionRequested(h) {
+		return objectlock.ObjectRetention{}, false
+	}
+	if l.mode.Valid() {
+		return objectlock.ObjectRetention{Mode: l.mode, RetainUntilDate: l.date}, true
+	}
+	_, mode := h[xhttp.AmzObjectLockMode]
+	_, date := h[xhttp.AmzObjectLockRetainUntilDate]
+	return objectlock.ObjectRetention{}, mode && date &&
+		h.Get(xhttp.AmzObjectLockMode) == "" && h.Get(xhttp.AmzObjectLockRetainUntilDate) == ""
+}
+
+func (l replicatedObjectLock) setRetention(metadata map[string]string, retention objectlock.ObjectRetention) {
+	var date string
+	if retention.Mode.Valid() {
+		date = amztime.ISO8601Format(retention.RetainUntilDate.UTC())
+	}
+	metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retention.Mode)
+	metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = date
+	if !l.retentionTime.IsZero() {
+		metadata[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = l.retentionTime.UTC().Format(time.RFC3339Nano)
+	}
+}
+
+func (l replicatedObjectLock) setLegalHold(metadata map[string]string) {
+	metadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(l.legalHold.Status)
+	if !l.legalHoldTime.IsZero() {
+		metadata[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = l.legalHoldTime.UTC().Format(time.RFC3339Nano)
+	}
 }
 
 // NewBucketObjectLockSys returns initialized BucketObjectLockSys

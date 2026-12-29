@@ -78,7 +78,12 @@ Since issue #178, `s3:ReplicateObject` and `X-Amz-Replication-Status: REPLICA`
 do not permit replacing the content of an existing version protected by active
 COMPLIANCE retention or legal hold. Active GOVERNANCE retention requires both
 `X-Amz-Bypass-Governance-Retention: true` and
-`s3:BypassGovernanceRetention`; ordinary replication sends no bypass.
+`s3:BypassGovernanceRetention`; replication sends no bypass. The GOVERNANCE
+check covers every request that writes to an existing version, not only those
+marked `REPLICA`: replication requests without that status, such as batch
+replication, and multipart completion are checked too. The check uses the
+version actually written, including the null version of a directory object
+(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
 
 Only metadata-only CopyObject replication within the same bucket, object and
 version may synchronize tags, retention, legal hold and other metadata.
@@ -86,8 +91,32 @@ Copies that rewrite data (including storage class or checksum changes) are
 content writes and are subject to the lock. Missing destination versions and
 unprotected versions continue to accept replica content.
 
-When upgrading, review replication failures and resync or repair workflows
-that previously replaced protected destination content. Such conflicts now
-fail with the existing WORM error and require manual resolution; periodic
-retries do not override the lock. This change adds no configuration or
-storage-format migration.
+Metadata replication treats the lock of the destination version as follows
+(issues #178 and #194):
+
+- A lock that the request does not mention, or that has no newer source
+  timestamp, is kept. Earlier releases dropped the retention when the same
+  version was synchronized again.
+- A retention with a newer source timestamp follows the rules of
+  PutObjectRetention. Extending it is replicated. Shortening or removing
+  COMPLIANCE, or changing its mode, is rejected. Shortening, removing or
+  changing the mode of GOVERNANCE (including to COMPLIANCE) needs a bypass,
+  which replication does not send. After such a change on the source, the
+  replication of that version fails until the destination is changed by hand.
+- A legal hold follows the newer explicit `ON` or `OFF`, and still requires
+  `s3:PutObjectLegalHold`.
+
+When upgrading:
+
+- **Compare the retention of replicated versions on both sides.** A replica
+  that already lost its retention does not get it back by itself; set the
+  retention again, on the source with a new timestamp or on the destination.
+- Review replication failures and resync or repair workflows that previously
+  replaced protected destination content. Such conflicts now fail with the
+  existing WORM error and require manual resolution; periodic retries do not
+  override the lock.
+
+Earlier releases stored the time of a replicated legal hold as the retention
+time. Such versions are read as they are and corrected by the next
+synchronization. This change adds no configuration or storage-format
+migration.
