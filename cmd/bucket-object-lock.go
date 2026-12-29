@@ -265,9 +265,12 @@ func replicaRetentionIncomplete(h http.Header, err error) bool {
 // For objects with legal hold header set, the s3:PutObjectLegalHold permission is expected to be set
 // Both legal hold and retention can be applied independently on an object
 func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
-	opts, err := getOpts(ctx, rq, bucket, object)
-	if err != nil {
-		return "", objectlock.RetentionDate{}, objectlock.ObjectLegalHold{}, toAPIErrorCode(ctx, err)
+	var opts ObjectOptions
+	// Buckets without Object Lock never parse the request options here.
+	if rcfg, err := globalBucketObjectLockSys.Get(bucket); err == nil && rcfg.LockEnabled {
+		if opts, err = getOpts(ctx, rq, bucket, object); err != nil {
+			return "", objectlock.RetentionDate{}, objectlock.ObjectLegalHold{}, toAPIErrorCode(ctx, err)
+		}
 	}
 	return checkPutObjectLockAllowedWithOpts(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, opts, false)
 }

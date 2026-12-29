@@ -164,12 +164,13 @@ func testAPIReplicaLockedContent(obj ObjectLayer, instance, bucket string, route
 				if rec.Code != http.StatusOK {
 					t.Fatalf("metadata HTTP %d: %s", rec.Code, rec.Body.String())
 				}
-				// REPLICA plus ReplicateObject permission also permits metadata
-				// updates without the optional internal replication-request flag.
-				h.Del(xhttp.MinIOSourceReplicationRequest)
-				rec = mpReplicaDo(t, router, http.MethodPut, getCopyObjectURL("", bucket, object)+"?versionId="+oi.VersionID, nil, h, replicator)
-				if rec.Code != http.StatusOK {
-					t.Fatalf("metadata without internal flag HTTP %d: %s", rec.Code, rec.Body.String())
+				// Selecting a version requires a server-side replication request (#160).
+				withoutFlag := h.Clone()
+				withoutFlag.Del(xhttp.MinIOSourceReplicationRequest)
+				withoutFlag.Set(xhttp.AmzObjectTagging, "synced=no")
+				rec = mpReplicaDo(t, router, http.MethodPut, getCopyObjectURL("", bucket, object)+"?versionId="+oi.VersionID, nil, withoutFlag, replicator)
+				if rec.Code != http.StatusBadRequest || mpReplicaErrorCode(t, rec) != "InvalidArgument" {
+					t.Errorf("metadata without replication request HTTP %d: %s", rec.Code, rec.Body.String())
 				}
 				assertContent(t, object, oi.VersionID, "original")
 				after, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{VersionID: oi.VersionID})

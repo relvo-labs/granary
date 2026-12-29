@@ -76,7 +76,6 @@ func TestAPIReplicaPostLockedContent(t *testing.T) {
 		replicaRepairBucket(t, bucket)
 		regular := newSSEReplTestUser(t, bucket, "s3:PutObject")
 		replicator := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
-		bypass := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject", "s3:BypassGovernanceRetention")
 		request := func(t *testing.T, object, query string, cred auth.Credentials, replica, bypassHeader bool) *httptest.ResponseRecorder {
 			t.Helper()
 			var conds []string
@@ -123,52 +122,25 @@ func TestAPIReplicaPostLockedContent(t *testing.T) {
 							cred = replicator
 						}
 						rec := request(t, object, query, cred, replica, false)
-						replicaRepairLocked(t, rec)
+						// POST has no server-side replication transport, so no POST
+						// writer can select a version at all (#160).
+						if rec.Code != http.StatusBadRequest || mpReplicaErrorCode(t, rec) != "InvalidArgument" {
+							t.Errorf("HTTP %d: %s; want 400 InvalidArgument", rec.Code, rec.Body.String())
+						}
 						replicaRepairContent(t, obj, bucket, object, version, "original")
 					})
 				}
 			}
 		}
-		for _, kind := range []string{"unprotected", "missing", "new-version", "governance-bypass", "governance-no-permission"} {
-			t.Run(instance+"/positive/"+kind, func(t *testing.T) {
-				object := "post-positive-" + kind
-				version := mustGetUUID()
-				query := "versionId=" + version
-				if kind != "missing" {
-					lock := ""
-					if strings.HasPrefix(kind, "governance") {
-						lock = "GOVERNANCE"
-					}
-					if kind == "new-version" {
-						lock = "COMPLIANCE"
-					}
-					replicaRepairFixture(t, obj, bucket, object, version, lock)
-				}
-				if kind == "new-version" {
-					query = ""
-				}
-				cred := replicator
-				if kind == "governance-bypass" {
-					cred = bypass
-				}
-				rec := request(t, object, query, cred, true, strings.HasPrefix(kind, "governance"))
-				if kind == "governance-no-permission" {
-					if rec.Code != http.StatusForbidden {
-						t.Errorf("HTTP %d want 403: %s", rec.Code, rec.Body.String())
-					}
-					replicaRepairContent(t, obj, bucket, object, version, "original")
-					return
-				}
-				if rec.Code != http.StatusNoContent {
-					t.Fatalf("POST HTTP %d: %s", rec.Code, rec.Body.String())
-				}
-				if kind == "new-version" {
-					replicaRepairContent(t, obj, bucket, object, version, "original")
-					version = ""
-				}
-				replicaRepairContent(t, obj, bucket, object, version, "post payload")
-			})
-		}
+		t.Run(instance+"/new-version", func(t *testing.T) {
+			oi := replicaRepairFixture(t, obj, bucket, "post-positive", "", "COMPLIANCE")
+			rec := request(t, oi.Name, "", replicator, true, false)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("POST HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			replicaRepairContent(t, obj, bucket, oi.Name, oi.VersionID, "original")
+			replicaRepairContent(t, obj, bucket, oi.Name, "", "post payload")
+		})
 	}})
 }
 
