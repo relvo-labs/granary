@@ -811,3 +811,49 @@ func TestDefaultRetentionStorable(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeRetentionMeta(t *testing.T) {
+	const mode, date = "x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date"
+	for _, tc := range []struct {
+		name       string
+		meta, want map[string]string // want is nil if the metadata is rejected
+	}{
+		{"nil", nil, map[string]string{}},
+		{"no-retention", map[string]string{"x-amz-meta-a": "b"}, map[string]string{"x-amz-meta-a": "b"}},
+		{"cleared", map[string]string{mode: "", date: ""}, map[string]string{mode: "", date: ""}},
+		{"canonical", map[string]string{mode: "COMPLIANCE", date: "2099-01-01T00:00:00.000Z"}, map[string]string{mode: "COMPLIANCE", date: "2099-01-01T00:00:00.000Z"}},
+		{"expired", map[string]string{mode: "GOVERNANCE", date: "2001-01-01T00:00:00Z"}, map[string]string{mode: "GOVERNANCE", date: "2001-01-01T00:00:00.000Z"}},
+		{"offset", map[string]string{mode: "GOVERNANCE", date: "2099-01-01T08:00:00.0009+08:00"}, map[string]string{mode: "GOVERNANCE", date: "2099-01-01T00:00:00.000Z"}},
+		{"header-case", map[string]string{AmzObjectLockMode: "COMPLIANCE", AmzObjectLockRetainUntilDate: "2099-01-01T00:00:00Z"}, map[string]string{AmzObjectLockMode: "COMPLIANCE", AmzObjectLockRetainUntilDate: "2099-01-01T00:00:00.000Z"}},
+		{"unstorable", map[string]string{mode: "COMPLIANCE", date: "10000-01-01T00:00:00.000Z"}, nil},
+		{"unstorable-offset", map[string]string{mode: "COMPLIANCE", date: "9999-12-31T23:59:59-01:00"}, nil},
+		{"unstorable-header-case", map[string]string{AmzObjectLockMode: "COMPLIANCE", AmzObjectLockRetainUntilDate: "10000-01-01T00:00:00.000Z"}, nil},
+		{"unstorable-other-case", map[string]string{"X-AMZ-OBJECT-LOCK-MODE": "COMPLIANCE", "X-AMZ-OBJECT-LOCK-RETAIN-UNTIL-DATE": "10000-01-01T00:00:00.000Z"}, nil},
+		{"unstorable-second-key", map[string]string{mode: "COMPLIANCE", date: "2099-01-01T00:00:00Z", AmzObjectLockRetainUntilDate: "10000-01-01T00:00:00.000Z"}, nil},
+		{"mode-without-date", map[string]string{mode: "COMPLIANCE"}, nil},
+		{"mode-with-empty-date", map[string]string{mode: "GOVERNANCE", date: ""}, nil},
+		// The empty lower-case date is the one that is read back.
+		{"empty-date-first", map[string]string{mode: "GOVERNANCE", date: "", AmzObjectLockRetainUntilDate: "2099-01-01T00:00:00Z"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NormalizeRetentionMeta(tc.meta)
+			if tc.want == nil {
+				if !errors.Is(err, ErrInvalidRetentionDate) {
+					t.Errorf("error %v, want %v", err, ErrInvalidRetentionDate)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.meta) != len(tc.want) {
+				t.Fatalf("metadata %v, want %v", tc.meta, tc.want)
+			}
+			for key, want := range tc.want {
+				if got := tc.meta[key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}

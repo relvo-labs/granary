@@ -119,7 +119,15 @@ back. The latest accepted date is `9999-12-31T23:59:59.999Z`. Earlier releases
 accepted a few dates outside this range, and the retention then counted as
 expired. This applies to `PutObjectRetention` and to the Object Lock headers of
 all writes, including replicas. Dates with a four-digit year in UTC behave as
-before.
+before, with one exception: the date is cut to milliseconds before the check
+that it is in the future, so a date less than one millisecond ahead can now be
+rejected with HTTP 400.
+
+A batch job that replicates from a remote source checks the retention of each
+object in the same way. If the date cannot be read back, or a retention mode
+has no date, that object fails and no destination version is created; the job
+continues with the other objects. Retention that has already expired is copied
+as before.
 
 Retention that an earlier release stored with such a date is not repaired: it
 still counts as expired. Set a new retain-until date on affected versions.
