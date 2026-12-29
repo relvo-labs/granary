@@ -741,6 +741,53 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 	return err
 }
 
+// decommissionExpiryDeletesVersion reports whether this version can be omitted
+// even if the asynchronous expiry task never runs.
+func decommissionExpiryDeletesVersion(action lifecycle.Action, vc *versioning.Versioning, lr objectlock.Retention, obj ObjectInfo) bool {
+	// A lock-enabled bucket can acquire a hold after the listing. Keep its
+	// data on the regular copy path. Tiered versions need their locator for
+	// the scanner to complete expiry, and versions pending purge need replication.
+	if (lr.LockEnabled && !obj.DeleteMarker) || obj.TransitionedObject.Status != "" || !obj.VersionPurgeStatus.Empty() {
+		return false
+	}
+
+	switch action {
+	case lifecycle.DeleteAction:
+		// Enabled versioning creates a delete marker. Suspended versioning
+		// (including excluded prefixes) needs a null delete marker, even
+		// when it replaces a null current version.
+		return vc != nil && vc.Status == "" && obj.IsLatest && !obj.DeleteMarker &&
+			obj.NumVersions == 1 && (obj.VersionID == "" || obj.VersionID == nullVersionID)
+	case lifecycle.DeleteVersionAction:
+		// The evaluator targets an exact noncurrent version or the sole
+		// delete marker. Check the stack shape before omitting either.
+		return obj.VersionID != "" && ((!obj.IsLatest && obj.NumVersions > 1) ||
+			(obj.IsLatest && obj.DeleteMarker && obj.NumVersions == 1))
+	default:
+		// Whole-object expiration requires the complete version stack.
+		return false
+	}
+}
+
+func (z *erasureServerPools) skipDecommissionExpiry(ctx context.Context, bucket string, fi FileInfo, vc *versioning.Versioning, lc *lifecycle.Lifecycle, lr objectlock.Retention, rcfg *replication.Config) bool {
+	if lc == nil {
+		return false
+	}
+	versioned := vc != nil && vc.Versioned(decodeDirObject(fi.Name))
+	obj := fi.ToObjectInfo(bucket, fi.Name, versioned)
+	evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, obj)
+	if evt.Action.DeleteRestored() {
+		// Clean up the temporary copy synchronously and move the version.
+		applyExpiryOnTransitionedObject(ctx, z, obj, evt, lcEventSrc_Decom)
+		return false
+	}
+	if !decommissionExpiryDeletesVersion(evt.Action, vc, lr, obj) || enforceRetentionForDeletion(ctx, obj) {
+		return false
+	}
+	globalExpiryState.enqueueByDays(obj, evt, lcEventSrc_Decom)
+	return true
+}
+
 func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool *erasureSets, bi decomBucketInfo) error {
 	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{})
 
@@ -789,26 +836,6 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 	}
 
 	for setIdx, set := range pool.sets {
-		filterLifecycle := func(bucket, object string, fi FileInfo) bool {
-			if lc == nil {
-				return false
-			}
-			versioned := vc != nil && vc.Versioned(object)
-			objInfo := fi.ToObjectInfo(bucket, object, versioned)
-
-			evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, objInfo)
-			switch {
-			case evt.Action.DeleteRestored(): // if restored copy has expired, delete it synchronously
-				applyExpiryOnTransitionedObject(ctx, z, objInfo, evt, lcEventSrc_Decom)
-				return false
-			case evt.Action.Delete():
-				globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_Decom)
-				return true
-			default:
-				return false
-			}
-		}
-
 		decommissionEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
 
@@ -829,7 +856,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 			for _, version := range fivs.Versions {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionObject, idx, bi.Name, version.Name, version.VersionID)
 				// Apply lifecycle rules on the objects that are expired.
-				if filterLifecycle(bi.Name, version.Name, version) {
+				if z.skipDecommissionExpiry(ctx, bi.Name, version, vc, lc, lr, rcfg) {
 					expired++
 					decommissioned++
 					stopFn(version.Size, errors.New("ILM expired object/version will be skipped"))
@@ -1151,26 +1178,6 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 				}
 			}
 
-			filterLifecycle := func(bucket, object string, fi FileInfo) bool {
-				if lc == nil {
-					return false
-				}
-				versioned := vc != nil && vc.Versioned(object)
-				objInfo := fi.ToObjectInfo(bucket, object, versioned)
-
-				evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, objInfo)
-				switch {
-				case evt.Action.DeleteRestored(): // if restored copy has expired,delete it synchronously
-					applyExpiryOnTransitionedObject(ctx, z, objInfo, evt, lcEventSrc_Decom)
-					return false
-				case evt.Action.Delete():
-					globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_Decom)
-					return true
-				default:
-					return false
-				}
-			}
-
 			var versionsFound int
 			if err = set.listObjectsToDecommission(ctx, bi, func(entry metaCacheEntry) {
 				if !entry.isObject() {
@@ -1188,21 +1195,21 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 					return
 				}
 
-				var ignored int
-
+				var remaining, markers int
 				for _, version := range fivs.Versions {
-					// Apply lifecycle rules on the objects that are expired.
-					if filterLifecycle(bi.Name, version.Name, version) {
-						ignored++
+					if z.skipDecommissionExpiry(ctx, bi.Name, version, vc, lc, lr, rcfg) {
 						continue
 					}
+					remaining++
 					if version.Deleted {
-						ignored++
-						continue
+						markers++
 					}
 				}
-
-				versionsFound += len(fivs.Versions) - ignored
+				// Match the copy path's exception for a lone delete marker.
+				if remaining == 1 && markers == 1 && rcfg == nil {
+					return
+				}
+				versionsFound += remaining
 			}); err != nil {
 				return err
 			}
