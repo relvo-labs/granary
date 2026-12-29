@@ -297,6 +297,27 @@ func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
 	}})
 }
 
+// newRetentionTestSTS issues temporary credentials for user whose session token
+// holds the given claims, as an identity provider can supply them.
+func newRetentionTestSTS(t *testing.T, user auth.Credentials, claims map[string]any) auth.Credentials {
+	t.Helper()
+	claims[expClaim] = UTCNow().Add(time.Hour).Unix()
+	claims[parentClaim] = user.AccessKey
+	secret, err := getTokenSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sts, err := auth.GetNewCredentialsWithMetadata(claims, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sts.ParentUser = user.AccessKey
+	if _, err = globalIAMSys.SetTempUser(t.Context(), sts.AccessKey, sts, ""); err != nil {
+		t.Fatal(err)
+	}
+	return sts
+}
+
 // Service accounts and temporary credentials are limited by both the parent
 // policy and the session policy.
 func TestAPIPutObjectRetentionDerivedCredentials(t *testing.T) {
@@ -339,22 +360,11 @@ func TestAPIPutObjectRetentionDerivedCredentials(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			claims := map[string]any{expClaim: UTCNow().Add(time.Hour).Unix(), parentClaim: user.AccessKey}
+			claims := map[string]any{}
 			if session != "" {
 				claims[policy.SessionPolicyName] = base64.StdEncoding.EncodeToString([]byte(session))
 			}
-			secret, err := getTokenSigningKey()
-			if err != nil {
-				t.Fatal(err)
-			}
-			sts, err := auth.GetNewCredentialsWithMetadata(claims, secret)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sts.ParentUser = user.AccessKey
-			if _, err = globalIAMSys.SetTempUser(t.Context(), sts.AccessKey, sts, ""); err != nil {
-				t.Fatal(err)
-			}
+			sts := newRetentionTestSTS(t, user, claims)
 			for _, identity := range []struct {
 				name string
 				cred auth.Credentials
@@ -369,6 +379,139 @@ func TestAPIPutObjectRetentionDerivedCredentials(t *testing.T) {
 							obj: obj, router: router, bucket: bucket,
 							before: governance, after: after,
 							cred: identity.cred, header: header, want: tc.want,
+						}.run(t)
+					})
+				}
+			}
+		}
+	}})
+}
+
+// Remaining retention days are those of the retention that is applied, 0 when
+// it is removed. An identity claim of the same name must not replace them.
+func TestAPIPutObjectRetentionRemainingDays(t *testing.T) {
+	const (
+		key       = "object-lock-remaining-retention-days"
+		statement = `{"Effect":%q,"Action":[%s],"Resource":"arn:aws:s3:::%s/*"%s}`
+		retain    = `"s3:PutObjectRetention"`
+		bypass    = `"s3:BypassGovernanceRetention"`
+	)
+	var none objectlock.ObjectRetention
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	atLeast := func(days int) bool { return days >= 5 }
+	atMost := func(days int) bool { return days <= 15 }
+	policies := []struct {
+		name, effect, operator, value string
+		allowed                       func(days int) bool
+	}{
+		{"allow-min", "Allow", "NumericGreaterThanEquals", "5", atLeast},
+		{"allow-max", "Allow", "NumericLessThanEquals", "15", atMost},
+		{"deny-below-min", "Deny", "NumericLessThan", "5", atLeast},
+		{"deny-above-max", "Deny", "NumericGreaterThan", "15", atMost},
+	}
+	changes := []struct {
+		name          string
+		before, after objectlock.ObjectRetention
+		days          int
+		weakens       bool
+	}{
+		{"remove-governance", governance, none, 0, true},
+		{"remove-expired", testRetentionIn(objectlock.RetGovernance, -2), none, 0, false},
+		{"remove-none", none, none, 0, false},
+		{"shorten", governance, testRetentionIn(objectlock.RetGovernance, 10), 10, true},
+		{"extend", governance, testRetentionIn(objectlock.RetGovernance, 40), 40, false},
+	}
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		identities := map[string]auth.Credentials{"user": user}
+		for _, prefix := range []string{"", "ldap", "ldap-upper"} {
+			for _, value := range []string{"0", "1000"} {
+				name := prefix + key
+				if prefix == "ldap-upper" {
+					name = "ldap" + strings.ToUpper(key)
+				}
+				identities["claim/"+name+"="+value] = newRetentionTestSTS(t, user, map[string]any{name: value})
+			}
+		}
+		for _, p := range policies {
+			// Put the condition on one action and grant the other without it.
+			for _, action := range []string{retain, bypass} {
+				other := bypass
+				if action == bypass {
+					other = retain
+				}
+				condition := fmt.Sprintf(`,"Condition":{%q:{"s3:%s":%q}}`, p.operator, key, p.value)
+				granted := other
+				if p.effect == "Deny" {
+					granted += "," + action
+				}
+				setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(statement+","+statement, "Allow", granted, bucket, "", p.effect, action, bucket, condition))
+				for _, change := range changes {
+					want := ErrNone
+					if !p.allowed(change.days) && (action == retain || change.weakens) {
+						want = ErrAccessDenied
+					}
+					for name, cred := range identities {
+						header := bypassHeader("true")
+						if cred.IsTemp() {
+							header.Set(xhttp.AmzSecurityToken, cred.SessionToken)
+						}
+						t.Run(fmt.Sprintf("%s/%s/%s/%s/%s", instance, p.name, strings.Trim(action, `"`), change.name, name), func(t *testing.T) {
+							retentionAuthTest{
+								obj: obj, router: router, bucket: bucket,
+								before: change.before, after: change.after,
+								cred: cred, header: header, want: want,
+							}.run(t)
+						})
+					}
+				}
+			}
+		}
+	}})
+}
+
+// Claims and headers must not supply the other Object Lock conditions either.
+// PutObjectRetention applies no legal hold, so that condition has no value.
+func TestAPIPutObjectRetentionLockConditionSources(t *testing.T) {
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	shorter := testRetentionIn(objectlock.RetGovernance, 10)
+	date := amztime.ISO8601Format(governance.RetainUntilDate.UTC())
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		for _, tc := range []struct{ key, header, spoof string }{
+			{"object-lock-mode", xhttp.AmzObjectLockMode, "COMPLIANCE"},
+			{"object-lock-retain-until-date", xhttp.AmzObjectLockRetainUntilDate, date},
+			{"object-lock-legal-hold", xhttp.AmzObjectLockLegalHold, "ON"},
+		} {
+			for _, effect := range []string{"Allow", "Deny"} {
+				// Only the spoofed value matches the condition.
+				granted, want := `"s3:PutObjectRetention"`, ErrAccessDenied
+				if effect == "Deny" {
+					granted, want = granted+`,"s3:BypassGovernanceRetention"`, ErrNone
+				}
+				setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":[%[2]s],"Resource":"arn:aws:s3:::%[1]s/*"},
+					{"Effect":%[3]q,"Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:%[4]s":%[5]q}}}`,
+					bucket, granted, effect, tc.key, tc.spoof))
+				for _, source := range []string{"claim", "ldap-claim", "header"} {
+					cred, header := user, bypassHeader("true")
+					switch source {
+					case "claim":
+						cred = newRetentionTestSTS(t, user, map[string]any{tc.key: tc.spoof})
+					case "ldap-claim":
+						cred = newRetentionTestSTS(t, user, map[string]any{"ldap" + tc.key: tc.spoof})
+					case "header":
+						header.Set(tc.header, tc.spoof)
+					}
+					if cred.IsTemp() {
+						header.Set(xhttp.AmzSecurityToken, cred.SessionToken)
+					}
+					t.Run(fmt.Sprintf("%s/%s/%s/%s", instance, tc.key, effect, source), func(t *testing.T) {
+						retentionAuthTest{
+							obj: obj, router: router, bucket: bucket,
+							before: governance, after: shorter,
+							cred: cred, header: header, want: want,
 						}.run(t)
 					})
 				}
