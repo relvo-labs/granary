@@ -1087,6 +1087,17 @@ func copyObjectRequestedStorageClass(r *http.Request) string {
 	return sc
 }
 
+// replicaStorageClass returns the storage class that a replica is stored with.
+// ObjectInfo.StorageClass reports the tier of a transitioned version instead.
+// Restoring such a version also stores the tier name as its class, where it
+// remains after the restored copy expires and is inherited by copies.
+func replicaStorageClass(oi ObjectInfo) string {
+	if sc := oi.UserDefined[xhttp.AmzStorageClass]; storageclass.IsValid(sc) {
+		return sc
+	}
+	return globalMinioDefaultStorageClass
+}
+
 // copyObjectStorageClassCondition returns the storage class CopyObject applies
 // from the request (getCpObjMetadataFromHeader), or nil when the destination
 // keeps the source's storage class.
@@ -1448,15 +1459,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = true
 	}
 
-	// A transitioned version reports its tier as the storage class, while
-	// replication sends the storage class of the source. Compare that with the
-	// stored one, so that it does not look like a request to rewrite the content.
+	// Replication sends the storage class of the source with every update. A
+	// tier name reported for the version is not a class to compare that with.
 	currentSc := srcInfo.StorageClass
-	if metadataReplication && srcInfo.TransitionedObject.Status == lifecycle.TransitionComplete {
-		currentSc = globalMinioDefaultStorageClass
-		if sc := srcInfo.UserDefined[xhttp.AmzStorageClass]; sc != "" {
-			currentSc = sc
-		}
+	if metadataReplication {
+		currentSc = replicaStorageClass(srcInfo)
 	}
 
 	var chStorageClass bool
@@ -1759,6 +1766,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 				if err != nil || (err == nil && !ondiskTimestamp.After(srcTimestamp)) {
 					srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = srcTimestamp.UTC().Format(time.RFC3339Nano)
 					srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
+					// Do not let a key rotation restore the previous time below.
+					delete(encMetadata, ReservedMetadataPrefixLower+TaggingTimestamp)
 				}
 			}
 		} else {

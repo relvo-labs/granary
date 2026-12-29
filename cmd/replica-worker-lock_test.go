@@ -616,10 +616,11 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 								t.Fatal("no retention time stored")
 							}
 							if lock == "tag" {
-								body = `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>`
-								sum = md5.Sum([]byte(body))
-								replicaLockOK(t, mpReplicaDo(t, router, http.MethodPut, getPutObjectURL("", bucket, before.Name)+"?tagging=&versionId="+before.VersionID, []byte(body),
-									http.Header{xhttp.ContentMD5: {base64.StdEncoding.EncodeToString(sum[:])}}, root))
+								if _, err := obj.PutObjectTags(t.Context(), bucket, before.Name, "a=1", ObjectOptions{
+									VersionID: before.VersionID, UserDefined: map[string]string{tagTimeKey: UTCNow().Format(time.RFC3339Nano)},
+								}); err != nil {
+									t.Fatal(err)
+								}
 								if before = replicaLockInfo(t, obj, before); before.UserDefined[tagTimeKey] == "" {
 									t.Fatal("no tagging time stored")
 								}
