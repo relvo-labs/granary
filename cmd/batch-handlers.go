@@ -87,16 +87,66 @@ func (r *BatchJobReplicateV1) RedactSensitive() {
 	if r == nil {
 		return
 	}
-	if r.Target.Creds.SecretKey != "" {
-		r.Target.Creds.SecretKey = redactedText
-	}
-	if r.Target.Creds.SessionToken != "" {
-		r.Target.Creds.SessionToken = redactedText
-	}
+	r.Source.Endpoint = redactEndpoint(r.Source.Endpoint)
+	r.Source.Creds.redactSensitive()
+	r.Target.Endpoint = redactEndpoint(r.Target.Endpoint)
+	r.Target.Creds.redactSensitive()
+	r.Flags.Notify.redactSensitive()
 }
 
 // RedactSensitive will redact any sensitive information in b.
-func (r *BatchJobKeyRotateV1) RedactSensitive() {}
+func (r *BatchJobKeyRotateV1) RedactSensitive() {
+	if r == nil {
+		return
+	}
+	r.Flags.Notify.redactSensitive()
+}
+
+func (c *BatchJobReplicateCredentials) redactSensitive() {
+	if c.SecretKey != "" {
+		c.SecretKey = redactedText
+	}
+	if c.SessionToken != "" {
+		c.SessionToken = redactedText
+	}
+}
+
+func (b *BatchJobNotification) redactSensitive() {
+	b.Endpoint = redactEndpoint(b.Endpoint)
+	if b.Token != "" {
+		b.Token = redactedText
+	}
+}
+
+// redactEndpoint hides the password in the user:password@ part of an endpoint
+// URL, or the user name if there is no password, as that is then the whole
+// credential. Everything else is returned as is.
+func redactEndpoint(endpoint string) string {
+	if !strings.Contains(endpoint, "@") {
+		return endpoint
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		// Unusable as an endpoint, there is no telling where a password is.
+		return redactedText
+	}
+	if u.User == nil {
+		return endpoint
+	}
+	// Edit the original text, u.String() may normalize other parts.
+	start := strings.Index(endpoint, "//") + len("//")
+	end := len(endpoint)
+	if i := strings.IndexAny(endpoint[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	at := start + strings.LastIndex(endpoint[start:end], "@")
+	userinfo := redactedText
+	if password, _ := u.User.Password(); password != "" {
+		user, _, _ := strings.Cut(endpoint[start:at], ":")
+		userinfo = user + ":" + redactedText
+	}
+	return endpoint[:start] + userinfo + endpoint[at:]
+}
 
 func notifyEndpoint(ctx context.Context, ri *batchJobInfo, endpoint, token string) error {
 	if endpoint == "" {

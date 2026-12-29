@@ -71,3 +71,22 @@ Also:
   them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
+
+## Remote credentials in admin API responses
+
+Since [issue #212](https://github.com/relvo-labs/granary/issues/212), two
+admin API responses no longer contain credentials of remote systems:
+
+- `DescribeBatchJob` (`mc batch describe`) returns `**REDACTED**` for the
+  secret keys and session tokens of both source and target, for notification
+  tokens, and for passwords embedded in endpoint URLs. Earlier releases
+  redacted only the target credentials of `replicate` jobs and the token of
+  `expire` jobs. Access keys are still returned.
+- `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
+  key and session token of replication targets empty, as listing the remote
+  targets does. Import has always ignored the targets file.
+
+Stored jobs, running or resumed jobs and bucket replication are unaffected.
+To resubmit a job from describe output, put the credentials back first. Do not
+rely on an export as a backup of replication target secrets; keep them
+separately.

@@ -294,9 +294,7 @@ func (r *BatchJobExpire) RedactSensitive() {
 	if r == nil {
 		return
 	}
-	if r.NotificationCfg.Token != "" {
-		r.NotificationCfg.Token = redactedText
-	}
+	r.NotificationCfg.redactSensitive()
 }
 
 // UnmarshalYAML - BatchJobExpire extends default unmarshal to extract line, col information.

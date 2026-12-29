@@ -574,7 +574,16 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 					writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 					return
 				}
-				configData, err := xml.Marshal(config)
+				// Leave out the remote secrets, as ListRemoteTargets does.
+				// config is shared with replication, so export a copy.
+				targets := &madmin.BucketTargets{}
+				for _, t := range config.Targets {
+					if t.Credentials != nil {
+						t = t.Clone()
+					}
+					targets.Targets = append(targets.Targets, t)
+				}
+				configData, err := xml.Marshal(targets)
 				if err != nil {
 					writeErrorResponse(ctx, w, exportError(ctx, err, cfgFile, bucket), r.URL)
 					return
