@@ -3,6 +3,7 @@ package jstream
 import (
 	"bytes"
 	"io"
+	"strings"
 	"testing"
 	"testing/synctest"
 )
@@ -277,16 +278,59 @@ func TestDecoderMaxDepth(t *testing.T) {
 	}
 }
 
-func TestDecoderPanic(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		d := NewDecoder(mkReader(`"text"`), 0)
-		d.scratch = nil // Inject a failure in the decoding goroutine.
-		for range d.Stream() {
+func TestDecoderStopsPrefetch(t *testing.T) {
+	for _, tt := range []struct {
+		name, prefix string
+		configure    func(*Decoder)
+		want         error
+	}{
+		{"depth limit", "[[0]]", func(d *Decoder) { d.MaxDepth(1) }, ErrMaxDepth},
+		{"panic", `"text"`, func(d *Decoder) { d.scratch = nil }, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				input := strings.NewReader(tt.prefix + strings.Repeat(" ", 3*chunk))
+				prefetched := make(chan struct{})
+				reads := 0
+				r := decoderReadFunc(func(p []byte) (int, error) {
+					reads++
+					n, err := input.Read(p)
+					if reads == 2 {
+						close(prefetched)
+					}
+					return n, err
+				})
+
+				d := NewDecoder(r, 0)
+				tt.configure(d)
+				stream := d.Stream()
+				<-prefetched
+				for range stream {
+				}
+				if err := d.Err(); tt.want != nil {
+					if err != tt.want {
+						t.Fatalf("Err() = %v, want %v", err, tt.want)
+					}
+				} else if err == nil || err.Error() != "panic while decoding JSON input" {
+					t.Fatalf("Err() = %v, want a decoder panic error", err)
+				}
+				assertScannerStopped(t, d)
+			})
+		})
+	}
+}
+
+func assertScannerStopped(t *testing.T, d *Decoder) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case _, ok := <-d.fillReady:
+		if ok {
+			t.Fatal("scanner published another buffer after decoding finished")
 		}
-		if err := d.Err(); err == nil || err.Error() != "panic while decoding JSON input" {
-			t.Fatalf("Err() = %v, want a decoder error", err)
-		}
-	})
+	default:
+		t.Fatal("scanner did not close fillReady")
+	}
 }
 
 type decoderReadFunc func([]byte) (int, error)
@@ -338,11 +382,13 @@ func TestDecoderErrorWhilePrefetchBlocked(t *testing.T) {
 		d := NewDecoder(r, 0)
 		stream := d.Stream()
 		<-prefetch
-		defer close(closed)
 		for range stream {
 		}
-		if d.Err() == nil {
+		err := d.Err()
+		close(closed)
+		if err == nil {
 			t.Fatal("expected a parse error before releasing the blocked read")
 		}
+		assertScannerStopped(t, d)
 	})
 }

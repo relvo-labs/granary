@@ -271,7 +271,7 @@ func (writer *messageWriter) write(data []byte) bool {
 	return true
 }
 
-func (writer *messageWriter) start() {
+func (writer *messageWriter) start(logPanic func()) {
 	keepAliveTicker := time.NewTicker(1 * time.Second)
 	var progressTicker *time.Ticker
 	var progressTickerC <-chan time.Time
@@ -282,9 +282,7 @@ func (writer *messageWriter) start() {
 	recordStagingTicker := time.NewTicker(500 * time.Millisecond)
 
 	defer func() {
-		if recover() != nil {
-			logger.LogIf(context.Background(), "s3select", errors.New("panic while writing S3 Select response"))
-		}
+		panicked := recover() != nil
 		close(writer.doneCh)
 
 		recordStagingTicker.Stop()
@@ -295,6 +293,9 @@ func (writer *messageWriter) start() {
 
 		for len(writer.payloadCh) > 0 {
 			bufPool.Put(<-writer.payloadCh)
+		}
+		if panicked {
+			logPanic()
 		}
 	}()
 
@@ -438,6 +439,8 @@ func newMessageWriter(w http.ResponseWriter, getProgressFunc func() (bytesScanne
 		errCh:  make(chan []byte),
 		doneCh: make(chan struct{}),
 	}
-	go writer.start()
+	go writer.start(func() {
+		logger.LogIf(context.Background(), "s3select", errors.New("panic while writing S3 Select response"))
+	})
 	return writer
 }

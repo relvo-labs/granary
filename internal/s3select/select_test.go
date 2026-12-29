@@ -2066,3 +2066,54 @@ func TestMessageWriterPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageWriterFinishesWhileLogBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		finish func(*messageWriter) error
+	}{
+		{"Finish", func(w *messageWriter) error { return w.Finish(0, 0) }},
+		{"FinishWithError", func(w *messageWriter) error {
+			if err := w.FinishWithError("InternalError", "test"); err != nil {
+				return err
+			}
+			// FinishWithError leaves the unbuffered queue open. Only the
+			// completion signal can release a producer after the worker exits.
+			if err := w.SendRecord(new(bytes.Buffer)); err == nil {
+				return fmt.Errorf("expected SendRecord to report that the writer is done")
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logging := make(chan struct{})
+				release := make(chan struct{})
+				defer close(release)
+				w := &messageWriter{
+					writer:    &panicResponseWriter{ResponseRecorder: httptest.NewRecorder()},
+					payloadCh: make(chan *bytes.Buffer),
+					errCh:     make(chan []byte),
+					doneCh:    make(chan struct{}),
+				}
+				go w.start(func() {
+					close(logging)
+					<-release
+				})
+				finished := make(chan error, 1)
+				go func() { finished <- tc.finish(w) }()
+
+				<-logging
+				synctest.Wait()
+				select {
+				case err := <-finished:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("finish is waiting on the blocked logger")
+				}
+			})
+		})
+	}
+}

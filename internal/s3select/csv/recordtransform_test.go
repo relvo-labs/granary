@@ -150,8 +150,15 @@ func TestRecordTransformReadChunks(t *testing.T) {
 }
 
 func TestRecordTransformReusedBuffer(t *testing.T) {
-	r := &recordTransform{reader: strings.NewReader("a\r\nb\r\nlast"), recordDelimiter: []byte("\r\n")}
-	p := make([]byte, 3)
+	const readSize = 5
+	src := strings.NewReader("oneaaend")
+	r := &recordTransform{
+		reader: transformReadFunc(func(p []byte) (int, error) {
+			return src.Read(p[:min(len(p), readSize)])
+		}),
+		recordDelimiter: []byte("aa"),
+	}
+	p := make([]byte, readSize)
 	var got strings.Builder
 	for {
 		n, err := r.Read(p)
@@ -163,7 +170,7 @@ func TestRecordTransformReusedBuffer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if want := "a\nb\nlast"; got.String() != want {
+	if want := "one\nend"; got.String() != want {
 		t.Fatalf("reused buffer reads = %q, want %q", got.String(), want)
 	}
 }
