@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relvo-labs/granary/internal/amztime"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
 
@@ -722,6 +723,91 @@ func TestParseObjectLockHeadersASCIIOnly(t *testing.T) {
 		hold, err := ParseObjectLockLegalHoldHeaders(http.Header{AmzObjectLockLegalHold: {tc.hold}})
 		if !errors.Is(err, tc.err) || (err == nil && hold.Status != tc.want) {
 			t.Errorf("legal hold %q: got (%q, %v), want (%q, %v)", tc.hold, hold.Status, err, tc.want, tc.err)
+		}
+	}
+}
+
+// Both parsers return a retain-until date exactly as it is read back after it
+// is stored, or reject it (issue #193).
+func TestRetentionDateStorable(t *testing.T) {
+	for _, tc := range []struct{ name, value, want string }{
+		{"seconds", "2099-01-01T00:00:00Z", "2099-01-01T00:00:00.000Z"},
+		{"milliseconds", "2099-01-01T00:00:00.123Z", "2099-01-01T00:00:00.123Z"},
+		{"microseconds", "2099-01-01T00:00:00.123999Z", "2099-01-01T00:00:00.123Z"},
+		{"nanoseconds", "2099-01-01T00:00:00.000999999Z", "2099-01-01T00:00:00.000Z"},
+		{"positive-offset", "2099-01-01T07:30:00+08:00", "2098-12-31T23:30:00.000Z"},
+		{"negative-offset", "2098-12-31T23:30:00-08:00", "2099-01-01T07:30:00.000Z"},
+		{"offset-fraction", "2099-01-01T08:00:00.0009+08:00", "2099-01-01T00:00:00.000Z"},
+		{"last-second", "9999-12-31T23:59:59Z", "9999-12-31T23:59:59.000Z"},
+		{"last-date", "9999-12-31T23:59:59.999Z", "9999-12-31T23:59:59.999Z"},
+		{"last-date-not-rounded-up", "9999-12-31T23:59:59.999999999Z", "9999-12-31T23:59:59.999Z"},
+		{"last-date-positive-offset", "9999-12-31T23:59:59+01:00", "9999-12-31T22:59:59.000Z"},
+		{"last-date-negative-offset", "9999-12-31T22:59:59.999-01:00", "9999-12-31T23:59:59.999Z"},
+		{"year-10000-in-utc", "9999-12-31T23:00:00-01:00", ""},
+		{"year-10000-by-a-minute", "9999-12-31T23:59:59-00:01", ""},
+		{"negative-year-in-utc", "0000-01-01T00:00:00+01:00", ""},
+		{"five-digit-year", "10000-01-01T00:00:00Z", ""},
+		{"date-only", "2099-01-01", ""},
+		{"empty", "", ""},
+	} {
+		check := func(t *testing.T, got RetentionDate, err error) {
+			t.Helper()
+			if tc.want == "" {
+				if !errors.Is(err, ErrInvalidRetentionDate) {
+					t.Errorf("date %s, error %v, want %v", got, err, ErrInvalidRetentionDate)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := amztime.ISO8601Format(got.UTC())
+			if stored != tc.want {
+				t.Errorf("stored as %s, want %s", stored, tc.want)
+			}
+			read := GetObjectRetentionMeta(map[string]string{
+				strings.ToLower(AmzObjectLockMode):            string(RetCompliance),
+				strings.ToLower(AmzObjectLockRetainUntilDate): stored,
+			})
+			if read.RetainUntilDate.Time != got.Time {
+				t.Errorf("read back %s, parsed %s", read.RetainUntilDate, got)
+			}
+		}
+		t.Run("xml/"+tc.name, func(t *testing.T) {
+			ret, err := ParseObjectRetention(strings.NewReader("<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>" + tc.value + "</RetainUntilDate></Retention>"))
+			if ret == nil {
+				ret = &ObjectRetention{}
+			}
+			check(t, ret.RetainUntilDate, err)
+		})
+		if tc.value == "" {
+			continue // a header without a value is an incomplete pair
+		}
+		t.Run("header/"+tc.name, func(t *testing.T) {
+			_, date, err := ParseObjectLockRetentionHeaders(http.Header{AmzObjectLockMode: {"COMPLIANCE"}, AmzObjectLockRetainUntilDate: {tc.value}})
+			check(t, date, err)
+		})
+	}
+}
+
+// The longest default retentions stay within the dates that can be stored.
+func TestDefaultRetentionStorable(t *testing.T) {
+	for _, period := range []string{
+		fmt.Sprintf("<Days>%d</Days>", maximumRetentionDays),
+		fmt.Sprintf("<Years>%d</Years>", maximumRetentionYears),
+	} {
+		config, err := ParseObjectLockConfig(strings.NewReader("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode>" + period + "</DefaultRetention></Rule></ObjectLockConfiguration>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		until := now.Add(config.ToRetention().Validity).Truncate(time.Millisecond)
+		if years := until.Year() - now.Year(); years < 99 || years > 100 {
+			t.Errorf("%s: retained for %d years", period, years)
+		}
+		read, err := amztime.ISO8601Parse(amztime.ISO8601Format(until))
+		if err != nil || !read.Equal(until) {
+			t.Errorf("%s: read back %s, want %s: %v", period, read, until, err)
 		}
 	}
 }

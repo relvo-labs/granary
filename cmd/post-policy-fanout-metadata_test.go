@@ -359,6 +359,7 @@ func TestPostPolicyFanOutEntryLockConditionNormalization(t *testing.T) {
 		cases = append(cases,
 			conditionCase{name: "allow-lowercase-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "compliance", date: "2099-01-01T00:00:00Z", allow: true},
 			conditionCase{name: "allow-dotless-i-mode", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "complıance", date: "2099-01-01T00:00:00Z", allow: true, invalid: true},
+			conditionCase{name: "allow-unstorable-date", operator: "StringEquals", conditionKey: "s3:object-lock-mode", conditionValue: "COMPLIANCE", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: unstorableRetentionDate, allow: true, invalid: true},
 			conditionCase{name: "deny-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on"},
 			conditionCase{name: "allow-lowercase-hold", operator: "StringEquals", conditionKey: "s3:object-lock-legal-hold", conditionValue: "ON", action: "s3:PutObjectLegalHold", hold: "on", allow: true},
 			conditionCase{name: "deny-offset-date", operator: "StringEquals", conditionKey: "s3:object-lock-retain-until-date", conditionValue: "2099-01-01T00:00:00.000Z", action: "s3:PutObjectRetention", mode: "COMPLIANCE", date: "2099-01-01T08:00:00+08:00"},

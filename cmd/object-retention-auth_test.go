@@ -22,6 +22,10 @@ import (
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
 
+// unstorableRetentionDate is a valid RFC 3339 date whose year in UTC does not
+// fit the format that retain-until dates are stored in (issue #193).
+const unstorableRetentionDate = "9999-12-31T23:59:59-01:00"
+
 // retentionAuthTest changes the retention of one stored version and checks both
 // the response and the retention that is stored afterwards.
 type retentionAuthTest struct {
@@ -521,6 +525,104 @@ func TestAPIPutObjectRetentionLockConditionSources(t *testing.T) {
 	}})
 }
 
+// A maximum number of days applies to any date, however far away.
+func TestAPIPutObjectRetentionFarDates(t *testing.T) {
+	const maxDays = 110000
+	now := UTCNow().Truncate(time.Second)
+	compliance := func(until time.Time) objectlock.ObjectRetention {
+		return objectlock.ObjectRetention{Mode: objectlock.RetCompliance, RetainUntilDate: objectlock.RetentionDate{Time: until}}
+	}
+	active := testRetentionIn(objectlock.RetCompliance, 20)
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		for _, p := range []struct{ name, policy string }{
+			{"deny", `{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*"},{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"NumericGreaterThan":{"s3:object-lock-remaining-retention-days":"%[2]d"}}}`},
+			{"allow", `{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"NumericLessThanEquals":{"s3:object-lock-remaining-retention-days":"%[2]d"}}}`},
+		} {
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(p.policy, bucket, maxDays))
+			for _, before := range []objectlock.ObjectRetention{{}, active} {
+				for _, tc := range []struct {
+					name  string
+					until time.Time
+					want  APIErrorCode
+				}{
+					{"below", now.AddDate(0, 0, maxDays), ErrNone},
+					{"above", now.AddDate(0, 0, maxDays+2), ErrAccessDenied},
+					{"last-date", time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC), ErrAccessDenied},
+				} {
+					t.Run(fmt.Sprintf("%s/%s/from=%s/%s", instance, p.name, before.Mode, tc.name), func(t *testing.T) {
+						retentionAuthTest{
+							obj: obj, router: router, bucket: bucket,
+							before: before, after: compliance(tc.until),
+							cred: user, want: tc.want,
+						}.run(t)
+					})
+				}
+			}
+		}
+	}})
+}
+
+// A date that could not be read back after it is stored must be rejected: the
+// stored retention would count as expired (issue #193).
+func TestAPIPutObjectRetentionUnstorableDate(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%s/*"}`, bucket))
+		for _, before := range []objectlock.ObjectRetention{
+			{}, testRetentionIn(objectlock.RetGovernance, 20), testRetentionIn(objectlock.RetCompliance, 20),
+		} {
+			for _, identity := range []struct {
+				name string
+				cred auth.Credentials
+			}{{"user", user}, {"root", root}} {
+				t.Run(fmt.Sprintf("%s/from=%s/%s", instance, before.Mode, identity.name), func(t *testing.T) {
+					object := "unstorable-" + mustGetUUID()
+					metadata := map[string]string{}
+					mode := objectlock.RetCompliance
+					if before.Mode.Valid() {
+						mode = before.Mode
+						metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(mode)
+						metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(before.RetainUntilDate.UTC())
+					}
+					info, err := obj.PutObject(t.Context(), bucket, object, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{Versioned: true, UserDefined: metadata})
+					if err != nil {
+						t.Fatal(err)
+					}
+					target := getGetObjectURL("", bucket, object) + "?versionId=" + info.VersionID
+					body := fmt.Sprintf("<Retention><Mode>%s</Mode><RetainUntilDate>%s</RetainUntilDate></Retention>", mode, unstorableRetentionDate)
+					rec := existingTagsTestRequest(t, router, http.MethodPut, target+"&retention", body, nil, identity.cred)
+					if rec.Code != http.StatusBadRequest {
+						t.Errorf("PutObjectRetention HTTP %d, want 400", rec.Code)
+					}
+					opts := ObjectOptions{VersionID: info.VersionID}
+					stored, err := obj.GetObjectInfo(t.Context(), bucket, object, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := objectlock.GetObjectRetentionMeta(stored.UserDefined)
+					if got.Mode != before.Mode || !got.RetainUntilDate.Equal(before.RetainUntilDate.Time) {
+						t.Errorf("stored retention %s, want %s", got.String(), before.String())
+					}
+					if !before.Mode.Valid() {
+						return
+					}
+					// The version is still protected.
+					rec = existingTagsTestRequest(t, router, http.MethodDelete, target, "", nil, root)
+					if locked := errorCodes.ToAPIErr(ErrObjectLocked); rec.Code != locked.HTTPStatusCode || apiErrorCode(t, rec) != locked.Code {
+						t.Errorf("DELETE HTTP %d %q, want %d %q", rec.Code, apiErrorCode(t, rec), locked.HTTPStatusCode, locked.Code)
+					}
+					if _, err = obj.GetObjectInfo(t.Context(), bucket, object, opts); err != nil {
+						t.Errorf("retained version is gone: %v", err)
+					}
+				})
+			}
+		}
+	}})
+}
+
 // The remaining days use the retain-until date as it is stored, in milliseconds.
 func TestRemainingRetentionDays(t *testing.T) {
 	const day = 24 * time.Hour
@@ -545,6 +647,13 @@ func TestRemainingRetentionDays(t *testing.T) {
 		{"above-thirty-days", now.Add(30*day + time.Millisecond), now, 31},
 		{"sub-millisecond-only", now.Add(999 * time.Microsecond), now, 0},
 		{"sub-millisecond-clock", now.Add(day), now.Add(999 * time.Microsecond), 1},
+		{"hundred-years", now.AddDate(0, 0, 36525), now, 36525},
+		// A time.Duration holds at most 106751 whole days.
+		{"above-duration", now.AddDate(0, 0, 200000), now, 200000},
+		{"above-duration-sub-millisecond", now.AddDate(0, 0, 200000).Add(999 * time.Microsecond), now, 200000},
+		{"above-duration-next-day", now.AddDate(0, 0, 200000).Add(time.Millisecond), now, 200001},
+		{"last-date", time.Date(9999, time.December, 31, 23, 59, 59, 999e6, time.UTC), now, 2910982},
+		{"expired-above-duration", now.AddDate(0, 0, -200000), now, 0},
 		{"other-zone", now.Add(day + 999*time.Microsecond).In(time.FixedZone("", 8*3600)), now, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

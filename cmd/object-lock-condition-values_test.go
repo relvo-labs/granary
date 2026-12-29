@@ -250,6 +250,9 @@ func TestAPIObjectLockReplicaHeaderValues(t *testing.T) {
 			{name: "mode-dotless-i-without-date", header: http.Header{xhttp.AmzObjectLockMode: {"complıance"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "date-invalid", header: http.Header{xhttp.AmzObjectLockMode: {"GOVERNANCE"}, xhttp.AmzObjectLockRetainUntilDate: {"2099-01-01"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "date-invalid-without-mode", header: http.Header{xhttp.AmzObjectLockRetainUntilDate: {"2099-01-01"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
+			// The date parses but could not be read back once stored in UTC (#193).
+			{name: "date-unstorable", header: http.Header{xhttp.AmzObjectLockMode: {"COMPLIANCE"}, xhttp.AmzObjectLockRetainUntilDate: {unstorableRetentionDate}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
+			{name: "date-unstorable-without-mode", header: http.Header{xhttp.AmzObjectLockRetainUntilDate: {unstorableRetentionDate}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "hold-fullwidth", header: http.Header{xhttp.AmzObjectLockLegalHold: {"ＯＮ"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "hold-dotless-i-with-mode", header: http.Header{xhttp.AmzObjectLockLegalHold: {"Oɴ"}, xhttp.AmzObjectLockMode: {"GOVERNANCE"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			// Incomplete pairs: a replica stores no retention, others fail.
