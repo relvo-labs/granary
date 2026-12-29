@@ -1,0 +1,378 @@
+// Copyright (c) 2026 Granary contributors.
+//
+// This file is part of Granary, an unofficial fork derived from MinIO.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package cmd
+
+import (
+	"encoding/base64"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/minio/pkg/v3/policy"
+	"github.com/relvo-labs/granary/internal/amztime"
+	"github.com/relvo-labs/granary/internal/auth"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
+	xhttp "github.com/relvo-labs/granary/internal/http"
+)
+
+// retentionAuthTest changes the retention of one stored version and checks both
+// the response and the retention that is stored afterwards.
+type retentionAuthTest struct {
+	obj    ObjectLayer
+	router http.Handler
+	bucket string
+
+	before, after objectlock.ObjectRetention
+	tags          string
+	cred          auth.Credentials
+	header        http.Header
+	query         string // appended to the request query as is
+	want          APIErrorCode
+}
+
+func (tc retentionAuthTest) run(t *testing.T) {
+	t.Helper()
+	const object = "retention-auth"
+	metadata := map[string]string{xhttp.AmzObjectTagging: tc.tags}
+	if tc.before.Mode.Valid() {
+		metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(tc.before.Mode)
+		metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(tc.before.RetainUntilDate.UTC())
+	}
+	info, err := tc.obj.PutObject(t.Context(), tc.bucket, object, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{Versioned: true, UserDefined: metadata})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := xml.Marshal(tc.after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := url.Values{"retention": {""}, xhttp.VersionID: {info.VersionID}}
+	target := getGetObjectURL("", tc.bucket, object) + "?" + query.Encode() + tc.query
+	rec := existingTagsTestRequest(t, tc.router, http.MethodPut, target, string(body), tc.header, tc.cred)
+
+	want := tc.after
+	if tc.want == ErrNone {
+		if rec.Code != http.StatusOK {
+			t.Errorf("HTTP %d %q, want 200", rec.Code, apiErrorCode(t, rec))
+		}
+	} else {
+		want = tc.before
+		apiErr := errorCodes.ToAPIErr(tc.want)
+		if code := apiErrorCode(t, rec); rec.Code != apiErr.HTTPStatusCode || code != apiErr.Code {
+			t.Errorf("HTTP %d %q, want %d %q", rec.Code, code, apiErr.HTTPStatusCode, apiErr.Code)
+		}
+	}
+	info, err = tc.obj.GetObjectInfo(t.Context(), tc.bucket, object, ObjectOptions{VersionID: info.VersionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := objectlock.GetObjectRetentionMeta(info.UserDefined)
+	if got.Mode != want.Mode || !got.RetainUntilDate.Equal(want.RetainUntilDate.Time) {
+		t.Errorf("stored retention %s, want %s", got.String(), want.String())
+	}
+}
+
+// testRetentionIn returns a retention that ends the given number of days from
+// now, less an hour so that the remaining retention days round up to days.
+func testRetentionIn(mode objectlock.RetMode, days int) objectlock.ObjectRetention {
+	until := UTCNow().Truncate(time.Second).Add(time.Duration(days)*24*time.Hour - time.Hour)
+	return objectlock.ObjectRetention{Mode: mode, RetainUntilDate: objectlock.RetentionDate{Time: until}}
+}
+
+func bypassHeader(values ...string) http.Header {
+	return http.Header{xhttp.AmzObjectLockBypassGovernance: values}
+}
+
+// PutObjectRetention always needs s3:PutObjectRetention. Weakening an active
+// GOVERNANCE retention needs the bypass header and
+// s3:BypassGovernanceRetention in addition; neither replaces the other
+// (issue #187).
+func TestAPIPutObjectRetentionPermissions(t *testing.T) {
+	const (
+		plain  = iota // needs s3:PutObjectRetention
+		bypass        // also needs the bypass header and permission
+		locked        // never allowed
+	)
+	var none objectlock.ObjectRetention
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	compliance := testRetentionIn(objectlock.RetCompliance, 20)
+	expired := testRetentionIn(objectlock.RetGovernance, -2)
+	transitions := []struct {
+		name          string
+		before, after objectlock.ObjectRetention
+		needs         int
+	}{
+		{"none-to-compliance", none, compliance, plain},
+		{"none-to-governance", none, governance, plain},
+		{"none-to-none", none, none, plain},
+		{"expired-to-none", expired, none, plain},
+		{"expired-to-compliance", expired, compliance, plain},
+		{"governance-remove", governance, none, bypass},
+		{"governance-to-compliance", governance, compliance, bypass},
+		{"governance-to-longer-compliance", governance, testRetentionIn(objectlock.RetCompliance, 30), bypass},
+		{"governance-to-shorter-compliance", governance, testRetentionIn(objectlock.RetCompliance, 10), bypass},
+		{"governance-shorten", governance, testRetentionIn(objectlock.RetGovernance, 10), bypass},
+		{"governance-extend", governance, testRetentionIn(objectlock.RetGovernance, 30), plain},
+		{"governance-same", governance, governance, plain},
+		{"compliance-extend", compliance, testRetentionIn(objectlock.RetCompliance, 30), plain},
+		{"compliance-shorten", compliance, testRetentionIn(objectlock.RetCompliance, 10), locked},
+		{"compliance-remove", compliance, none, locked},
+		{"compliance-to-governance", compliance, testRetentionIn(objectlock.RetGovernance, 30), locked},
+	}
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		for _, identity := range []struct {
+			name           string
+			cred           auth.Credentials
+			actions        string
+			retain, bypass bool
+		}{
+			{"unrelated", user, `"s3:GetBucketLocation"`, false, false},
+			{"retention-only", user, `"s3:PutObjectRetention"`, true, false},
+			{"bypass-only", user, `"s3:BypassGovernanceRetention"`, false, true},
+			{"both", user, `"s3:PutObjectRetention","s3:BypassGovernanceRetention"`, true, true},
+			{"root", root, `"s3:GetBucketLocation"`, true, true},
+			// The bucket policy allows both, but anonymous requests never change retention.
+			{"anonymous", auth.AnonymousCredentials, `"s3:PutObjectRetention","s3:BypassGovernanceRetention"`, false, false},
+		} {
+			resource := bucket + "/*"
+			if strings.Contains(identity.actions, "GetBucketLocation") {
+				resource = bucket
+			}
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":[%s],"Resource":"arn:aws:s3:::%s"}`, identity.actions, resource))
+			for _, tr := range transitions {
+				for _, header := range []http.Header{nil, bypassHeader("true")} {
+					want := ErrNone
+					switch {
+					case tr.needs == locked, tr.needs == bypass && header == nil:
+						want = ErrObjectLocked
+					case !identity.retain, tr.needs == bypass && !identity.bypass:
+						want = ErrAccessDenied
+					}
+					t.Run(fmt.Sprintf("%s/%s/%s/bypass=%t", instance, identity.name, tr.name, header != nil), func(t *testing.T) {
+						retentionAuthTest{
+							obj: obj, router: router, bucket: bucket,
+							before: tr.before, after: tr.after,
+							cred: identity.cred, header: header, want: want,
+						}.run(t)
+					})
+				}
+			}
+		}
+	}})
+}
+
+// Conditions and explicit denies on either action apply with the bypass header.
+func TestAPIPutObjectRetentionConditions(t *testing.T) {
+	var none objectlock.ObjectRetention
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	governanceShort := testRetentionIn(objectlock.RetGovernance, 10)
+	governanceLong := testRetentionIn(objectlock.RetGovernance, 40)
+	compliance := testRetentionIn(objectlock.RetCompliance, 20)
+
+	const (
+		allowBoth       = `{"Effect":"Allow","Action":["s3:PutObjectRetention","s3:BypassGovernanceRetention"],"Resource":"arn:aws:s3:::%[1]s/*"}`
+		allowBypass     = `{"Effect":"Allow","Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::%[1]s/*"}`
+		denyCompliance  = allowBoth + `,{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:object-lock-mode":"COMPLIANCE"}}}`
+		denyRetention   = allowBoth + `,{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*"}`
+		denyBypass      = allowBoth + `,{"Effect":"Deny","Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::%[1]s/*"}`
+		denyLong        = allowBoth + `,{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"NumericGreaterThan":{"s3:object-lock-remaining-retention-days":"30"}}}`
+		allowGovernance = allowBypass + `,{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:object-lock-mode":"GOVERNANCE"}}}`
+		allow20Days     = allowBypass + `,{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"NumericEquals":{"s3:object-lock-remaining-retention-days":"20"}}}`
+		// The policy parser accepts s3:ExistingObjectTag only with these wildcards.
+		retentionTag = allowBypass + `,{"Effect":"Allow","Action":"s3:PutObject*","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"ok"}}}`
+		bypassTag    = `{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*"},{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"ok"}}}`
+	)
+	allowDate := allowBypass + `,{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*","Condition":{"DateLessThanEquals":{"s3:object-lock-retain-until-date":"` +
+		governance.RetainUntilDate.Format(time.RFC3339) + `"}}}`
+
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		for _, tc := range []struct {
+			name, policy  string
+			before, after objectlock.ObjectRetention
+			tags          string
+			want          APIErrorCode
+		}{
+			{"deny-mode/set", denyCompliance, none, compliance, "", ErrAccessDenied},
+			{"deny-mode/convert", denyCompliance, governance, compliance, "", ErrAccessDenied},
+			{"deny-mode/other-mode", denyCompliance, none, governance, "", ErrNone},
+			{"deny-mode/remove", denyCompliance, governance, none, "", ErrNone},
+			{"deny-retention/shorten", denyRetention, governance, governanceShort, "", ErrAccessDenied},
+			{"deny-retention/extend", denyRetention, governance, governanceLong, "", ErrAccessDenied},
+			{"deny-retention/remove", denyRetention, governance, none, "", ErrAccessDenied},
+			{"deny-bypass/shorten", denyBypass, governance, governanceShort, "", ErrAccessDenied},
+			{"deny-bypass/convert", denyBypass, governance, compliance, "", ErrAccessDenied},
+			{"deny-bypass/remove", denyBypass, governance, none, "", ErrAccessDenied},
+			{"deny-bypass/extend", denyBypass, governance, governanceLong, "", ErrNone},
+			{"deny-bypass/set", denyBypass, none, compliance, "", ErrNone},
+			{"deny-days/extend", denyLong, governance, governanceLong, "", ErrAccessDenied},
+			{"deny-days/shorten", denyLong, governance, governanceShort, "", ErrNone},
+			// A maximum retention does not deny removing the retention.
+			{"deny-days/remove", denyLong, governance, none, "", ErrNone},
+			{"allow-mode/set", allowGovernance, none, governance, "", ErrNone},
+			{"allow-mode/other-mode", allowGovernance, none, compliance, "", ErrAccessDenied},
+			{"allow-mode/convert", allowGovernance, governance, compliance, "", ErrAccessDenied},
+			{"allow-days/set", allow20Days, none, compliance, "", ErrNone},
+			{"allow-days/other-days", allow20Days, none, governanceLong, "", ErrAccessDenied},
+			{"allow-days/remove", allow20Days, governance, none, "", ErrAccessDenied},
+			{"allow-date/set", allowDate, none, governance, "", ErrNone},
+			{"allow-date/later", allowDate, none, governanceLong, "", ErrAccessDenied},
+			{"retention-tag/match", retentionTag, governance, none, "test=ok", ErrNone},
+			{"retention-tag/mismatch", retentionTag, governance, none, "test=no", ErrAccessDenied},
+			{"bypass-tag/match", bypassTag, governance, none, "test=ok", ErrNone},
+			{"bypass-tag/mismatch", bypassTag, governance, none, "test=no", ErrAccessDenied},
+			{"bypass-tag/mismatch-extend", bypassTag, governance, governanceLong, "test=no", ErrNone},
+		} {
+			t.Run(instance+"/"+tc.name, func(t *testing.T) {
+				setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(tc.policy, bucket))
+				header := bypassHeader("true")
+				// Client copies of condition values must not be used.
+				header.Set(xhttp.AmzObjectTagging, "test=ok")
+				header.Set("Object-Lock-Mode", "GOVERNANCE")
+				retentionAuthTest{
+					obj: obj, router: router, bucket: bucket,
+					before: tc.before, after: tc.after, tags: tc.tags,
+					cred: user, header: header, want: tc.want,
+				}.run(t)
+			})
+		}
+	}})
+}
+
+// Only the first value of the bypass header counts, compared without case.
+func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	lower := strings.ToLower(xhttp.AmzObjectLockBypassGovernance)
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::%s"}`, bucket))
+		for _, tc := range []struct {
+			name   string
+			header http.Header
+			query  string
+			set    bool
+		}{
+			{"true", bypassHeader("true"), "", true},
+			{"mixed-case", bypassHeader("TrUe"), "", true},
+			{"first-true", bypassHeader("true", "false"), "", true},
+			{"first-false", bypassHeader("false", "true"), "", false},
+			{"list", bypassHeader("false,true"), "", false},
+			{"encoded", bypassHeader("%74rue"), "", false},
+			{"number", bypassHeader("1"), "", false},
+			{"empty", bypassHeader(""), "", false},
+			{"query", nil, "&" + lower + "=true", false},
+			{"encoded-query", nil, "&X-Amz-Bypass-Governance-Retentio%6E=true", false},
+		} {
+			for _, after := range []objectlock.ObjectRetention{{}, testRetentionIn(objectlock.RetCompliance, 30), testRetentionIn(objectlock.RetGovernance, 10)} {
+				for _, identity := range []struct {
+					name string
+					cred auth.Credentials
+					want APIErrorCode
+				}{{"root", root, ErrNone}, {"unrelated", user, ErrAccessDenied}} {
+					want := identity.want
+					if !tc.set {
+						want = ErrObjectLocked
+					}
+					t.Run(fmt.Sprintf("%s/%s/%s/to=%s", instance, tc.name, identity.name, after.Mode), func(t *testing.T) {
+						retentionAuthTest{
+							obj: obj, router: router, bucket: bucket,
+							before: governance, after: after,
+							cred: identity.cred, header: tc.header, query: tc.query, want: want,
+						}.run(t)
+					})
+				}
+			}
+		}
+	}})
+}
+
+// Service accounts and temporary credentials are limited by both the parent
+// policy and the session policy.
+func TestAPIPutObjectRetentionDerivedCredentials(t *testing.T) {
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		const (
+			retain = `"s3:PutObjectRetention"`
+			bypass = `"s3:BypassGovernanceRetention"`
+			both   = retain + "," + bypass
+		)
+		allow := func(actions string) string {
+			return fmt.Sprintf(`{"Effect":"Allow","Action":[%s],"Resource":"arn:aws:s3:::%s/*"}`, actions, bucket)
+		}
+		for _, tc := range []struct {
+			name, parent, session string
+			want                  APIErrorCode
+		}{
+			{"inherited-both", both, "", ErrNone},
+			{"inherited-retention", retain, "", ErrAccessDenied},
+			{"inherited-bypass", bypass, "", ErrAccessDenied},
+			{"session-both", both, both, ErrNone},
+			{"session-retention", both, retain, ErrAccessDenied},
+			{"session-bypass", both, bypass, ErrAccessDenied},
+			{"parent-bypass-session-both", bypass, both, ErrAccessDenied},
+		} {
+			setTaggingTestPolicy(t, bucket, user, allow(tc.parent))
+			var session string
+			opts := newServiceAccountOpts{}
+			if tc.session != "" {
+				session = `{"Version":"2012-10-17","Statement":[` + allow(tc.session) + `]}`
+				p, err := policy.ParseConfig(strings.NewReader(session))
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.sessionPolicy = p
+			}
+			svc, _, err := globalIAMSys.NewServiceAccount(t.Context(), user.AccessKey, nil, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := map[string]any{expClaim: UTCNow().Add(time.Hour).Unix(), parentClaim: user.AccessKey}
+			if session != "" {
+				claims[policy.SessionPolicyName] = base64.StdEncoding.EncodeToString([]byte(session))
+			}
+			secret, err := getTokenSigningKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sts, err := auth.GetNewCredentialsWithMetadata(claims, secret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sts.ParentUser = user.AccessKey
+			if _, err = globalIAMSys.SetTempUser(t.Context(), sts.AccessKey, sts, ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, identity := range []struct {
+				name string
+				cred auth.Credentials
+			}{{"service-account", svc}, {"sts", sts}} {
+				header := bypassHeader("true")
+				if identity.cred.IsTemp() {
+					header.Set(xhttp.AmzSecurityToken, identity.cred.SessionToken)
+				}
+				for _, after := range []objectlock.ObjectRetention{{}, testRetentionIn(objectlock.RetCompliance, 30), testRetentionIn(objectlock.RetGovernance, 10)} {
+					t.Run(fmt.Sprintf("%s/%s/%s/to=%s", instance, identity.name, tc.name, after.Mode), func(t *testing.T) {
+						retentionAuthTest{
+							obj: obj, router: router, bucket: bucket,
+							before: governance, after: after,
+							cred: identity.cred, header: header, want: tc.want,
+						}.run(t)
+					})
+				}
+			}
+		}
+	}})
+}
