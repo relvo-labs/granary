@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/relvo-labs/granary/internal/auth"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -479,6 +480,11 @@ func TestSFTPCertificateSourceAddress(t *testing.T) {
 
 func sftpTestSSHLogin(t *testing.T, host ssh.Signer, username string, method ssh.AuthMethod) (*ssh.Permissions, error, error) {
 	t.Helper()
+	return sftpTestSSHLoginWithCallback(t, host, username, method, sshPubKeyAuth)
+}
+
+func sftpTestSSHLoginWithCallback(t *testing.T, host ssh.Signer, username string, method ssh.AuthMethod, callback func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error)) (*ssh.Permissions, error, error) {
+	t.Helper()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +510,7 @@ func sftpTestSSHLogin(t *testing.T, host ssh.Signer, username string, method ssh
 			serverResult <- result{err: err}
 			return
 		}
-		config := &ssh.ServerConfig{PublicKeyCallback: sshPubKeyAuth, PasswordCallback: sshPasswordAuth}
+		config := &ssh.ServerConfig{PublicKeyCallback: callback, PasswordCallback: sshPasswordAuth}
 		config.AddHostKey(host)
 		server, _, _, err := ssh.NewServerConn(conn, config)
 		if err != nil {
@@ -533,4 +539,80 @@ func sftpTestSSHLogin(t *testing.T, host ssh.Signer, username string, method ssh
 
 	got := <-serverResult
 	return got.perms, got.err, clientErr
+}
+
+func TestSFTPLDAPPinnedKeyPermissions(t *testing.T) {
+	ca, key, host := newSFTPTestSigner(t), newSFTPTestSigner(t), newSFTPTestSigner(t)
+	cred, err := auth.GetNewCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred.SessionToken = "test-session"
+
+	for _, tc := range []struct {
+		name    string
+		options map[string]string
+		plain   bool
+		allowed bool
+	}{
+		{name: "raw key", plain: true, allowed: true},
+		{name: "unrestricted certificate", allowed: true},
+		{name: "matching range", options: map[string]string{"source-address": "192.0.2.10/32,127.0.0.1/32"}, allowed: true},
+		{name: "outside ranges", options: map[string]string{"source-address": "192.0.2.10/32,198.51.100.10/32"}},
+		{name: "empty source restriction", options: map[string]string{"source-address": ""}},
+		{name: "unknown critical option", options: map[string]string{"force-command": "unused"}},
+		{name: "reserved critical option", options: map[string]string{"SessionToken": "certificate-field"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signer := key
+			if !tc.plain {
+				cert := &ssh.Certificate{
+					Key:             key.PublicKey(),
+					CertType:        ssh.UserCert,
+					ValidPrincipals: []string{"ldap-user"},
+					ValidBefore:     ssh.CertTimeInfinity,
+					Permissions: ssh.Permissions{
+						CriticalOptions: tc.options,
+						Extensions: map[string]string{
+							"AccessKey": "certificate-field", "SecretKey": "certificate-field", "SessionToken": "certificate-field",
+						},
+					},
+				}
+				if err := cert.SignCert(rand.Reader, ca); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				signer, err = ssh.NewCertSigner(cert, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			pinned := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+			perms, serverErr, clientErr := sftpTestSSHLoginWithCallback(t, host, "ldap-user", ssh.PublicKeys(signer),
+				func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+					opts, err := matchSFTPLDAPKey(key, pinned)
+					if err != nil {
+						return nil, err
+					}
+					return sftpLDAPPermissions(cred, opts), nil
+				})
+			if !tc.allowed {
+				var authErr *ssh.ServerAuthError
+				if !errors.As(serverErr, &authErr) || clientErr == nil {
+					t.Fatalf("expected authentication rejection, client error = %v, server error = %v", clientErr, serverErr)
+				}
+				return
+			}
+			if serverErr != nil || clientErr != nil {
+				t.Fatalf("expected successful authentication, client error = %v, server error = %v", clientErr, serverErr)
+			}
+			opts := perms.CriticalOptions
+			if opts["AccessKey"] != cred.AccessKey || opts["SecretKey"] != cred.SecretKey || opts["SessionToken"] != cred.SessionToken {
+				t.Fatal("login did not use IAM identity fields")
+			}
+			if opts["source-address"] != tc.options["source-address"] {
+				t.Error("login did not preserve the matched certificate restriction")
+			}
+		})
+	}
 }

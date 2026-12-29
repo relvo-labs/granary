@@ -257,8 +257,9 @@ Note that certificates that lack a list of principals will not be permitted for 
 For more details on certificates, see the CERTIFICATES section in ssh-keygen(1).
 
 Granary, an unofficial fork of MinIO, enforces the `source-address` restriction
-on SFTP certificates authenticated through `trusted-user-ca-key`. SFTP uploads
-allow pipelining with up to 100 MiB of out-of-order staging per file and 128 MiB
-across one SSH connection. Overlapping writes and uploads that exceed these
-limits fail. Recursive FTP and SFTP directory removal applies to that
-directory's contents and reports listing or deletion errors.
+on SFTP certificates authenticated through `trusted-user-ca-key` or pinned in
+an LDAP `sshPublicKey` attribute. SFTP uploads allow pipelining with up to
+100 MiB of out-of-order staging per file and 128 MiB across one SSH connection.
+Overlapping writes and uploads that exceed these limits fail. Recursive FTP and
+SFTP directory removal applies to that directory's contents and reports listing
+or deletion errors.

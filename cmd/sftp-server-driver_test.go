@@ -24,12 +24,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 func newSFTPTestUpload(ctx context.Context, t *testing.T, budget *sftpWriteBudget, limit int) (*writerAt, *bytes.Buffer) {
@@ -362,4 +366,90 @@ func TestSFTPWriteBufferClient(t *testing.T) {
 		t.Fatalf("upload sink got %q, %v, want a wrapped interruption", got.path, got.err)
 	}
 	assertSFTPBudgetUsed(t, budget, 0)
+}
+
+func TestSFTPMultipartAbortOnDisconnect(t *testing.T) {
+	t.Run("after initiation", func(t *testing.T) { testSFTPMultipartAbortOnDisconnect(t, false) })
+	t.Run("during initiation", func(t *testing.T) { testSFTPMultipartAbortOnDisconnect(t, true) })
+}
+
+func testSFTPMultipartAbortOnDisconnect(t *testing.T, duringInitiation bool) {
+	t.Helper()
+	const uploadID = "active-upload"
+	started := make(chan struct{})
+	sendUploadID := make(chan struct{})
+	var pending, completed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && query.Has("location"):
+			_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+		case r.Method == http.MethodHead && r.URL.Path == "/test-bucket/":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/test-bucket/object" && query.Has("uploads"):
+			pending.Store(true)
+			if duringInitiation {
+				close(started)
+				select {
+				case <-sendUploadID:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>"+uploadID+"</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodDelete && r.URL.Path == "/test-bucket/object" && query.Get("uploadId") == uploadID:
+			pending.Store(false)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && query.Has("uploadId"):
+			completed.Store(true)
+			fallthrough
+		default:
+			t.Errorf("unexpected S3 request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	driver := &sftpDriver{
+		endpoint:    server.Listener.Addr().String(),
+		uploadCtx:   ctx,
+		writeBudget: &sftpWriteBudget{limit: sftpConnectionBufferLimit},
+		permissions: &ssh.Permissions{},
+	}
+	req := sftp.NewRequest("Put", "/test-bucket/object")
+	req.Flags = 2 // SSH_FXF_WRITE
+	w, err := driver.Filewrite(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := w.(*writerAt)
+	defer func() {
+		cancel()
+		_ = writer.Close()
+	}()
+	if duringInitiation {
+		select {
+		case <-started:
+			cancel()
+			close(sendUploadID)
+		case <-ctx.Done():
+			t.Fatal("S3 initiation did not start")
+		}
+	} else {
+		if _, err := writer.WriteAt([]byte("partial"), 0); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+	}
+	if err := writer.Close(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted close returned %v, want context cancellation", err)
+	}
+	if completed.Load() {
+		t.Error("interrupted upload completed")
+	}
+	if pending.Load() {
+		t.Error("interrupted upload was left pending")
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -151,13 +152,16 @@ func (f forwardForTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 }
 
 func (f *sftpDriver) getMinIOClient() (*minio.Client, error) {
+	return f.newMinIOClient(globalRemoteFTPClientTransport)
+}
+
+func (f *sftpDriver) newMinIOClient(tr http.RoundTripper) (*minio.Client, error) {
 	mcreds := credentials.NewStaticV4(
 		f.permissions.CriticalOptions["AccessKey"],
 		f.permissions.CriticalOptions["SecretKey"],
 		f.permissions.CriticalOptions["SessionToken"],
 	)
 	// Set X-Forwarded-For on all requests.
-	tr := http.RoundTripper(globalRemoteFTPClientTransport)
 	if f.remoteIP != "" {
 		tr = forwardForTransport{tr: tr, fwd: f.remoteIP}
 	}
@@ -366,6 +370,64 @@ func (w *writerAt) writeAt(b []byte, offset int64) error {
 	return nil
 }
 
+const sftpMultipartCleanupTimeout = 30 * time.Second
+
+// sftpMultipartTransport records the upload ID returned to this handle. The
+// SDK uses the canceled upload context for its deferred abort, so the driver
+// needs the ID to retry cleanup independently.
+type sftpMultipartTransport struct {
+	http.RoundTripper
+	uploadID string
+}
+
+func (t *sftpMultipartTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodPost || !r.URL.Query().Has("uploads") {
+		return t.RoundTripper.RoundTrip(r)
+	}
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+
+	// If a disconnect races with initiation, give the backend a bounded
+	// interval to return the ID needed for cleanup.
+	ctx, finish := context.WithCancel(context.WithoutCancel(r.Context()))
+	defer finish()
+	stop := context.AfterFunc(r.Context(), func() {
+		timer := time.NewTimer(sftpMultipartCleanupTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			finish()
+		case <-ctx.Done():
+		}
+	})
+	defer stop()
+
+	resp, err := t.RoundTripper.RoundTrip(r.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	const maxInitiateResponse = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxInitiateResponse+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxInitiateResponse {
+		return nil, errors.New("S3 multipart initiation response exceeds 64 KiB")
+	}
+	if resp.StatusCode == http.StatusOK {
+		var result struct {
+			UploadID string `xml:"UploadId"`
+		}
+		if xml.NewDecoder(bytes.NewReader(body)).Decode(&result) == nil {
+			t.uploadID = result.UploadID
+		}
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
 func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
 	defer func() {
@@ -386,7 +448,8 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 		return nil, errors.New("bucket name cannot be empty")
 	}
 
-	clnt, err := f.getMinIOClient()
+	multipart := &sftpMultipartTransport{RoundTripper: globalRemoteFTPClientTransport}
+	clnt, err := f.newMinIOClient(multipart)
 	if err != nil {
 		return nil, err
 	}
@@ -404,6 +467,14 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 			DisableContentSha256: true,
 			Checksum:             minio.ChecksumFullObjectCRC32C,
 		})
+		if err != nil && f.uploadCtx.Err() != nil && multipart.uploadID != "" {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(f.uploadCtx), sftpMultipartCleanupTimeout)
+			defer cancel()
+			core := minio.Core{Client: clnt}
+			if abortErr := core.AbortMultipartUpload(ctx, bucket, object, multipart.uploadID); abortErr != nil && minio.ToErrorResponse(abortErr).Code != "NoSuchUpload" {
+				err = errors.Join(err, fmt.Errorf("abort SFTP multipart upload: %w", abortErr))
+			}
+		}
 		stopFn(oi.Size, err)
 		return err
 	}), nil

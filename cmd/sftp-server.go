@@ -243,6 +243,7 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 		return nil, errSFTPUserHasNoPolicies
 	}
 
+	var certOptions map[string]string
 	claims := make(map[string]any)
 	for attribKey, attribValue := range lookupResult.Attributes {
 		// we skip multi-value attributes here, as they cannot
@@ -252,13 +253,9 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 		}
 
 		if attribKey == "sshPublicKey" && key != nil {
-			key2, _, _, _, err := ssh.ParseAuthorizedKey([]byte(attribValue[0]))
+			certOptions, err = matchSFTPLDAPKey(key, attribValue[0])
 			if err != nil {
-				return nil, errSFTPPublicKeyBadFormat
-			}
-
-			if subtle.ConstantTimeCompare(key2.Marshal(), key.Marshal()) != 1 {
-				return nil, errAuthentication
+				return nil, err
 			}
 		}
 		// Save each attribute to claims.
@@ -314,14 +311,39 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 		UpdatedAt: updatedAt,
 	}))
 
+	return sftpLDAPPermissions(cred, certOptions), nil
+}
+
+func matchSFTPLDAPKey(key ssh.PublicKey, authorizedKey string) (map[string]string, error) {
+	registered, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorizedKey))
+	if err != nil {
+		return nil, errSFTPPublicKeyBadFormat
+	}
+	if subtle.ConstantTimeCompare(registered.Marshal(), key.Marshal()) != 1 {
+		return nil, errAuthentication
+	}
+	// LDAP pins the full key. As with CertChecker.Authenticate, only allow
+	// the source-address critical option, which the SSH server enforces.
+	if cert, ok := registered.(*ssh.Certificate); ok {
+		for option := range cert.CriticalOptions {
+			if option != "source-address" {
+				return nil, fmt.Errorf("unsupported SSH certificate critical option %q", option)
+			}
+		}
+		return cert.CriticalOptions, nil
+	}
+	return nil, nil
+}
+
+func sftpLDAPPermissions(cred auth.Credentials, certOptions map[string]string) *ssh.Permissions {
+	options := cloneMSS(certOptions)
+	options["AccessKey"] = cred.AccessKey
+	options["SecretKey"] = cred.SecretKey
+	options["SessionToken"] = cred.SessionToken
 	return &ssh.Permissions{
-		CriticalOptions: map[string]string{
-			"AccessKey":    cred.AccessKey,
-			"SecretKey":    cred.SecretKey,
-			"SessionToken": cred.SessionToken,
-		},
-		Extensions: make(map[string]string),
-	}, nil
+		CriticalOptions: options,
+		Extensions:      make(map[string]string),
+	}
 }
 
 func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (*ssh.Permissions, error) {
