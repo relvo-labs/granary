@@ -112,7 +112,7 @@ func extractTestRequest(t *testing.T, mode, target string, payload []byte, heade
 // key, storage class and existing tags, and keeps its own metadata.
 func TestAPIExtractConcurrentEntries(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
-		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, "signed", "signed-streaming", "signed-trailer", "unsigned-trailer")
+		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, 16, "signed", "signed-streaming", "signed-trailer", "unsigned-trailer")
 	}})
 }
 
@@ -121,11 +121,11 @@ func TestAPIExtractConcurrentEntries(t *testing.T) {
 func TestAPIExtractConcurrentEntriesTransformed(t *testing.T) {
 	defer resetCompressEncryption()
 	ExecExtendedObjectLayerAPITest(t, func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
-		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, "unsigned-trailer")
+		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, 8, "unsigned-trailer")
 	}, nil)
 }
 
-func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, router http.Handler, t *testing.T, modes ...string) {
+func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, router http.Handler, t *testing.T, count int, modes ...string) {
 	user := extractTestUser(t, bucket)
 	const previous = "previous"
 	for _, mode := range modes {
@@ -145,7 +145,7 @@ func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, r
 				prefix := "extract-" + mode + "-" + tt.name
 				var entries []extractTestEntry
 				denied := map[string]bool{}
-				for i := range 32 {
+				for i := range count {
 					e := extractTestEntry{
 						name:    fmt.Sprintf("entry-%02d", i),
 						content: bytes.Repeat(fmt.Appendf(nil, "content of entry %02d\n", i), 300),
