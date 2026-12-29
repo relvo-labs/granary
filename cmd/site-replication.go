@@ -806,6 +806,15 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 		return nil
 	}
 
+	// The bucket may have existed before this request, which then did not
+	// change it. Send the peers the stored state, not what was requested.
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+	if err != nil {
+		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
+	}
+	opts.LockEnabled = meta.ObjectLocking()
+	opts.CreatedAt = meta.Created.UTC()
+
 	optsMap := make(map[string]string)
 	if opts.LockEnabled {
 		optsMap["lockEnabled"] = "true"
@@ -817,9 +826,7 @@ func (c *SiteReplicationSys) MakeBucketHook(ctx context.Context, bucket string, 
 	if opts.ForceCreate {
 		optsMap["forceCreate"] = "true"
 	}
-	createdAt, _ := globalBucketMetadataSys.CreatedAt(bucket)
-	optsMap["createdAt"] = createdAt.UTC().Format(time.RFC3339Nano)
-	opts.CreatedAt = createdAt
+	optsMap["createdAt"] = opts.CreatedAt.Format(time.RFC3339Nano)
 
 	// Create bucket and enable versioning on all peers.
 	makeBucketConcErr := c.concDo(
@@ -891,12 +898,16 @@ func (c *SiteReplicationSys) DeleteBucketHook(ctx context.Context, bucket string
 }
 
 // PeerBucketMakeWithVersioningHandler - creates bucket and enables versioning.
+// For an existing bucket it only adds what site replication needs: versioning,
+// and object lock if the bucket is locked on the source site. Everything else,
+// including the creation time, is left unchanged.
 func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Context, bucket string, opts MakeBucketOptions) error {
 	objAPI := newObjectLayerFn()
 	if objAPI == nil {
 		return errServerNotInitialized
 	}
 
+	opts.VersioningEnabled = true
 	err := objAPI.MakeBucket(ctx, bucket, opts)
 	if err != nil {
 		// Check if this is a bucket exists error.
@@ -911,26 +922,29 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 		globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 	}
 
-	meta, err := globalBucketMetadataSys.Get(bucket)
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 	if err != nil {
 		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
 	}
 
-	meta.SetCreatedAt(opts.CreatedAt)
+	addLock := opts.LockEnabled && !meta.ObjectLocking()
+	if !addLock && meta.versioningConfig.Enabled() {
+		return nil
+	}
 
 	meta.VersioningConfigXML = enabledBucketVersioningConfig
-	if opts.LockEnabled {
+	if addLock {
 		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
 	}
-
-	if err := meta.Save(context.Background(), objAPI); err != nil {
-		return wrapSRErr(err)
+	if meta.Created.IsZero() {
+		// Only buckets of old releases have no creation time.
+		meta.SetCreatedAt(opts.CreatedAt)
 	}
 
-	globalBucketMetadataSys.Set(bucket, meta)
-
-	// Load updated bucket metadata into memory as new metadata updated.
-	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+	// Save and load updated bucket metadata into memory on all nodes.
+	if err := globalBucketMetadataSys.save(context.WithoutCancel(ctx), meta); err != nil {
+		return wrapSRErr(err)
+	}
 	return nil
 }
 
