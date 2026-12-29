@@ -43,6 +43,7 @@ type Reader struct {
 
 	exitReader chan struct{}
 	readerWg   sync.WaitGroup
+	closeErr   error // written by onReaderExit, read after readerWg.Wait
 }
 
 // Read - reads single record.
@@ -79,7 +80,7 @@ func (r *Reader) Close() error {
 		r.exitReader = nil
 		r.input = nil
 	}
-	return nil
+	return r.closeErr
 }
 
 // startReader will start a reader that accepts input from r.input.
@@ -172,13 +173,20 @@ func NewReader(readCloser io.ReadCloser, args *json.ReaderArgs) *Reader {
 		exitReader: make(chan struct{}),
 	}
 	r.onReaderExit = func() {
+		defer r.readerWg.Done()
 		close(r.decoded)
-		readCloser.Close()
+		func() {
+			defer func() {
+				if recover() != nil {
+					r.closeErr = errors.New("panic while closing SIMD JSON input")
+				}
+			}()
+			readCloser.Close()
+		}()
 		for range r.input {
 			// Read until EOF trickles through.
 			// Otherwise, we risk the decoder hanging.
 		}
-		r.readerWg.Done()
 	}
 
 	// We cannot reuse as we are sending parsed objects elsewhere.

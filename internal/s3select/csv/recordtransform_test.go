@@ -158,11 +158,15 @@ func TestRecordTransformReusedBuffer(t *testing.T) {
 		}),
 		recordDelimiter: []byte("aa"),
 	}
-	p := make([]byte, readSize)
+	// Start with a short view of a reused buffer. The second read exposes
+	// old delimiter bytes beyond the end of the new input.
+	p := []byte(".....aa")
+	dst := p[:readSize]
 	var got strings.Builder
 	for {
-		n, err := r.Read(p)
-		got.Write(p[:n])
+		n, err := r.Read(dst)
+		got.Write(dst[:n])
+		dst = p
 		if err == io.EOF {
 			break
 		}

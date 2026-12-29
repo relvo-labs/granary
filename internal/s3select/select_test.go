@@ -2117,3 +2117,59 @@ func TestMessageWriterFinishesWhileLogBlocked(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageWriterPanicLogBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := func(logPanic func()) <-chan struct{} {
+			t.Helper()
+			w := &messageWriter{
+				writer:    &panicResponseWriter{ResponseRecorder: httptest.NewRecorder()},
+				payloadCh: make(chan *bytes.Buffer),
+				doneCh:    make(chan struct{}),
+			}
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				w.start(logPanic)
+			}()
+			if err := w.Finish(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			return exited
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		first := start(func() {
+			close(entered)
+			<-release
+			panic("synthetic log target failure")
+		})
+		<-entered
+		func() {
+			defer close(release)
+			logged := make(chan struct{})
+			second := start(func() { close(logged) })
+			synctest.Wait()
+			select {
+			case <-second:
+			default:
+				t.Error("another writer did not exit while the log target was blocked")
+			}
+			select {
+			case <-logged:
+				t.Error("another writer logged while the log target was blocked")
+			default:
+			}
+		}()
+		<-first
+
+		logged := make(chan struct{})
+		<-start(func() { close(logged) })
+		select {
+		case <-logged:
+		default:
+			t.Error("panic logging did not resume after the log target exited")
+		}
+	})
+}

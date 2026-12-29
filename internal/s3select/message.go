@@ -247,6 +247,9 @@ func NewErrorMessage(errorCode, errorMessage string) []byte {
 	return newErrorMessage([]byte(errorCode), []byte(errorMessage))
 }
 
+// A blocked log target can retain at most one writer in panic logging.
+var messageWriterPanicLogging atomic.Bool
+
 type messageWriter struct {
 	writer          http.ResponseWriter
 	getProgressFunc func() (int64, int64)
@@ -294,7 +297,9 @@ func (writer *messageWriter) start(logPanic func()) {
 		for len(writer.payloadCh) > 0 {
 			bufPool.Put(<-writer.payloadCh)
 		}
-		if panicked {
+		if panicked && messageWriterPanicLogging.CompareAndSwap(false, true) {
+			defer messageWriterPanicLogging.Store(false)
+			defer func() { _ = recover() }() // The log target can also panic.
 			logPanic()
 		}
 	}()

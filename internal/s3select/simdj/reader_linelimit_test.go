@@ -20,6 +20,8 @@ package simdj
 import (
 	"errors"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -233,4 +235,94 @@ func TestSIMDReaderCloseUnblocksRead(t *testing.T) {
 			t.Fatalf("Read after Close: %v", err)
 		}
 	})
+}
+
+type panicCloseInput struct {
+	io.Reader
+	beforePanic func()
+}
+
+func (r panicCloseInput) Close() error {
+	r.beforePanic()
+	panic("synthetic close failure")
+}
+
+func TestSIMDReaderClosePanic(t *testing.T) {
+	requireSIMD(t)
+	const child = "GRANARY_TEST_SIMD_CLOSE_PANIC_CHILD"
+	if os.Getenv(child) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestSIMDReaderClosePanic$", "-test.timeout=30s", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child test failed: %v\n%s", err, output)
+		}
+		return
+	}
+
+	for _, tt := range []struct {
+		name, data, want string
+	}{
+		{"EOF", "{\"k\":\"value\"}\n", "value"},
+		{"parse error", "{invalid JSON}\n", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				closing := make(chan struct{})
+				release := make(chan struct{})
+				r := NewReader(panicCloseInput{strings.NewReader(tt.data), func() {
+					close(closing)
+					<-release
+				}}, linesArgs())
+
+				// The query must deliver its result while the source's Close
+				// is still blocked.
+				got, readErr := readAll(t, r)
+				<-closing
+				close(release)
+				checkSIMDClosePanic(t, r)
+				if tt.want != "" {
+					if len(got) != 1 || got[0] != tt.want || readErr != io.EOF {
+						t.Fatalf("read = %q, %v, want one value %q and EOF", got, readErr, tt.want)
+					}
+					if _, err := r.Read(nil); err != io.EOF {
+						t.Fatalf("read after Close = %v, want EOF", err)
+					}
+				} else {
+					if len(got) != 0 || errorCode(readErr) != "JSONParsingError" {
+						t.Fatalf("read = %q, %v, want a parsing error", got, readErr)
+					}
+					if _, err := r.Read(nil); errorCode(err) != "JSONParsingError" || err.Error() != readErr.Error() {
+						t.Fatalf("read after Close = %v, want %v", err, readErr)
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("early Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			input := closeBlockedInput{started: make(chan struct{}), closed: make(chan struct{})}
+			r := NewReader(panicCloseInput{input, func() { input.Close() }}, linesArgs())
+			<-input.started
+			checkSIMDClosePanic(t, r)
+			if _, err := r.Read(nil); err != io.EOF {
+				t.Fatalf("read after Close = %v, want EOF", err)
+			}
+		})
+	})
+}
+
+func checkSIMDClosePanic(t *testing.T, r *Reader) {
+	t.Helper()
+	err := r.Close()
+	if err == nil || err.Error() != "panic while closing SIMD JSON input" {
+		t.Fatalf("Close() = %v, want a fixed close panic error", err)
+	}
+	if err := r.Close(); err == nil || err.Error() != "panic while closing SIMD JSON input" {
+		t.Fatalf("second Close() = %v, want the same close error", err)
+	}
 }
