@@ -24,6 +24,7 @@ import (
 	"net/http"
 
 	"github.com/minio/pkg/v3/policy"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
@@ -232,6 +233,27 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 	return nil
 }
 
+// replicaRetentionIncomplete reports whether err only says that one of the
+// retention mode and retain-until date headers is missing or empty, while the
+// other, if set, is valid. An authorized replica may send such a pair and then
+// stores no retention from its headers (upstream #17332). Any value that is
+// set but invalid fails the replica like any other write: skipping the error
+// would store the replica without the retention the value names (#143).
+func replicaRetentionIncomplete(h http.Header, err error) bool {
+	if !errors.Is(err, objectlock.ErrObjectLockInvalidHeaders) {
+		return false
+	}
+	if mode := h.Get(xhttp.AmzObjectLockMode); mode != "" && !objectlock.ParseRetMode(mode).Valid() {
+		return false
+	}
+	if date := h.Get(xhttp.AmzObjectLockRetainUntilDate); date != "" {
+		if _, err := amztime.ISO8601Parse(date); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // checkPutObjectLockAllowed enforces object retention policy and legal hold policy
 // for requests with WORM headers
 // See https://docs.aws.amazon.com/AmazonS3/latest/dev/object-lock-managing.html for the spec.
@@ -243,6 +265,16 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 // For objects with legal hold header set, the s3:PutObjectLegalHold permission is expected to be set
 // Both legal hold and retention can be applied independently on an object
 func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
+	return checkPutObjectLockAllowedForVersion(ctx, rq, bucket, object, nil, getObjectInfoFn, retentionPermErr, legalHoldPermErr, false)
+}
+
+// Extract supplies the entry's explicit selector and enforces its locks even
+// for replicas. A nil selector defers request option parsing until after the
+// bucket lock check. Other write handlers retain the base replication lock rules:
+// authorized REPLICA writes inherit source lock metadata, including metadata
+// copies of already-retained versions. Ordinary destination selectors have
+// already been rejected by the write authorization guard.
+func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, bucket, object string, versionID *string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode, strictVersionLock bool) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	var mode objectlock.RetMode
 	var retainDate objectlock.RetentionDate
 	var legalHold objectlock.ObjectLegalHold
@@ -264,9 +296,14 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 		return mode, retainDate, legalHold, ErrNone
 	}
 
-	opts, err := getOpts(ctx, rq, bucket, object)
-	if err != nil {
-		return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
+	var opts ObjectOptions
+	if versionID == nil {
+		opts, err = getOpts(ctx, rq, bucket, object)
+		if err != nil {
+			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
+		}
+	} else {
+		opts.VersionID = *versionID
 	}
 
 	// Only authorized replicas may inherit retention from the source instead of
@@ -274,7 +311,7 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	replica := rq.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() &&
 		isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.ReplicateObjectAction) == ErrNone
 
-	if opts.VersionID != "" && !replica {
+	if opts.VersionID != "" && (strictVersionLock || !replica) {
 		if objInfo, err := getObjectInfoFn(ctx, bucket, object, opts); err == nil {
 			r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
 			t, err := objectlock.UTCNowNTP()
@@ -284,6 +321,14 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 			}
 			if r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(t) {
 				return mode, retainDate, legalHold, ErrObjectLocked
+			}
+			if strictVersionLock && r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
+				if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
+					return mode, retainDate, legalHold, ErrObjectLocked
+				}
+				if code := isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction); code != ErrNone {
+					return mode, retainDate, legalHold, code
+				}
 			}
 			mode = r.Mode
 			retainDate = r.RetainUntilDate
@@ -311,7 +356,7 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 		}
 		rMode, rDate, err := objectlock.ParseObjectLockRetentionHeaders(rq.Header)
-		if err != nil && (!replica || rMode != "" || !rDate.IsZero()) {
+		if err != nil && (!replica || !replicaRetentionIncomplete(rq.Header, err)) {
 			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 		}
 		if retentionPermErr != ErrNone {

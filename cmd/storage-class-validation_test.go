@@ -525,6 +525,8 @@ func TestStorageClassExtractPAXLastValueWins(t *testing.T) {
 	}})
 }
 
+// The condition resolver must replace every request spelling of the storage
+// class with the value the entry stores, without touching signed inputs.
 func TestStorageClassAuthRequestConditions(t *testing.T) {
 	for _, value := range []struct {
 		class   string
@@ -534,7 +536,13 @@ func TestStorageClassAuthRequestConditions(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "/bucket/key?X-Amz-Storage-Class=REDUCED_REDUNDANCY&%78-amz-storage-class=STANDARD&keep=signed", nil)
 			req.Header.Set(xhttp.AmzStorageClass, "REDUCED_REDUNDANCY")
 			rawQuery := req.URL.RawQuery
-			authReq := storageClassAuthRequest(req, value.class, value.present)
+			authReq := req.Clone(req.Context())
+			setStorageClassCondition(authReq, func(*http.Request) []string {
+				if !value.present {
+					return nil
+				}
+				return []string{value.class}
+			})
 			conditions := getConditionValues(authReq, "", auth.AnonymousCredentials)
 			count := 0
 			for key, values := range conditions {

@@ -102,8 +102,9 @@ func testAPIPostPolicyReplicaAuthorization(obj ObjectLayer, instance, bucket str
 		{"mixed-case-field", []string{eqReplica}, [][2]string{{`name="x-aMz-rEpLiCaTiOn-sTaTuS"`, "REPLICA"}}, true, http.StatusNoContent, true},
 		{"starts-with-condition", []string{anyStatus}, [][2]string{{statusName, "REPLICA"}}, true, http.StatusNoContent, true},
 		{"condition-key-case", []string{`["eq", "$X-Amz-Replication-Status", "REPLICA"]`}, [][2]string{{statusName, "REPLICA"}}, true, http.StatusNoContent, true},
-		// RFC 2231 percent-encoded field name decodes to the same key.
-		{"encoded-field-name", []string{eqReplica}, [][2]string{{`name*=UTF-8''%58-Amz-Replication-%53tatus`, "REPLICA"}}, true, http.StatusNoContent, true},
+		// Go 1.27.5+ ignores RFC 2231 name* parameters. The REPLICA policy
+		// condition is unsatisfied, so neither principal may create an object.
+		{"encoded-field-name", []string{eqReplica}, [][2]string{{`name*=UTF-8''%58-Amz-Replication-%53tatus`, "REPLICA"}}, false, http.StatusForbidden, false},
 		// The POST policy rejects repeated fields; nothing is stored.
 		{"repeated-field", []string{eqReplica}, [][2]string{{statusName, "REPLICA"}, {`name="x-amz-replication-status"`, "REPLICA"}}, false, http.StatusForbidden, false},
 		{"lowercase-value", []string{anyStatus}, [][2]string{{statusName, "replica"}}, false, http.StatusNoContent, false},

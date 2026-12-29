@@ -48,7 +48,7 @@ if tool == 'git':
         with tarfile.open(fileobj=sys.stdout.buffer, mode='w|'): pass
     else: sys.exit('unexpected git call')
 elif tool == 'go':
-    if args[0] == 'env': print('go1.27.4')
+    if args[0] == 'env': print('go1.27.5')
     elif mode == 'stamp-error': sys.exit(1)
     elif mode != 'empty-stamp':
         release = 'RELEASE.' + args[-2].replace(':', '-') + '.' + version
@@ -76,7 +76,7 @@ elif tool == 'docker':
         stamp = 'f' * 40 if mode == 'wrong-arm-commit' and arch == 'arm64' else commit
         runtime = 'amd64' if mode == 'wrong-arm-runtime' else arch
         print('granary version RELEASE.2026-11-14T10-04-42Z.' + version + ' (commit-id=' + stamp + ')')
-        print('Runtime: go1.27.4 linux/' + runtime)
+        print('Runtime: go1.27.5 linux/' + runtime)
     elif args[:3] == ['buildx', 'imagetools', 'inspect']:
         if not pushed.exists():
             if mode == 'anonymous-denial':

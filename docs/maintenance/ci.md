@@ -46,13 +46,13 @@ exits nonzero when a reachable symbol is affected.
 ## Pins
 
 Go: every job uses `actions/setup-go` with `go-version-file: go.mod`, which
-selects the `toolchain go1.27.4` directive, and `make ci-go-version` fails if the
+selects the `toolchain go1.27.5` directive, and `make ci-go-version` fails if the
 active Go differs.
 
 The root `go 1.26.0` directive declares **language compatibility**, not the
-minimum patched compiler. For GO-2026-6859, local Make build entries and
-`buildscripts/checkdeps.sh` require a stable compiler from Go 1.26.11 onward
-on the 1.26 line, Go 1.27.4 onward on the 1.27 line, or a newer minor version.
+minimum patched compiler. For GO-2026-7037..7052, local Make build entries and
+`buildscripts/checkdeps.sh` require a stable compiler from Go 1.26.12 onward
+on the 1.26 line, Go 1.27.5 onward on the 1.27 line, or a newer minor version.
 Older, unrecognized, prerelease and development compilers fail before
 compilation. CI still requires the exact `toolchain` pin from `go.mod`.
 
@@ -108,7 +108,7 @@ These are errors, not warnings:
   `release-dryrun.yml` are exact.
   Every target exists in the Makefile. Race targets must not run in a portable
   workflow.
-- In the repository, the go.mod toolchain is go1.27.4. The PyYAML pin agrees in
+- In the repository, the go.mod toolchain is go1.27.5. The PyYAML pin agrees in
   `tools.env` and `requirements-ci.txt`. Each checksummed tool version has an
   amd64 and arm64 hash.
 
@@ -118,7 +118,7 @@ fails.
 
 ## Local reproduction (Linux amd64/arm64)
 
-Use Go 1.27.4 first on `PATH` with `GOTOOLCHAIN=local`. Set
+Use Go 1.27.5 first on `PATH` with `GOTOOLCHAIN=local`. Set
 `CI_TOOLS_DIR=/some/scratch/dir` to keep tools outside the checkout.
 
 ```sh
@@ -146,7 +146,7 @@ run them only on a disposable runner or with a scratch `GOPATH`.
 The root module and linker symbol prefix are `github.com/relvo-labs/granary`.
 Independent modules under `docs/debugging` retain their inherited module paths
 and language versions; their toolchain directives follow the root module's
-`go1.27.4` pin (#27). Their dependencies are unchanged. The helper build loop
+`go1.27.5` pin (#27). Their dependencies are unchanged. The helper build loop
 stops at the first failed build and returns its exit status (#14).
 
 `make build`, `make install-race` and `make docker` require successful linker
@@ -163,7 +163,7 @@ ignores an `-X` flag with a wrong package path, so the result is checked rather
 than the flags. `make check-version-stamp VERSION_STAMP_BIN=/path/to/granary` runs the
 same check, `buildscripts/check-version-stamp.sh`, on any binary.
 
-The root Dockerfile compiles this checkout with Go 1.27.4. `.git` is not in
+The root Dockerfile compiles this checkout with Go 1.27.5. `.git` is not in
 its build context, so `make docker` passes the commit ID and commit time from
 the `make build` ldflags (plus `MINIO_RELEASE`/`MINIO_HOTFIX`) as build args.
 The build stage runs `buildscripts/gen-ldflags.go` with them, so the image
@@ -179,14 +179,16 @@ plain `docker build .` without these args still builds, with the
 there, as a `go build` binary does.
 
 Both base images are pinned by multi-arch index digest, with the tag in a
-comment. The digests were read on 2026-11-14 with anonymous
-`docker buildx imagetools inspect docker.io/library/<tag>` and confirmed by the
-`Docker-Content-Digest` header of an anonymous registry `HEAD` request:
+comment. The digests were verified on 2026-12-13 using anonymous registry
+manifest `GET` requests, checking the `Docker-Content-Digest` header against the
+SHA-256 of each index body and confirming Linux amd64 and arm64 entries. The
+Debian index is unchanged from #112; the runtime stage still upgrades packages
+before installing certificates:
 
 | Tag | Index digest |
 | --- | --- |
-| `golang:1.27.4-bookworm` | `sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea` |
-| `debian:bookworm-slim` | `sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc` |
+| `golang:1.27.5-bookworm` | `sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` |
+| `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 
 `ci-helm-lint` uses `helm/granary`; its server image tag is `v2026.11.22`
 from the public Docker Hub `docker.io/neil0628/granary` repository. See the
@@ -258,7 +260,7 @@ This build passes no version args, so the test image reports
 docker run --rm "<image>" --version
 ```
 
-The root Dockerfile compiles Granary with Go 1.27.4 using the public Go and
+The root Dockerfile compiles Granary with Go 1.27.5 using the public Go and
 Debian base images. The local `granary-ci` name has no registry prefix and is
 never published. The former staged context / `.dockerignore` workaround and
 upstream-image overlay in `mint.yml` are removed. The root `.dockerignore`

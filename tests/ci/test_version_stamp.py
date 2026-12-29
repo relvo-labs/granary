@@ -101,7 +101,7 @@ class CheckVersionStamp(unittest.TestCase):
     def banner(name, release, commit):
         return (
             f"{name} version {release} (commit-id={commit})\n"
-            "Runtime: go1.27.4 linux/amd64\n"
+            "Runtime: go1.27.5 linux/amd64\n"
             "License: GNU AGPLv3 - https://www.gnu.org/licenses/agpl-3.0.html\n"
             "Copyright: 2015-2026 MinIO, Inc.\n"
         )

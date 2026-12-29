@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/minio/pkg/v3/policy"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/etag"
@@ -706,7 +707,8 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(retMode)}
-	conditions["object-lock-retain-until-date"] = []string{retDate.UTC().Format(time.RFC3339)}
+	// Keep the precision the retention is stored with (milliseconds).
+	conditions["object-lock-retain-until-date"] = []string{amztime.ISO8601Format(retDate.UTC())}
 	if retDays > 0 {
 		conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
 	}

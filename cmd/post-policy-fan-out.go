@@ -83,7 +83,7 @@ func fanOutEntryMetadata(ctx context.Context, metadata map[string]string) (map[s
 		delete(filtered, strings.ToLower(xhttp.ContentType))
 	}
 	// IAM conditions must use the same canonical values that the PUT lock
-	// validator will store, including Unicode case folding and date precision.
+	// validator will store, including letter case and date precision.
 	if objectlock.IsObjectLockLegalHoldRequested(lockHeaders) {
 		hold, err := objectlock.ParseObjectLockLegalHoldHeaders(lockHeaders)
 		if err != nil {
