@@ -382,6 +382,8 @@ func TestSFTPCertificateSourceAddress(t *testing.T) {
 		{name: "outside", options: map[string]string{"source-address": "192.0.2.10/32"}},
 		{name: "inside", options: map[string]string{"source-address": "127.0.0.1/32"}, allowed: true},
 		{name: "multiple ranges", options: map[string]string{"source-address": "192.0.2.10/32,127.0.0.1/32"}, allowed: true},
+		{name: "outside all ranges", options: map[string]string{"source-address": "192.0.2.10/32,198.51.100.10/32"}},
+		{name: "empty restriction", options: map[string]string{"source-address": ""}},
 		{name: "unrestricted", allowed: true},
 		{name: "reserved critical option", options: map[string]string{"SessionToken": "certificate-field"}},
 		{name: "case variant", options: map[string]string{"Source-Address": "127.0.0.1/32"}},
