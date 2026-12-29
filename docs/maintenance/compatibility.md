@@ -84,11 +84,15 @@ admin API responses no longer contain credentials of remote systems:
 - `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
   key and session token of replication targets empty, as listing the remote
   targets does. Import has always ignored the targets file.
-- In both, in the list of remote targets and in errors from setting a remote
-  target, `user:password@` in an endpoint becomes `**REDACTED**@`. The user
-  name is hidden too, as it may be an API token. An endpoint that contains
-  credentials but is not a valid URL is replaced completely. Endpoints without
-  credentials are returned unchanged.
+- In both, and in the list of remote targets, `user:password@` in an endpoint
+  becomes `**REDACTED**@`. The user name is hidden too, as it may be an API
+  token. An endpoint that contains `@` but is not a valid URL is replaced
+  completely. Endpoints without credentials are returned unchanged.
+- Setting or updating a remote target that cannot be reached returns the same
+  error code and HTTP status as before, but the message now names only the
+  redacted endpoint and the kind of failure, such as `connection refused` or
+  `AccessDenied (HTTP 403)`. The original error text quotes the endpoint URL
+  with the user name. Do not parse this message.
 
 Access keys are still returned. Secrets in the path or query of a notification
 URL are also still returned; use the `token` field instead.

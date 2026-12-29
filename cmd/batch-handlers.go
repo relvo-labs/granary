@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -118,6 +119,10 @@ func (b *BatchJobNotification) redactSensitive() {
 	}
 }
 
+// endpointScheme matches the scheme of an endpoint, also a repeated one or one
+// with a wrong number of slashes. "http:" alone can be a host without a port.
+var endpointScheme = regexp.MustCompile(`^(?i:(?:https?:)?//+(?:https?://+)*|https?:/)`)
+
 // redactEndpoint hides user:password@ in an endpoint, with or without a scheme.
 // The user name is hidden as well, it may be an API token. Everything else is
 // returned as is.
@@ -125,16 +130,13 @@ func redactEndpoint(endpoint string) string {
 	if !strings.Contains(endpoint, "@") && !strings.Contains(endpoint, "%40") {
 		return endpoint
 	}
-	// Find a leading "scheme://" or "//". Later ones belong to a path or query.
-	var scheme string
-	rest := endpoint
-	if s, r, ok := strings.Cut(endpoint, "://"); ok && !strings.ContainsAny(s, ":/?#@") {
-		scheme, rest = s+"://", r
-	} else if r, ok := strings.CutPrefix(endpoint, "//"); ok {
-		scheme, rest = "//", r
+	scheme := endpointScheme.FindString(endpoint)
+	rest := endpoint[len(scheme):]
+	if s, r, ok := strings.Cut(rest, "://"); ok && scheme == "" && !strings.ContainsAny(s, ":/?#@") {
+		// Not a supported scheme, it may be part of the credentials.
+		rest = r
 	}
-	u, err := url.Parse("http://" + rest)
-	if err != nil || u.Host == "" || strings.EqualFold(u.Host, "http:") || strings.EqualFold(u.Host, "https:") {
+	if u, err := url.Parse("http://" + rest); err != nil || u.Host == "" {
 		// Unusable as an endpoint, there is no telling where credentials are.
 		return redactedText
 	}
@@ -145,11 +147,6 @@ func redactEndpoint(endpoint string) string {
 	at := strings.LastIndex(authority, "@")
 	if at <= 0 {
 		return endpoint
-	}
-	switch strings.ToLower(scheme) {
-	case "", "//", "http://", "https://":
-	default:
-		scheme = "" // not a supported scheme, may be part of the credentials
 	}
 	return scheme + redactedText + rest[at:]
 }

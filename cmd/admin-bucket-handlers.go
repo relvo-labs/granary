@@ -19,21 +19,25 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/zip"
 	"github.com/minio/kms-go/kes"
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/policy"
@@ -139,9 +143,6 @@ func (a adminAPIHandlers) GetBucketQuotaConfigHandler(w http.ResponseWriter, r *
 	writeSuccessResponseJSON(w, configData)
 }
 
-// urlUserinfo matches the user:password@ part of URLs in a text.
-var urlUserinfo = regexp.MustCompile(`://[^/?#\s"]*@`)
-
 // redactBucketTarget returns a copy of t without credentials, except for the
 // access key, for use in responses.
 func redactBucketTarget(t madmin.BucketTarget) madmin.BucketTarget {
@@ -150,6 +151,43 @@ func redactBucketTarget(t madmin.BucketTarget) madmin.BucketTarget {
 	}
 	t.Endpoint = redactEndpoint(t.Endpoint)
 	return t
+}
+
+// publicRemoteTargetErr returns an error for responses that names the kind of
+// failure. The text of err is not used: it quotes the URL of the endpoint with
+// the user name, and an update connects to a stored endpoint that the caller
+// may not know.
+func publicRemoteTargetErr(endpoint string, err error) error {
+	// SetTarget reports an unhealthy remote with this fixed text.
+	const unhealthy = "Health check timed out after 3 seconds"
+	if err.Error() == unhealthy {
+		return errors.New(unhealthy)
+	}
+
+	kind := "connection failed"
+	var (
+		respErr minio.ErrorResponse
+		dnsErr  *net.DNSError
+		certErr *tls.CertificateVerificationError
+		netErr  net.Error
+	)
+	switch {
+	case errors.As(err, &respErr):
+		kind = fmt.Sprintf("HTTP %d", respErr.StatusCode)
+		switch respErr.Code { // chosen by the remote, so return known ones only
+		case "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "RequestTimeTooSkewed":
+			kind = fmt.Sprintf("%s (%s)", respErr.Code, kind)
+		}
+	case errors.As(err, &dnsErr):
+		kind = "host lookup failed"
+	case errors.As(err, &certErr):
+		kind = "certificate verification failed"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		kind = "connection refused"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		kind = "connection timed out"
+	}
+	return fmt.Errorf("%s: %s", redactEndpoint(endpoint), kind)
 }
 
 // SetRemoteTargetHandler - sets a remote target for bucket
@@ -263,15 +301,14 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 	}
 	if err = globalBucketTargetSys.SetTarget(ctx, bucket, &target, update); err != nil {
 		var apiErr APIError
-		switch err.(type) {
+		switch e := err.(type) {
 		case RemoteTargetConnectionErr:
-			apiErr = errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, err)
+			e.Err = publicRemoteTargetErr(target.Endpoint, e.Err)
+			apiErr = errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, e)
 		default:
+			// The descriptions of all other errors are fixed.
 			apiErr = toAPIError(ctx, err)
 		}
-		// An update connects to the stored endpoint, which the caller may not
-		// know, and connection errors quote its URL.
-		apiErr.Description = urlUserinfo.ReplaceAllLiteralString(apiErr.Description, "://"+redactedText+"@")
 		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
 		return
 	}

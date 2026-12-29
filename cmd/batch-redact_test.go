@@ -62,23 +62,23 @@ func fieldClasses(returned, redacted, endpoint string) map[string]fieldClass {
 // exported fields to look at, whatever its type. With fill set, it first
 // allocates pointers and slices, so that nothing stays hidden behind them.
 func walkFields(v reflect.Value, path string, fill bool, visit func(path string, v reflect.Value)) {
-	if isOpaque(v.Type()) || fill && !v.CanSet() {
+	switch kind := v.Kind(); {
+	case kind != reflect.Pointer && isOpaque(v.Type()):
 		visit(path, v)
-		return
-	}
-	switch v.Kind() {
-	case reflect.Struct:
+	case kind == reflect.Struct:
 		for _, f := range marshaledFields(v.Type()) {
 			walkFields(v.FieldByIndex(f.Index), strings.TrimPrefix(path+"."+f.Name, "."), fill, visit)
 		}
-	case reflect.Pointer:
+	case fill && !v.CanSet(): // embedded and unexported
+		visit(path, v)
+	case kind == reflect.Pointer:
 		if fill {
 			v.Set(reflect.New(v.Type().Elem()))
 		}
 		if !v.IsNil() {
 			walkFields(v.Elem(), path, fill, visit)
 		}
-	case reflect.Slice:
+	case kind == reflect.Slice:
 		if fill {
 			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
 		}
@@ -105,11 +105,10 @@ func marshaledFields(typ reflect.Type) (fields []reflect.StructField) {
 // isOpaque reports whether the exported fields of typ do not tell what is
 // returned for it, because it has none or marshals itself.
 func isOpaque(typ reflect.Type) bool {
-	for _, method := range []string{"MarshalYAML", "MarshalJSON", "MarshalXML", "MarshalText"} {
-		if _, ok := reflect.PointerTo(typ).MethodByName(method); ok {
-			return true
-		}
-		if _, ok := typ.MethodByName(method); ok {
+	methods := reflect.PointerTo(typ) // includes the methods of typ
+	for i := range methods.NumMethod() {
+		// MarshalMsg is for storage only.
+		if name := methods.Method(i).Name; strings.HasPrefix(name, "Marshal") && name != "MarshalMsg" {
 			return true
 		}
 	}
