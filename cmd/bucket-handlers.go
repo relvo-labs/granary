@@ -835,8 +835,8 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 				if err = globalDNSConfig.Put(bucket); err != nil {
 					// Undo only a creation of this request. With force create
 					// the bucket may have existed before; it is kept, and the
-					// request can be repeated. Never delete objects that were
-					// added since the bucket was created.
+					// request can be repeated. Do not force the deletion, other
+					// clients may have added objects since.
 					if !forceCreate {
 						objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
 							SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),

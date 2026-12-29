@@ -848,69 +848,30 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 	return firstErr
 }
 
-// bucketVolumes summarizes on which drives the volume of a bucket exists.
-type bucketVolumes struct {
-	found   int       // drives that have the volume
-	created time.Time // oldest volume
-	exists  bool      // at least half of the drives of a pool have the volume
-	absent  bool      // most drives of every pool reported that the volume does not exist
-}
+// errBucketSettingsUnreadable hides the cause, which can quote stored settings.
+var errBucketSettingsUnreadable = errors.New("unable to read the existing bucket settings")
 
-// statBucketVolumes looks for the volume of a bucket on all drives. Drives that
-// cannot answer count neither as found nor as missing, so a degraded cluster
-// may leave both exists and absent unset.
-func (z *erasureServerPools) statBucketVolumes(ctx context.Context, bucket string) bucketVolumes {
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
-	defer cancel()
-
-	v := bucketVolumes{absent: true}
-	for _, pool := range z.serverPools {
-		var disks []StorageAPI
-		for _, set := range pool.sets {
-			disks = append(disks, set.getDisks()...)
-		}
-		vols := make([]VolInfo, len(disks))
-		g := errgroup.WithNErrs(len(disks)).WithConcurrency(32)
-		for i, disk := range disks {
-			g.Go(func() (err error) {
-				if disk == nil {
-					return errDiskNotFound
-				}
-				vols[i], err = disk.StatVol(ctx, bucket)
-				return err
-			}, i)
-		}
-		var found, missing int
-		for i, err := range g.Wait() {
-			switch {
-			case err == nil:
-				found++
-				if v.created.IsZero() || vols[i].Created.Before(v.created) {
-					v.created = vols[i].Created
-				}
-			case errors.Is(err, errVolumeNotFound):
-				missing++
-			}
-		}
-		v.found += found
-		v.exists = v.exists || found > 0 && found*2 >= len(disks)
-		v.absent = v.absent && missing*2 > len(disks)
+// loadExistingBucketMetadata loads the stored settings of a bucket and migrates
+// legacy ones. found is false only if there are definitely none.
+func (z *erasureServerPools) loadExistingBucketMetadata(ctx context.Context, bucket string) (meta BucketMetadata, found bool, err error) {
+	if meta, err = loadBucketMetadata(ctx, z, bucket); err != nil {
+		return meta, false, errBucketSettingsUnreadable
 	}
-	return v
+	// Loading succeeds without any settings, and a migration stores this file.
+	err = checkConfig(ctx, z, path.Join(bucketMetaPrefix, bucket, bucketMetadataFile))
+	if err != nil && !errors.Is(err, errConfigNotFound) {
+		return meta, false, errBucketSettingsUnreadable
+	}
+	return meta, err == nil, nil
 }
 
-// MakeBucket creates a bucket across all server pools.
-//
-// Metadata is written only for a new bucket. For an existing bucket the call
-// returns BucketExists or, with ForceCreate, creates missing volumes and
-// leaves all settings and the creation time unchanged; the other options are
-// ignored then. Any doubt about whether the bucket exists is an error.
+// MakeBucket - creates a new bucket across all serverPools simultaneously
+// even if one of the sets fail to create buckets, we proceed all the successful
+// operations. ForceCreate on a bucket with stored settings only creates missing
+// volumes; the settings are kept and the other options are ignored.
 func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	// Internal volumes have no settings to preserve.
-	internal := isMinioMetaBucketName(bucket)
-
 	// Verify if bucket is valid.
-	if !internal {
+	if !isMinioMetaBucketName(bucket) {
 		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
 			return BucketNameInvalid{Bucket: bucket}
 		}
@@ -928,53 +889,37 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		}
 	}
 
-	cleanup := false
-	if !internal {
-		vols := z.statBucketVolumes(ctx, bucket)
-		if vols.exists && !opts.ForceCreate {
-			return BucketExists{Bucket: bucket}
+	if opts.ForceCreate && !isMinioMetaBucketName(bucket) {
+		meta, found, err := z.loadExistingBucketMetadata(ctx, bucket)
+		if err != nil {
+			return err
 		}
-
-		meta, err := readBucketMetadata(ctx, z, bucket)
-		if err != nil && !errors.Is(err, errConfigNotFound) {
-			return toObjectErr(err, bucket)
+		if found {
+			if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+				return err
+			}
+			// Do not replace settings that were updated in the meantime.
+			if cur, err := globalBucketMetadataSys.Get(bucket); err != nil || !cur.lastUpdate().After(meta.lastUpdate()) {
+				globalBucketMetadataSys.Set(bucket, meta)
+			}
+			return nil
 		}
-		hasMeta := err == nil
-
-		// Metadata alone does not make a bucket: an interrupted deletion
-		// leaves it behind, and must not block or configure a new bucket.
-		// Force create does keep it, as it only repairs volumes.
-		switch {
-		case vols.exists, hasMeta && opts.ForceCreate:
-			return z.repairBucket(ctx, bucket, meta, hasMeta, vols, opts)
-		case hasMeta && vols.found > 0:
-			return BucketExists{Bucket: bucket}
-		case !vols.absent:
-			return toObjectErr(errErasureReadQuorum, bucket)
-		}
-
-		// Volumes on a few drives may belong to a bucket that was deleted
-		// while these drives were offline. Do not delete data found there.
-		cleanup = vols.found == 0
 	}
 
-	// Remove what this call created, unless objects were added meanwhile.
-	undo := func() {
-		if cleanup {
+	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+		// With force create the bucket may have existed before. Volumes left
+		// behind are harmless, repeating the request completes the creation.
+		if _, ok := err.(BucketExists); !ok && !opts.ForceCreate {
+			// Delete created buckets, ignoring errors.
 			z.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
 				NoLock:     true,
 				NoRecreate: true,
 			})
 		}
-	}
-
-	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); !ok {
-			undo()
-		}
 		return err
 	}
 
+	// If it doesn't exist we get a new, so ignore errors
 	meta := newBucketMetadata(bucket)
 	meta.SetCreatedAt(opts.CreatedAt)
 	if opts.LockEnabled {
@@ -987,49 +932,12 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 	}
 
 	if err := meta.Save(context.Background(), z); err != nil {
-		// Without metadata the bucket would count as an existing one, and
-		// a retry could not apply the requested settings anymore.
-		undo()
 		return toObjectErr(err, bucket)
 	}
 
 	globalBucketMetadataSys.Set(bucket, meta)
 
 	// Success.
-	return nil
-}
-
-// repairBucket creates the missing volumes of an existing bucket. meta is the
-// stored metadata if hasMeta is set. The bucket name must be locked, and opts
-// must have ForceCreate set.
-func (z *erasureServerPools) repairBucket(ctx context.Context, bucket string, meta BucketMetadata, hasMeta bool, vols bucketVolumes, opts MakeBucketOptions) (err error) {
-	if hasMeta {
-		err = meta.parseAllConfigs(ctx, z)
-	} else {
-		// A bucket from an old release. This migrates its settings, if any,
-		// and writes nothing otherwise.
-		meta, err = loadBucketMetadata(ctx, z, bucket)
-	}
-	if err != nil {
-		return toObjectErr(err, bucket)
-	}
-
-	if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-		return err
-	}
-
-	// Bucket metadata import continues with the in-memory metadata. Never
-	// replace an entry, it can be newer than what was read above.
-	sys := globalBucketMetadataSys
-	sys.Lock()
-	defer sys.Unlock()
-	if cached, ok := sys.metadataMap[bucket]; ok {
-		meta = cached
-	}
-	if meta.Created.IsZero() {
-		meta.Created = vols.created.UTC()
-	}
-	sys.metadataMap[bucket] = meta
 	return nil
 }
 

@@ -74,18 +74,19 @@ Also:
 
 ## Repeated bucket creation keeps existing settings
 
-Since [issue #205](https://github.com/relvo-labs/granary/issues/205),
-creating a bucket that already exists never changes its settings or creation
-time. `PUT` bucket requests with `x-minio-force-create: true` still return
-HTTP 200 and create missing volumes, but no longer reset the bucket to
-default settings; an object lock or versioning request is ignored for an
-existing bucket. To get default settings, delete and recreate the bucket.
+Since [issue #205](https://github.com/relvo-labs/granary/issues/205), `PUT`
+bucket requests with `x-minio-force-create: true` no longer reset an existing
+bucket to default settings. They still return HTTP 200 and create missing
+volumes, but keep the stored settings and ignore an object lock request. To
+get default settings, delete and recreate the bucket.
 
-- If the stored settings cannot be read, or too few drives answer to tell
-  whether the bucket exists, the request fails instead of initializing it.
-- With site replication, repeated creation sends the peers the lock state and
-  creation time stored on this site, not the requested ones. A peer that
-  already has the bucket keeps its creation time and settings; versioning, and
-  object lock if the source bucket has it, are still enabled there.
+- Only a bucket without any stored settings, such as one from a very old
+  release that was never configured, is initialized as requested.
+- If the stored settings cannot be read, the request fails and changes
+  nothing.
+- With site replication, creating a bucket again sends the peers its actual
+  object lock state, not the requested one, and keeps an existing default
+  retention. As before, peers take over the creation time and enable
+  versioning.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
