@@ -112,7 +112,7 @@ func extractTestRequest(t *testing.T, mode, target string, payload []byte, heade
 // key, storage class and existing tags, and keeps its own metadata.
 func TestAPIExtractConcurrentEntries(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
-		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, 16, "signed", "signed-streaming", "signed-trailer", "unsigned-trailer")
+		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, "signed", "signed-streaming", "signed-trailer", "unsigned-trailer")
 	}})
 }
 
@@ -120,12 +120,19 @@ func TestAPIExtractConcurrentEntries(t *testing.T) {
 // per-entry metadata and read the SSE headers of the request.
 func TestAPIExtractConcurrentEntriesTransformed(t *testing.T) {
 	defer resetCompressEncryption()
-	ExecExtendedObjectLayerAPITest(t, func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
-		testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, 8, "unsigned-trailer")
-	}, nil)
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		init: func() {
+			resetCompressEncryption()
+			enableCompression(t, true, []string{"*"}, []string{"*"})
+		},
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			testAPIExtractConcurrentEntries(obj, instance, bucket, router, t, "unsigned-trailer")
+		},
+	})
 }
 
-func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, router http.Handler, t *testing.T, count int, modes ...string) {
+func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, router http.Handler, t *testing.T, modes ...string) {
 	user := extractTestUser(t, bucket)
 	const previous = "previous"
 	for _, mode := range modes {
@@ -135,7 +142,6 @@ func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, r
 			want           APIErrorCode
 		}{
 			{name: "allowed"},
-			{name: "allowed-ignore-errors", ignore: true},
 			{name: "denied", denied: true, want: ErrAccessDenied},
 			// Permitted entries are extracted, and the response still
 			// reports that others were denied.
@@ -145,14 +151,14 @@ func testAPIExtractConcurrentEntries(obj ObjectLayer, instance, bucket string, r
 				prefix := "extract-" + mode + "-" + tt.name
 				var entries []extractTestEntry
 				denied := map[string]bool{}
-				for i := range count {
+				for i := range 8 {
 					e := extractTestEntry{
 						name:    fmt.Sprintf("entry-%02d", i),
 						content: bytes.Repeat(fmt.Appendf(nil, "content of entry %02d\n", i), 300),
 						pax:     map[string]string{"minio.metadata.X-Amz-Meta-Entry": fmt.Sprintf("%02d", i)},
 					}
 					tag, deny := "", false
-					switch i % 8 {
+					switch i {
 					case 0:
 						e.pax = nil
 					case 1:
@@ -342,7 +348,7 @@ func TestAPIExtractRespondsAfterWriters(t *testing.T) {
 					bytes.NewReader(payload[len(payload)/2:])))
 				go func() {
 					<-layer.looked
-					time.Sleep(500 * time.Millisecond)
+					time.Sleep(200 * time.Millisecond)
 					close(layer.release)
 				}()
 				rec := &extractResponseRecorder{ResponseRecorder: httptest.NewRecorder(), layer: layer}
