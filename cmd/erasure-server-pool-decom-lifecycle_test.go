@@ -18,9 +18,11 @@
 package cmd
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +34,45 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
+
+type decomRenameHookDisk struct {
+	StorageAPI
+	beforeRename func(string, string)
+}
+
+func (d decomRenameHookDisk) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (RenameDataResp, error) {
+	d.beforeRename(dstVolume, dstPath)
+	return d.StorageAPI.RenameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
+}
+
+type decomConfigReadErrorDisk struct {
+	StorageAPI
+	configPath string
+}
+
+func (d decomConfigReadErrorDisk) ReadXL(ctx context.Context, volume, object string, readData bool) (RawFileInfo, error) {
+	if volume == minioMetaBucket && object == d.configPath {
+		return RawFileInfo{}, errDiskNotFound
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, object, readData)
+}
+
+func wrapDecomTestDisks(t *testing.T, pool *erasureSets, wrap func(StorageAPI) StorageAPI) func() {
+	t.Helper()
+	original := pool.GetDisks(0)()
+	pool.erasureDisksMu.Lock()
+	for i, disk := range original {
+		pool.erasureDisks[0][i] = wrap(disk)
+	}
+	pool.erasureDisksMu.Unlock()
+	restore := func() {
+		pool.erasureDisksMu.Lock()
+		copy(pool.erasureDisks[0], original)
+		pool.erasureDisksMu.Unlock()
+	}
+	t.Cleanup(restore)
+	return restore
+}
 
 const decomLifecyclePolicy = `<LifecycleConfiguration>
   <Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix>expire/</Prefix></Filter>
@@ -67,8 +108,243 @@ func prepareDecomLifecyclePools(t *testing.T) (*erasureServerPools, chan expiryO
 	return obj.(*erasureServerPools), queue
 }
 
+// Route configuration writes to one pool during setup so these fixtures start
+// with a single persisted bucket configuration.
+func stageDecomConfigOnSource(z *erasureServerPools) func() {
+	z.poolMetaMutex.Lock()
+	z.poolMeta.Pools[1].Decommission = &PoolDecommissionInfo{}
+	z.poolMetaMutex.Unlock()
+	return func() {
+		z.poolMetaMutex.Lock()
+		z.poolMeta.Pools[1].Decommission = nil
+		z.poolMetaMutex.Unlock()
+	}
+}
+
+func TestDecommissionVersioningChangeDuringCopy(t *testing.T) {
+	t.Setenv("_MINIO_DECOMMISSION_WORKERS", "1")
+	z, queue := prepareDecomLifecyclePools(t)
+	finishSetup := stageDecomConfigOnSource(z)
+	ctx := t.Context()
+	const bucket, object = "versioning-change", "expire/current"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketLifecycleConfig, []byte(decomLifecyclePolicy)); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"anchor", object} {
+		if _, err := z.serverPools[0].PutObject(ctx, bucket, key,
+			mustGetPutObjReader(t, strings.NewReader(key), int64(len(key)), "", ""),
+			ObjectOptions{MTime: time.Now().UTC().Add(-7 * 24 * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finishSetup()
+
+	dst := z.serverPools[1]
+	var enableOnce sync.Once
+	var enableErr error
+	var enabled bool
+	wrapDecomTestDisks(t, dst, func(disk StorageAPI) StorageAPI {
+		return decomRenameHookDisk{disk, func(volume, key string) {
+			if volume == bucket && key == "anchor" {
+				enableOnce.Do(func() {
+					_, enableErr = globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, enabledBucketVersioningConfig)
+					enabled = true
+				})
+			}
+		}}
+	})
+
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	z.doDecommissionInRoutine(ctx, 0)
+	if !enabled || enableErr != nil {
+		t.Fatalf("enabling versioning during the copy: enabled=%t, error=%v", enabled, enableErr)
+	}
+	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+		t.Errorf("decommission complete=%t, failed versions=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
+	if len(queue) != 0 {
+		t.Error("queued expiry from the superseded unversioned configuration")
+	}
+	opts := ObjectOptions{Versioned: true, VersionID: nullVersionID}
+	gr, err := dst.GetObjectNInfo(ctx, bucket, object, nil, nil, opts)
+	if err != nil {
+		t.Fatalf("newly versioned current object is missing from the destination: %v", err)
+	}
+	defer gr.Close()
+	data, err := io.ReadAll(gr)
+	if err != nil || string(data) != object || gr.ObjInfo.VersionID != nullVersionID {
+		t.Errorf("destination returned data %q, version %q, error %v", data, gr.ObjInfo.VersionID, err)
+	}
+	if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts); !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
+		t.Errorf("source version still present or unreadable: %v", err)
+	}
+}
+
+func TestDecommissionOmissionConfigReadFailure(t *testing.T) {
+	z, queue := prepareDecomLifecyclePools(t)
+	finishSetup := stageDecomConfigOnSource(z)
+	ctx := t.Context()
+	const bucket, object = "config-read-failure", "expire/current"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketLifecycleConfig, []byte(decomLifecyclePolicy)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.serverPools[0].PutObject(ctx, bucket, object,
+		mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""),
+		ObjectOptions{MTime: time.Now().UTC().Add(-7 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	finishSetup()
+	// Leave the cached configuration and stored files valid while injecting
+	// a disk read failure for the fresh configuration lookup.
+	var restore []func()
+	for _, pool := range z.serverPools {
+		restore = append(restore, wrapDecomTestDisks(t, pool, func(disk StorageAPI) StorageAPI {
+			return decomConfigReadErrorDisk{disk, pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile)}
+		}))
+	}
+	if err := z.poolMeta.Decommission(0, poolSpaceInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	z.poolMeta.QueueBuckets(0, []decomBucketInfo{{Name: bucket}})
+	z.doDecommissionInRoutine(ctx, 0)
+	if status := z.poolMeta.Pools[0].Decommission; status.Complete || !status.Failed || status.ItemsDecommissionFailed != 1 {
+		t.Errorf("decommission complete=%t, failed=%t, failed items=%d", status.Complete, status.Failed, status.ItemsDecommissionFailed)
+	}
+	if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err != nil || len(queue) != 0 {
+		t.Errorf("source read error=%v, queued expiries=%d after failed recheck", err, len(queue))
+	}
+
+	for _, restoreDisks := range restore {
+		restoreDisks()
+	}
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	z.doDecommissionInRoutine(ctx, 0)
+	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+		t.Errorf("retry complete=%t, failed items=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
+	if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) || len(queue) != 1 {
+		t.Errorf("source read error=%v, queued expiries=%d after retry", err, len(queue))
+	}
+}
+
+func putDecomTestMarker(t *testing.T, p *erasureSets, bucket, object, versionID string, mtime time.Time) {
+	t.Helper()
+	oi, err := p.DeleteObject(t.Context(), bucket, object, ObjectOptions{
+		Versioned: true, VersionID: versionID, DeleteMarker: true, MTime: mtime,
+	})
+	if err != nil || !oi.DeleteMarker || oi.VersionID != versionID {
+		t.Fatalf("creating marker %q: marker=%t, got version %q, error %v", versionID, oi.DeleteMarker, oi.VersionID, err)
+	}
+}
+
+func TestDecommissionMarkerOnlyObject(t *testing.T) {
+	z, _ := prepareDecomLifecyclePools(t)
+	ctx := t.Context()
+	const bucket, object, lone = "marker-only", "stack", "lone"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	old, recent := time.Now().UTC().Add(-time.Hour), time.Now().UTC()
+	uuidMarker := mustGetUUID()
+	putDecomTestMarker(t, z.serverPools[0], bucket, object, uuidMarker, old)
+	putDecomTestMarker(t, z.serverPools[0], bucket, object, nullVersionID, recent)
+	putDecomTestMarker(t, z.serverPools[0], bucket, lone, mustGetUUID(), recent)
+
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	z.doDecommissionInRoutine(ctx, 0)
+	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+		t.Errorf("decommission complete=%t, failed versions=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
+	for _, marker := range []struct {
+		id    string
+		mtime time.Time
+	}{{uuidMarker, old}, {nullVersionID, recent}} {
+		opts := ObjectOptions{Versioned: true, VersionID: marker.id}
+		oi, err := z.serverPools[1].GetObjectInfo(ctx, bucket, object, opts)
+		if !isErrMethodNotAllowed(err) || !oi.DeleteMarker || oi.VersionID != marker.id || !oi.ModTime.Equal(marker.mtime) {
+			t.Errorf("destination marker %q not preserved: version=%q, marker=%t, mtime=%v, error=%v",
+				marker.id, oi.VersionID, oi.DeleteMarker, oi.ModTime, err)
+		}
+		if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, object, opts); !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
+			t.Errorf("source marker %q still present or unreadable: %v", marker.id, err)
+		}
+	}
+	for _, pool := range z.serverPools {
+		oi, err := pool.GetObjectInfo(ctx, bucket, lone, ObjectOptions{})
+		if !isErrObjectNotFound(err) || oi.DeleteMarker {
+			t.Errorf("lone marker should be omitted: marker=%t, error=%v", oi.DeleteMarker, err)
+		}
+	}
+}
+
+func TestDecommissionMarkerRetry(t *testing.T) {
+	z, _ := prepareDecomLifecyclePools(t)
+	ctx := t.Context()
+	const bucket = "marker-retry"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	old, recent := time.Now().UTC().Add(-time.Hour), time.Now().UTC()
+	cases := []struct {
+		object, markerID, dataID string
+	}{
+		{"uuid-marker", mustGetUUID(), mustGetUUID()},
+		{"null-marker", nullVersionID, mustGetUUID()},
+	}
+	for _, tt := range cases {
+		// Model an interruption after writing the complete destination stack
+		// and before removing its source copy.
+		for _, pool := range z.serverPools {
+			if _, err := pool.PutObject(ctx, bucket, tt.object,
+				mustGetPutObjReader(t, strings.NewReader("older data"), 10, "", ""),
+				ObjectOptions{VersionID: tt.dataID, Versioned: true, MTime: old}); err != nil {
+				t.Fatal(err)
+			}
+			putDecomTestMarker(t, pool, bucket, tt.object, tt.markerID, recent)
+		}
+	}
+
+	if err := z.StartDecommission(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	z.doDecommissionInRoutine(ctx, 0)
+	if status := z.poolMeta.Pools[0].Decommission; !status.Complete || status.ItemsDecommissionFailed != 0 {
+		t.Errorf("decommission complete=%t, failed versions=%d", status.Complete, status.ItemsDecommissionFailed)
+	}
+	for _, tt := range cases {
+		t.Run(tt.object, func(t *testing.T) {
+			dst := z.serverPools[1]
+			info, err := dst.GetObjectInfo(ctx, bucket, tt.object, ObjectOptions{Versioned: true})
+			if !isErrObjectNotFound(err) || !info.DeleteMarker || info.VersionID != tt.markerID || !info.ModTime.Equal(recent) {
+				t.Errorf("current version should still be marker %q: version=%q, marker=%t, error=%v",
+					tt.markerID, info.VersionID, info.DeleteMarker, err)
+			}
+			info, err = dst.GetObjectInfo(ctx, bucket, tt.object, ObjectOptions{Versioned: true, VersionID: tt.dataID})
+			if err != nil || info.IsLatest {
+				t.Errorf("older version should be readable by ID and noncurrent: latest=%t, error=%v", info.IsLatest, err)
+			}
+			if _, err := z.serverPools[0].GetObjectInfo(ctx, bucket, tt.object, ObjectOptions{VersionID: tt.markerID}); !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
+				t.Errorf("source marker still present or unreadable: %v", err)
+			}
+		})
+	}
+}
+
 func TestDecommissionLifecycleVersions(t *testing.T) {
 	z, queue := prepareDecomLifecyclePools(t)
+	finishSetup := stageDecomConfigOnSource(z)
 	ctx := t.Context()
 	const key = "expire/current"
 	const body = "retained object data"
@@ -132,6 +408,7 @@ func TestDecommissionLifecycleVersions(t *testing.T) {
 	expired := put("noncurrent-bucket", "noncurrent/expired", body, ObjectOptions{Versioned: true, MTime: older})
 	successor := put("noncurrent-bucket", "noncurrent/expired", latest, ObjectOptions{Versioned: true, MTime: newer})
 
+	finishSetup()
 	if err := z.StartDecommission(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
