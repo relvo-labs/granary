@@ -301,10 +301,11 @@ type recreateFailDisk struct {
 	object string
 	err    error
 	left   *atomic.Int32 // number of failures left, nil for no limit
+	on     *atomic.Bool  // whether to fail at all, nil for always
 }
 
 func (d recreateFailDisk) fail(object string) bool {
-	return object == d.object && (d.left == nil || d.left.Add(-1) >= 0)
+	return object == d.object && (d.on == nil || d.on.Load()) && (d.left == nil || d.left.Add(-1) >= 0)
 }
 
 func (d recreateFailDisk) ReadXL(ctx context.Context, volume, object string, readData bool) (RawFileInfo, error) {
@@ -403,6 +404,65 @@ func TestMakeBucketRecreateMetadataReadError(t *testing.T) {
 	})
 }
 
+// recreatePeer runs a function when volumes are created.
+type recreatePeer struct {
+	peerS3Client
+	onMake func()
+}
+
+func (p recreatePeer) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
+	p.onMake()
+	return p.peerS3Client.MakeBucket(ctx, bucket, opts)
+}
+
+func recreateOnMakeVolumes(obj ObjectLayer, fn func()) (restore func()) {
+	sys := obj.(*erasureServerPools).s3Peer
+	clients := sys.peerClients
+	sys.peerClients = make([]peerS3Client, len(clients))
+	for i, client := range clients {
+		sys.peerClients[i] = recreatePeer{peerS3Client: client, onMake: fn}
+	}
+	return func() { sys.peerClients = clients }
+}
+
+// Settings published after force create has read the disk stay in memory.
+func TestMakeBucketRecreateKeepsNewerMemory(t *testing.T) {
+	recreateTest(t, func(t *testing.T, obj ObjectLayer, _ http.Handler) {
+		for _, cached := range []bool{true, false} {
+			t.Run(fmt.Sprintf("cached-%t", cached), func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+				recreateConfigure(t, bucket)
+				// Timestamps come from several sites, one may be ahead.
+				meta := recreateLoad(t, obj, bucket)
+				meta.TaggingConfigUpdatedAt = UTCNow().Add(time.Hour)
+				if err := globalBucketMetadataSys.save(t.Context(), meta); err != nil {
+					t.Fatal(err)
+				}
+				if !cached {
+					globalBucketMetadataSys.Remove(bucket)
+				}
+				longer := strings.Replace(recreateLockXML, "<Days>30<", "<Days>60<", 1)
+				restore := recreateOnMakeVolumes(obj, func() {
+					if _, err := globalBucketMetadataSys.Update(context.Background(), bucket, objectLockConfig, []byte(longer)); err != nil {
+						t.Error(err)
+					}
+				})
+				err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{ForceCreate: true})
+				restore()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := recreateLoad(t, obj, bucket); string(got.ObjectLockConfigXML) != longer {
+					t.Errorf("stored lock is %s", got.ObjectLockConfigXML)
+				}
+				if got, _ := globalBucketMetadataSys.Get(bucket); string(got.ObjectLockConfigXML) != longer {
+					t.Errorf("lock in memory is %s", got.ObjectLockConfigXML)
+				}
+			})
+		}
+	})
+}
+
 // Force create repairs missing volumes and keeps the settings.
 func TestMakeBucketRecreateRepairsVolumes(t *testing.T) {
 	recreateTest(t, func(t *testing.T, obj ObjectLayer, _ http.Handler) {
@@ -444,6 +504,7 @@ func TestMakeBucketRecreateWithoutMetadata(t *testing.T) {
 			name, file, data string
 		}{
 			{"none", "", ""},
+			{"empty", bucketMetadataFile, ""},
 			{"legacy-lock", legacyBucketObjectLockEnabledConfigFile, legacyBucketObjectLockEnabledConfig},
 			{"legacy-tags", bucketTaggingConfig, `<Tagging><TagSet><Tag><Key>team</Key><Value>audit</Value></Tag></TagSet></Tagging>`},
 		} {
@@ -954,6 +1015,92 @@ func TestMakeBucketRecreateSiteReplication(t *testing.T) {
 			}
 		})
 
+		t.Run("excluded-prefixes", func(t *testing.T) {
+			const excluded = `<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>tmp/*</Prefix></ExcludedPrefixes><ExcludeFolders>true</ExcludeFolders></VersioningConfiguration>`
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{CreatedAt: created})
+			if _, err := globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, []byte(excluded)); err != nil {
+				t.Fatal(err)
+			}
+			for _, force := range []string{"false", "true"} {
+				recreateRequest(t, router, http.MethodPut, getMakeBucketURL("", bucket), "", http.Header{xhttp.MinIOForceCreate: {force}}, globalActiveCred)
+				if got := state(t, bucket); string(got.VersioningConfigXML) != excluded {
+					t.Errorf("this site, force %s: versioning is %s", force, got.VersioningConfigXML)
+				}
+				// This is what a peer runs.
+				if err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{VersioningEnabled: true, ForceCreate: force == "true", CreatedAt: created}); err != nil {
+					t.Fatal(err)
+				}
+				if got := state(t, bucket); string(got.VersioningConfigXML) != excluded {
+					t.Errorf("peer, force %s: versioning is %s", force, got.VersioningConfigXML)
+				}
+			}
+			// Object lock does not work with exclusions.
+			if err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{LockEnabled: true, CreatedAt: created}); err != nil {
+				t.Fatal(err)
+			}
+			if got := state(t, bucket); !got.ObjectLocking() || !got.versioningConfig.Enabled() || got.versioningConfig.PrefixesExcluded() {
+				t.Errorf("locked bucket has versioning %s", got.VersioningConfigXML)
+			}
+		})
+
+		// Without the stored lock state the peers are not contacted.
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("state-read-error-force-%t", force), func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true, VersioningEnabled: true})
+				disk := recreateMetaOnDisk(t, obj, bucket)
+				failing := new(atomic.Bool)
+				failing.Store(!force) // force create itself must be able to read
+				restoreDisks := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
+					return recreateFailDisk{StorageAPI: d, object: recreateMetaPath(bucket), err: errFaultyDisk, on: failing}
+				})
+				restorePeers := recreateOnMakeVolumes(obj, func() { failing.Store(true) })
+				rec := recreateRequest(t, router, http.MethodPut, getMakeBucketURL("", bucket), "", http.Header{xhttp.MinIOForceCreate: {fmt.Sprint(force)}}, globalActiveCred)
+				restorePeers()
+				restoreDisks()
+				want := http.StatusConflict
+				if force {
+					want = http.StatusServiceUnavailable
+				}
+				if rec.Code != want {
+					t.Errorf("HTTP %d, want %d: %s", rec.Code, want, rec.Body)
+				}
+				if reqs := requests(bucket); len(reqs) != 0 {
+					t.Errorf("peer received %v", reqs)
+				}
+				if !bytes.Equal(disk, recreateMetaOnDisk(t, obj, bucket)) {
+					t.Error("metadata changed")
+				}
+				// A retry reaches the peers.
+				recreateRequest(t, router, http.MethodPut, getMakeBucketURL("", bucket), "", http.Header{xhttp.MinIOForceCreate: {fmt.Sprint(force)}}, globalActiveCred)
+				if reqs := requests(bucket); len(reqs) != 1 || reqs[0].Get("lockEnabled") != "true" {
+					t.Errorf("after a retry the peer received %v", reqs)
+				}
+			})
+		}
+
+		// The initial sync has read the lock state from disk already.
+		t.Run("initial-sync-stale-memory", func(t *testing.T) {
+			// The sync stops at the first bucket, as the synthetic peer does
+			// not support replication rules.
+			buckets, err := obj.ListBuckets(ctx, BucketOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range buckets {
+				if err = obj.DeleteBucket(ctx, b.Name, DeleteBucketOptions{Force: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+			globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+			if err := c.syncToAllPeers(ctx, madmin.SRAddOptions{}); err != nil {
+				t.Logf("replication rule for the synthetic peer: %v", err)
+			}
+			if reqs := requests(bucket); len(reqs) != 1 || reqs[0].Get("lockEnabled") != "true" {
+				t.Errorf("peer received %v", reqs)
+			}
+		})
+
 		t.Run("peer-handler", func(t *testing.T) {
 			for _, force := range []bool{false, true} {
 				bucket := getRandomBucketName()
@@ -1092,6 +1239,50 @@ func TestImportBucketMetadataRecreate(t *testing.T) {
 			t.Errorf("lock %t, versioning %t", meta.ObjectLocking(), meta.versioningConfig.Enabled())
 		}
 	})
+	// Object lock needs versioning, whatever the bucket had before.
+	const suspended = `<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`
+	for _, tc := range []struct {
+		name       string
+		legacy     bool
+		versioning []string
+	}{
+		{"legacy-tags", true, nil},
+		{"unversioned", false, nil},
+		{"unversioned-suspended-in-archive", false, []string{bucketVersioningConfig, suspended}},
+		{"legacy-tags-enabled-in-archive", true, []string{bucketVersioningConfig, recreateVersioningXML}},
+	} {
+		t.Run("default-retention-"+tc.name, func(t *testing.T) {
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{})
+			if tc.legacy {
+				if err := deleteConfig(t.Context(), obj, recreateMetaPath(bucket)); err != nil {
+					t.Fatal(err)
+				}
+				globalBucketMetadataSys.Remove(bucket)
+				if err := saveConfig(t.Context(), obj, path.Join(bucketMetaPrefix, bucket, bucketTaggingConfig), []byte(tagging)); err != nil {
+					t.Fatal(err)
+				}
+				importFiles(t, bucket, append([]string{objectLockConfig, recreateLockXML}, tc.versioning...)...)
+			} else {
+				importFiles(t, bucket, append([]string{bucketTaggingConfig, tagging, objectLockConfig, recreateLockXML}, tc.versioning...)...)
+			}
+			if meta := load(t, bucket); !meta.ObjectLocking() || !meta.versioningConfig.Enabled() {
+				t.Errorf("lock %t, versioning %t", meta.ObjectLocking(), meta.versioningConfig.Enabled())
+			}
+			router := initTestAPIEndPoints(obj, nil)
+			versions := map[string]bool{}
+			for range 2 {
+				rec := recreateRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, "object"), "data", nil, globalActiveCred)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+				}
+				// The handler does not use the canonical header key.
+				versions[strings.Join(rec.Header()[xhttp.AmzVersionID], "")] = true
+			}
+			if len(versions) != 2 || versions[""] {
+				t.Errorf("versions created: %v", versions)
+			}
+		})
+	}
 	// The import continues with force create after a failed metadata read.
 	t.Run("transient-read-error", func(t *testing.T) {
 		bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
