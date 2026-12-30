@@ -129,7 +129,8 @@ buckets with Object Lock enabled:
   listings again.
 - `retainVersions: 0` deletes the listed versions one by one instead of the
   whole object at once. This is slower, and versions written after the listing
-  are kept.
+  are kept. The latest version is deleted last, and kept if another version of
+  the object could not be deleted.
 - Several prefixes of a job are processed in sorted order, and prefixes
   covered by another one are ignored.
 
@@ -141,7 +142,8 @@ field for it. See [batch jobs](../batch-jobs/README.md#buckets-with-object-lock)
 
 For any bucket, a job no longer deletes anything while it cannot read the
 bucket's Object Lock configuration; the affected versions are reported as
-failed.
+failed. A job that could not delete a delete marker is now reported as failed
+instead of complete, even if everything else was deleted.
 
 Servers can read the progress of jobs saved by earlier releases and the other
 way around. An earlier release that resumes a job still deletes protected

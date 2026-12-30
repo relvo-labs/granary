@@ -1649,10 +1649,6 @@ func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object
 // DeleteObjects deletes objects/versions in bulk, this function will still automatically split objects list
 // into smaller bulks if some object names are found to be duplicated in the delete list, splitting
 // into smaller bulks will avoid holding twice the write lock of the duplicated object names.
-//
-// If opts.EvalRetentionBypassFn is set, it is called with the stored state of
-// every version that would be removed, and its error keeps that version. The
-// caller holds the lock on all objects, so the state cannot change in between.
 func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	if !opts.NoAuditLog {
 		for _, obj := range objects {
@@ -1676,15 +1672,8 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 		writeQuorums[i] = len(storageDisks)/2 + 1
 	}
 
-	kept := make([]bool, len(objects))
 	versionsMap := make(map[string]FileInfoVersions, len(objects))
 	for i := range objects {
-		if opts.EvalRetentionBypassFn != nil {
-			if err := er.evalRetentionForDelete(ctx, bucket, objects[i], opts); err != nil {
-				errs[i], kept[i] = err, true
-				continue
-			}
-		}
 		// Construct the FileInfo data that needs to be preserved on the disk.
 		vr := FileInfo{
 			Name:             objects[i].ObjectName,
@@ -1762,10 +1751,6 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 		dedupVersions = append(dedupVersions, fivs)
 	}
 
-	if len(dedupVersions) == 0 {
-		return dobjects, errs
-	}
-
 	// Initialize list of errors.
 	delObjErrs := make([][]error, len(storageDisks))
 
@@ -1797,9 +1782,6 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 
 	// Reduce errors for each object
 	for objIndex := range objects {
-		if kept[objIndex] {
-			continue
-		}
 		diskErrs := make([]error, len(storageDisks))
 		// Iterate over disks to fetch the error
 		// of deleting of the current object
@@ -1826,9 +1808,6 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 
 	// Check failed deletes across multiple objects
 	for i, dobj := range dobjects {
-		if kept[i] {
-			continue
-		}
 		// This object errored, we should attempt a heal just in case.
 		if errs[i] != nil && !isErrVersionNotFound(errs[i]) && !isErrObjectNotFound(errs[i]) {
 			// all other direct versionId references we should
@@ -1854,29 +1833,56 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	return dobjects, errs
 }
 
-// evalRetentionForDelete calls opts.EvalRetentionBypassFn for the version that
-// deleting object would remove. The object must be locked by the caller.
-func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) error {
-	vopts := ObjectOptions{
-		VersionID:        object.VersionID,
-		Versioned:        opts.Versioned,
-		VersionSuspended: opts.VersionSuspended,
-	}
+// evalRetentionForDelete reads the version that deleting object would remove and
+// calls opts.EvalRetentionBypassFn for it. The object must be locked by the
+// caller. It returns whether there is anything to delete.
+//
+// The version must not be deleted if there is an error, which includes a state
+// that cannot be determined reliably. Unlike getObjectInfo this never removes
+// or heals dangling versions, and tells them apart from missing ones.
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
+	versioned := opts.Versioned
 	if opts.PrefixEnabledFn != nil {
-		vopts.Versioned = opts.PrefixEnabledFn(object.ObjectName)
+		versioned = opts.PrefixEnabledFn(object.ObjectName)
 	}
-	if vopts.VersionID == "" {
-		if vopts.Versioned {
-			return nil // only adds a delete marker
+	versionID := object.VersionID
+	if versionID == "" {
+		if versioned {
+			return true, nil // only adds a delete marker
 		}
-		vopts.VersionID = nullVersionID
+		versionID = nullVersionID
 	}
-	goi, _, gerr := er.getObjectInfoAndQuorum(ctx, bucket, object.ObjectName, vopts)
-	if isErrReadQuorum(gerr) {
-		// Add an MRF heal for next time.
-		er.addPartial(bucket, object.ObjectName, object.VersionID)
+
+	disks := er.getDisks()
+	metaArr, errs := readAllFileInfo(ctx, disks, "", bucket, object.ObjectName, versionID, false, false)
+	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
+	if missing > len(disks)/2 && countErrs(errs, nil) == 0 {
+		return false, nil
 	}
-	return opts.EvalRetentionBypassFn(goi, gerr)
+
+	fi, err := func() (FileInfo, error) {
+		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
+		if err != nil {
+			return FileInfo{}, err
+		}
+		if err := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum); err != nil {
+			return FileInfo{}, err
+		}
+		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
+		return pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+	}()
+	if err != nil {
+		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
+			err = errErasureReadQuorum // some drives have it
+		}
+		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+	}
+
+	var gerr error
+	if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
+		gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
+	}
+	return true, opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
 }
 
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {

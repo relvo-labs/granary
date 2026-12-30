@@ -847,7 +847,7 @@ func TestBatchJobInfoProtectedOutOfOrder(t *testing.T) {
 	batches[1][0].VersionID = "v2"
 	track := func(ri *batchJobInfo, objs []expireObjInfo) {
 		for _, o := range objs {
-			ri.trackProtectedObject("bucket", o.ObjectInfo, 1)
+			ri.trackProtectedObject("bucket", o.ObjectInfo, true, 1)
 		}
 	}
 
@@ -896,7 +896,7 @@ func TestBatchJobInfoProtectedAfterFailure(t *testing.T) {
 	if ri.ObjectsFailed != 1 || ri.BytesFailed != 10 {
 		t.Fatalf("unexpected failures %d, %d bytes", ri.ObjectsFailed, ri.BytesFailed)
 	}
-	ri.trackProtectedObject("bucket", oi, 3)
+	ri.trackProtectedObject("bucket", oi, true, 3)
 	if ri.ObjectsFailed != 0 || ri.BytesFailed != 0 || ri.Objects != 0 || ri.BytesTransferred != 0 || ri.ObjectsProtected != 1 {
 		t.Fatalf("unexpected state %+v", newBatchExpireReport(t, ri))
 	}
@@ -931,7 +931,7 @@ func TestBatchJobInfoProgressCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	ri.startExpireBatch(1, []expireObjInfo{{ObjectInfo: ObjectInfo{Name: "p"}}})
-	ri.trackProtectedObject("b", ObjectInfo{Name: "p", VersionID: "v1"}, 1)
+	ri.trackProtectedObject("b", ObjectInfo{Name: "p", VersionID: "v1"}, true, 1)
 	ri.Object, ri.Attempts = "o", 7
 	buf, err := ri.MarshalMsg(nil)
 	if err != nil {

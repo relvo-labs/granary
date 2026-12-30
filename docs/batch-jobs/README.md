@@ -91,6 +91,7 @@ A job never deletes a version that is under `COMPLIANCE` or `GOVERNANCE` retenti
 - Delete markers and unprotected versions newer than a protected version are deleted as usual. The protected version then becomes the current version of the object, so an object hidden by a delete marker becomes visible again.
 - Run the job again after the retention has ended or the legal hold has been removed to expire the versions that were skipped.
 - If the Object Lock configuration of the bucket or the lock settings of a version cannot be read, the version is not deleted. It is retried and then reported as failed.
+- With `retainVersions: 0`, the latest version of an object is deleted after all others. It is kept and reported as failed as long as another version of the object could not be deleted.
 
 The result sent to the `notify` endpoint reports each outcome separately:
 

@@ -1091,9 +1091,9 @@ func (ri *batchJobInfo) finishExpireBatch(seq int) {
 	}
 }
 
-// trackProtectedObject counts an object version that an expire job kept because
-// of its retention or legal hold. Each version is counted once per job.
-func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, attempt int) {
+// trackObjectVersion is trackCurrentBucketObject for a version of an object that
+// is not handled completely yet. A resumed job must not start after the object.
+func (ri *batchJobInfo) trackObjectVersion(info ObjectInfo, success bool, attempt int) {
 	if ri == nil {
 		return
 	}
@@ -1101,8 +1101,24 @@ func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, att
 	ri.mu.Lock()
 	defer ri.mu.Unlock()
 
-	ri.Bucket = bucket
-	ri.Object = info.Name
+	ri.countItem(info.Size, info.DeleteMarker, success, attempt)
+}
+
+// trackProtectedObject counts an object version that an expire job kept because
+// of its retention or legal hold. Each version is counted once per job. The
+// object is recorded as the last one if it is handled completely.
+func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, handled bool, attempt int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	if handled {
+		ri.Bucket = bucket
+		ri.Object = info.Name
+	}
 	ri.Attempts++
 	if attempt > 1 {
 		// The first attempt was counted as a failure.
