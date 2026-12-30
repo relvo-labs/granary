@@ -111,3 +111,30 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Deleting all versions keeps nested objects
+
+Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
+lifecycle and batch expiration of all versions, decommissioning and
+rebalancing delete exactly the named object. Earlier releases also deleted
+all objects nested below its name, such as `a/b` for `a`. Force delete still
+deletes everything below the given name. This has some consequences:
+
+- Such a delete requires write quorum and otherwise returns an error. It used
+  to ignore drives that were offline. Internal files in `.minio.sys`, such as
+  IAM users, are deleted as before.
+- If the server is interrupted during such a delete, or most drives fail at
+  the same time so that it can't be undone, the object can be left incomplete
+  and unreadable. Earlier releases have the same limitation. The object was
+  about to be deleted, or had been moved to another pool already.
+- If data can't be removed after the delete has taken effect, it is logged and
+  left on the drive, where it takes up space.
+- Listing an erasure set doesn't descend into an object, so `a/b` in the same
+  erasure set as `a` is only found once `a` has been moved. A decommission
+  then ends as failed and has to be started again to move the rest. A
+  rebalance can end as completed while `a/b` remains in the source pool. It
+  stays readable, and the next rebalance considers it again. This is tracked
+  in [issue #222](https://github.com/relvo-labs/granary/issues/222).
+- If a rebalance can't remove a moved object from the source pool, it ends as
+  failed, as for other errors. It used to be reported as completed. Stop it
+  before starting it again. Its statistics then start from zero.
