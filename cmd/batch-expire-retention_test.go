@@ -65,6 +65,11 @@ func newBatchExpireFixture(t *testing.T, disks int, opts MakeBucketOptions) *bat
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newBatchExpireFixtureWithLayer(t, obj, dirs, opts)
+}
+
+func newBatchExpireFixtureWithLayer(t *testing.T, obj ObjectLayer, dirs []string, opts MakeBucketOptions) *batchExpireFixture {
+	t.Helper()
 	prevLayer := newObjectLayerFn()
 	t.Cleanup(func() {
 		setObjectLayer(prevLayer)
@@ -526,7 +531,9 @@ func TestBatchExpireRetry(t *testing.T) {
 			}
 			return fail
 		}}
-		got := f.run(t, newBatchExpireJob("retry", 0))
+		job := newBatchExpireJob("retry", 0)
+		job.Expire.Retry.Attempts = 6 // a latest version waits for the others
+		got := f.run(t, job)
 		f.assertLeft(t, held...)
 		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))})
 	})
@@ -949,4 +956,309 @@ func TestBatchJobInfoProgressCompatibility(t *testing.T) {
 	if m := ri.metric(); m.Expired == nil || m.Expired.Objects != 4 || m.Expired.ObjectsFailed != 1 {
 		t.Errorf("unexpected metric %+v", m.Expired)
 	}
+}
+
+// metaFiles returns the xl.meta path of an object on every drive.
+func (f *batchExpireFixture) metaFiles(object string) (files []string) {
+	for _, dir := range f.dirs {
+		files = append(files, filepath.Join(dir, batchExpireTestBucket, object, xlStorageFormatFile))
+	}
+	return files
+}
+
+// TestBatchExpireUnreliableVersion verifies that a version without a reliable
+// lock state is kept, and that checking it does not change any drive.
+func TestBatchExpireUnreliableVersion(t *testing.T) {
+	testCases := []struct {
+		name  string
+		spoil func(t *testing.T, f *batchExpireFixture, held ObjectInfo)
+	}{
+		{"missing on most drives", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+			for _, file := range f.metaFiles(held.Name)[1:] {
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"missing and corrupted", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+			files := f.metaFiles(held.Name)
+			if err := errors.Join(os.Remove(files[1]), os.Remove(files[2]), os.WriteFile(files[3], []byte("corrupted"), 0o644)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"different on every drive", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+			// Write the same version several times and leave each
+			// drive with the metadata of another write.
+			files := f.metaFiles(held.Name)
+			metas := make([][]byte, len(files))
+			for i, file := range files {
+				data := fmt.Sprintf("content %d", i)
+				if _, err := f.obj.PutObject(t.Context(), batchExpireTestBucket, held.Name,
+					mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""),
+					ObjectOptions{Versioned: true, VersionID: held.VersionID, MTime: held.ModTime.Add(time.Duration(i) * time.Minute), UserDefined: batchExpireProtections[0].meta}); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if metas[i], err = os.ReadFile(file); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, file := range files {
+				if err := os.WriteFile(file, metas[i], 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+			held := f.put(t, "object", time.Hour, batchExpireProtections[0].meta)
+			tc.spoil(t, f, held)
+			snapshot := func() (state []string) {
+				for _, file := range f.metaFiles(held.Name) {
+					buf, err := os.ReadFile(file)
+					state = append(state, fmt.Sprintf("%x %v", buf, err))
+				}
+				return state
+			}
+			before := snapshot()
+
+			vc, err := globalBucketVersioningSys.Get(batchExpireTestBucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errs := newBatchExpireJob("unreliable", 0).Expire.Expire(t.Context(), f.obj, vc,
+				[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: held.Name, VersionID: held.VersionID}}})
+			if len(errs) != 1 || errs[0] == nil || errors.As(errs[0], &ObjectLocked{}) || isErrVersionNotFound(errs[0]) || isErrObjectNotFound(errs[0]) {
+				t.Errorf("expected one read error, got %v", errs)
+			}
+			if !slices.Equal(snapshot(), before) {
+				t.Error("expected the drives to be unchanged")
+			}
+		})
+	}
+}
+
+// TestBatchExpireVanishedVersion verifies that a version which is gone when it
+// would be deleted is handled like before, and that the others are deleted.
+func TestBatchExpireVanishedVersion(t *testing.T) {
+	forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+		oi := f.put(t, "object", time.Hour, nil)
+		vc, err := globalBucketVersioningSys.Get(batchExpireTestBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := newBatchExpireJob("vanished", 0).Expire.Expire(t.Context(), f.obj, vc, []ObjectToDelete{
+			{ObjectV: ObjectV{ObjectName: "object", VersionID: mustGetUUID()}},
+			{ObjectV: ObjectV{ObjectName: "missing", VersionID: mustGetUUID()}},
+			{ObjectV: ObjectV{ObjectName: "object", VersionID: oi.VersionID}},
+		})
+		if err := errors.Join(errs...); len(errs) != 3 || err != nil {
+			t.Errorf("expected no errors, got %v", errs)
+		}
+		f.assertLeft(t)
+	})
+}
+
+// TestBatchExpireSeveralPools verifies the result of versions of one object
+// that are stored in different pools.
+func TestBatchExpireSeveralPools(t *testing.T) {
+	// The other pool holds another version, or an unprotected copy.
+	for _, duplicate := range []bool{false, true} {
+		for lockedPool := range 2 {
+			for _, unreadable := range []bool{false, true} {
+				t.Run(fmt.Sprintf("duplicate %v pool %d unreadable %v", duplicate, lockedPool, unreadable), func(t *testing.T) {
+					obj, dirs, err := prepareErasurePools()
+					if err != nil {
+						t.Fatal(err)
+					}
+					f := newBatchExpireFixtureWithLayer(t, obj, dirs, MakeBucketOptions{LockEnabled: true})
+					pools := obj.(*erasureServerPools).serverPools
+					put := func(pool int, versionID string, age time.Duration, meta map[string]string) ObjectInfo {
+						t.Helper()
+						data := batchExpireData("object", age)
+						oi, err := pools[pool].PutObject(t.Context(), batchExpireTestBucket, "object",
+							mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""),
+							ObjectOptions{Versioned: true, VersionID: versionID, MTime: UTCNow().Add(-age), UserDefined: meta})
+						if err != nil {
+							t.Fatal(err)
+						}
+						return oi
+					}
+					held := put(lockedPool, mustGetUUID(), 2*time.Hour, batchExpireProtections[0].meta)
+					otherID := mustGetUUID()
+					if duplicate {
+						otherID = held.VersionID
+					}
+					put(1-lockedPool, otherID, time.Hour, nil)
+					if unreadable {
+						half := len(dirs) / 2
+						for _, file := range f.metaFiles("object")[lockedPool*half : (lockedPool+1)*half] {
+							if err := os.WriteFile(file, []byte("corrupted"), 0o644); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+
+					vc, err := globalBucketVersioningSys.Get(batchExpireTestBucket)
+					if err != nil {
+						t.Fatal(err)
+					}
+					errs := newBatchExpireJob("pools", 0).Expire.Expire(t.Context(), obj, vc,
+						[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: "object", VersionID: held.VersionID}}})
+					if len(errs) != 1 || errs[0] == nil || errors.As(errs[0], &ObjectLocked{}) == unreadable {
+						t.Errorf("unexpected result %v", errs)
+					}
+					if unreadable {
+						return
+					}
+					if _, err := pools[lockedPool].GetObjectInfo(t.Context(), batchExpireTestBucket, "object", ObjectOptions{VersionID: held.VersionID, Versioned: true}); err != nil {
+						t.Errorf("expected the protected version to be left, got %v", err)
+					}
+					if duplicate {
+						return
+					}
+					want := batchExpireReport{Complete: true, Objects: 1, ObjectsProtected: 1}
+					assertBatchExpireReport(t, f.run(t, newBatchExpireJob("pools", 0)), want)
+				})
+			}
+		}
+	}
+}
+
+// batchExpireVersionLayer fails the deletion of the versions fail returns true
+// for, and deletes the others in the same call.
+type batchExpireVersionLayer struct {
+	ObjectLayer
+	fail func(ObjectToDelete) bool
+}
+
+func (l *batchExpireVersionLayer) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
+	dobjs, errs := make([]DeletedObject, len(objects)), make([]error, len(objects))
+	var (
+		rest []ObjectToDelete
+		idx  []int
+	)
+	for i, o := range objects {
+		if l.fail(o) {
+			errs[i] = errBatchExpireInjected
+			continue
+		}
+		rest, idx = append(rest, o), append(idx, i)
+	}
+	if len(rest) > 0 {
+		d, e := l.ObjectLayer.DeleteObjects(ctx, bucket, rest, opts)
+		for i := range rest {
+			dobjs[idx[i]], errs[idx[i]] = d[i], e[i]
+		}
+	}
+	return dobjs, errs
+}
+
+// TestBatchExpireLatestVersionLast verifies that the latest version, which
+// makes the object match the rule, is kept while another version of the object
+// cannot be deleted. Protected versions do not keep it.
+func TestBatchExpireLatestVersionLast(t *testing.T) {
+	for _, marker := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete marker %v", marker), func(t *testing.T) {
+			forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+				held := f.put(t, "object", 4*time.Hour, batchExpireProtections[0].meta)
+				failing := f.put(t, "object", 3*time.Hour, nil)
+				f.put(t, "object", 2*time.Hour, nil)
+				var latest ObjectInfo
+				want := batchExpireReport{Failed: true, Objects: 1, ObjectsFailed: 1, ObjectsProtected: 1}
+				if marker {
+					latest = f.putDeleteMarker(t, "object")
+					want.DeleteMarkersFailed++
+				} else {
+					latest = f.put(t, "object", time.Hour, nil)
+					want.ObjectsFailed++
+				}
+				f.put(t, "unrelated", 2*time.Hour, nil)
+				if marker {
+					f.putDeleteMarker(t, "unrelated")
+					want.DeleteMarkers++
+				}
+				want.Objects++
+
+				var (
+					mu       sync.Mutex
+					failures int // left
+				)
+				f.api = &batchExpireVersionLayer{ObjectLayer: f.obj, fail: func(o ObjectToDelete) bool {
+					mu.Lock()
+					defer mu.Unlock()
+					if o.VersionID == latest.VersionID && failures > 0 {
+						t.Error("the latest version must not be deleted before the others")
+					}
+					if o.VersionID != failing.VersionID || failures == 0 {
+						return false
+					}
+					failures--
+					return true
+				}}
+				job := newBatchExpireJob("latest", 0)
+				if marker {
+					job.Expire.Rules = job.Expire.Rules[1:]
+				}
+				failures = job.Expire.Retry.Attempts + 1
+				assertBatchExpireReport(t, f.run(t, job), want)
+				f.assertLeft(t, held, failing, latest)
+
+				// One more failure, then a retry succeeds.
+				job.ID += "-again"
+				want = batchExpireReport{Complete: true, Objects: 2, ObjectsProtected: 1}
+				if marker {
+					want.Objects, want.DeleteMarkers = 1, 1
+				}
+				assertBatchExpireReport(t, f.run(t, job), want)
+				f.assertLeft(t, held)
+			})
+		})
+	}
+}
+
+// TestBatchExpireLatestVersionLastBulk is TestBatchExpireLatestVersionLast for
+// an object that needs several DeleteObjects calls, of which the first fails.
+func TestBatchExpireLatestVersionLastBulk(t *testing.T) {
+	f := newBatchExpireFixture(t, 1, MakeBucketOptions{LockEnabled: true})
+	const others = maxDeleteList + 5
+	for i := range others {
+		f.put(t, "object", time.Duration(others+1-i)*time.Hour, nil)
+	}
+	marker := f.putDeleteMarker(t, "object")
+	broken := true
+	f.api = &batchExpireLayer{ObjectLayer: f.obj, before: func(objs []ObjectToDelete) error {
+		if broken && len(objs) == maxDeleteList {
+			return errBatchExpireInjected
+		}
+		return nil
+	}}
+	job := newBatchExpireJob("bulk", 0)
+	job.Expire.Rules = job.Expire.Rules[1:] // delete markers only
+	assertBatchExpireReport(t, f.run(t, job), batchExpireReport{
+		Failed: true, Objects: others - maxDeleteList, ObjectsFailed: maxDeleteList, DeleteMarkersFailed: 1,
+	})
+	left := f.versions(t)
+	if len(left) != maxDeleteList+1 || !slices.Contains(left, batchExpireVersionKey(marker)) {
+		t.Errorf("expected %d versions and the delete marker to be left, got %d versions", maxDeleteList, len(left))
+	}
+
+	broken = false
+	job.ID += "-again"
+	assertBatchExpireReport(t, f.run(t, job), batchExpireReport{Complete: true, Objects: maxDeleteList, DeleteMarkers: 1})
+	f.assertLeft(t)
+}
+
+// TestBatchExpireDeleteMarkerFailure verifies that a job fails if only a delete
+// marker could not be deleted.
+func TestBatchExpireDeleteMarkerFailure(t *testing.T) {
+	forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+		f.put(t, "object", time.Hour, nil)
+		marker := f.putDeleteMarker(t, "object")
+		f.api = &batchExpireVersionLayer{ObjectLayer: f.obj, fail: func(o ObjectToDelete) bool { return o.VersionID == marker.VersionID }}
+		assertBatchExpireReport(t, f.run(t, newBatchExpireJob("marker", 0)), batchExpireReport{Failed: true, Objects: 1, DeleteMarkersFailed: 1})
+		f.assertLeft(t, marker)
+	})
 }
