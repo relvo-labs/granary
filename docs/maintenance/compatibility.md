@@ -177,8 +177,18 @@ before, with one exception: the date is cut to milliseconds before the check
 that it is in the future, so a date less than one millisecond ahead can now be
 rejected with HTTP 400.
 
+An Extract (Snowball) request that ignores errors
+(`X-Amz-Meta-Minio-Snowball-Ignore-Errors: true`) can still return HTTP 200
+with such a date: every entry is skipped and logged, and none is written.
+Check that the objects exist before you delete the source.
+
 Retention that an earlier release stored with such a date is not repaired: it
 still counts as expired. Set a new retain-until date on affected versions.
+
+The same applies to a multipart upload that was started with such a date before
+the upgrade. Completing it is not rejected, and the retention of the new
+version counts as expired. After the upgrade, abort these uploads and start
+them again.
 
 A `PutObjectRetention` body with a date but no mode is always rejected with
 HTTP 400. Earlier releases took the date `0001-01-01T00:00:00Z` without a mode
