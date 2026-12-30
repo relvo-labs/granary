@@ -288,15 +288,21 @@ func contentSHA256ConditionValues(r *http.Request) []string {
 
 // versionIDConditionValue returns the s3:versionid value for a version ID that a
 // request selects: the ID of the version the operation uses, as the server
-// reports it. Operations trim the ID and accept every form uuid.Parse does, and
-// the storage layer keeps the null version under the nil UUID (issue #238). A
-// value that no operation accepts is returned unchanged.
+// reports it. Operations accept every form uuid.Parse does, and the storage
+// layer keeps the null version under the nil UUID (issue #238). Most operations
+// trim the ID first, but multi-delete parses it as received. uuid.Parse ignores
+// the first and last of 38 bytes, so an ID can be valid only before trimming;
+// if both forms are valid, they are the same UUID. A value that no operation
+// accepts is returned unchanged.
 func versionIDConditionValue(versionID string) string {
 	vid := strings.TrimSpace(versionID)
 	if vid == "" || vid == nullVersionID {
 		return vid
 	}
 	id, err := uuid.Parse(vid)
+	if err != nil {
+		id, err = uuid.Parse(versionID)
+	}
 	if err != nil {
 		return versionID
 	}
