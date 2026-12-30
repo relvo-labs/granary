@@ -942,15 +942,58 @@ func TestSFTPUploadCleanupWithoutAbortPermission(t *testing.T) {
 	})
 }
 
+// TestSFTPUploadCleanupStalledAbort confirms that a stalled S3 abort request
+// leaves enough time to remove the upload through the object layer.
+func TestSFTPUploadCleanupStalledAbort(t *testing.T) {
+	driver, client, bucket := newSFTPTestBackend(t)
+	uploadID, err := client.NewMultipartUpload(t.Context(), bucket, "object", minio.PutObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stalled atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			stalled.Store(true)
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+	}))
+	defer server.Close()
+	driver.endpoint = server.Listener.Addr().String()
+	clnt, err := driver.getMinIOClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.abortMultipartUpload(clnt, bucket, "object", uploadID, time.Second); err != nil {
+		t.Errorf("cleanup failed: %v", err)
+	}
+	if !stalled.Load() {
+		t.Error("S3 abort request was not sent")
+	}
+	result, err := client.ListMultipartUploads(t.Context(), bucket, "object", "", "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Uploads) != 0 {
+		t.Errorf("%d multipart uploads left pending", len(result.Uploads))
+	}
+}
+
 type sftpTestDNSStore struct{ dns.Store }
 
-// TestSFTPUploadCleanupFailure uploads to a bucket that belongs to another
-// cluster, where the local object layer cannot remove the upload.
-func TestSFTPUploadCleanupFailure(t *testing.T) {
-	driver, _, _ := newSFTPTestBackend(t)
+// TestSFTPUploadCleanupFederated uploads to a bucket that belongs to another
+// cluster. A local bucket and upload with the same names must not be touched.
+func TestSFTPUploadCleanupFederated(t *testing.T) {
+	driver, client, bucket := newSFTPTestBackend(t)
+	uploadID, err := client.NewMultipartUpload(t.Context(), bucket, "object", minio.PutObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldStore, oldFederation := globalDNSConfig, globalBucketFederation
 	globalDNSConfig, globalBucketFederation = sftpTestDNSStore{}, true
-	t.Cleanup(func() { globalDNSConfig, globalBucketFederation = oldStore, oldFederation })
+	restore := func() { globalDNSConfig, globalBucketFederation = oldStore, oldFederation }
+	t.Cleanup(restore)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -958,7 +1001,7 @@ func TestSFTPUploadCleanupFailure(t *testing.T) {
 			_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
 		case r.Method == http.MethodHead:
 		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
-			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>remote-upload</UploadId></InitiateMultipartUploadResult>")
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>"+uploadID+"</UploadId></InitiateMultipartUploadResult>")
 		case r.Method == http.MethodDelete:
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>abort denied</Message></Error>")
@@ -970,7 +1013,7 @@ func TestSFTPUploadCleanupFailure(t *testing.T) {
 	defer server.Close()
 	driver.endpoint = server.Listener.Addr().String()
 
-	req := sftp.NewRequest("Put", "/remote-bucket/object")
+	req := sftp.NewRequest("Put", "/"+bucket+"/object")
 	req.Flags = 2 // SSH_FXF_WRITE
 	w, err := driver.filewrite(req, globalMinPartSize, 1)
 	if err != nil {
@@ -982,4 +1025,13 @@ func TestSFTPUploadCleanupFailure(t *testing.T) {
 		t.Errorf("close returned %v, want the upload and cleanup errors", err)
 	}
 	assertSFTPBudgetUsed(t, driver.writeBudget, 0)
+
+	restore()
+	result, err := client.ListMultipartUploads(t.Context(), bucket, "object", "", "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Uploads) != 1 || result.Uploads[0].UploadID != uploadID {
+		t.Errorf("local pending uploads are %v, want %q", result.Uploads, uploadID)
+	}
 }
