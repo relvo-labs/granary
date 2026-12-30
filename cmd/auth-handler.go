@@ -793,9 +793,14 @@ func isPutActionAllowed(ctx context.Context, atype authType, bucketName, objectN
 		return s3Err
 	}
 
-	logger.GetReqInfo(ctx).Cred = cred
-	logger.GetReqInfo(ctx).Owner = owner
-	logger.GetReqInfo(ctx).Region = region
+	reqInfo := logger.GetReqInfo(ctx)
+	// The account of a verified POST policy stays the one of the request, even
+	// though its headers are authorized as anonymous here.
+	if r.Context().Value(postPolicyCredKey{}) == nil {
+		reqInfo.Cred = cred
+		reqInfo.Owner = owner
+	}
+	reqInfo.Region = region
 
 	// Do not check for PutObjectRetentionAction permission,
 	// if mode and retain until date are not set.
