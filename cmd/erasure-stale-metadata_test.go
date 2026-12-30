@@ -175,7 +175,6 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 			}
 			permuteCopies(tc.copies, func(copies []map[string]string) {
 				metaArr := make([]FileInfo, len(copies))
-				var first *FileInfo
 				for i, m := range copies {
 					if m == nil {
 						continue
@@ -184,13 +183,10 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 					fi.Erasure.Index = i + 1
 					fi.ModTime = modTime
 					fi.Size = 1
-					fi.DataDir = fmt.Sprintf("dir-%d", i)
+					fi.DataDir = "dir"
 					fi.AddObjectPart(1, "", 1, 1, modTime, nil, nil)
 					fi.Metadata = staleMerge(m, map[string]string{"etag": "abc", "x-amz-meta-copy": fmt.Sprint(i)})
 					metaArr[i] = fi
-					if first == nil {
-						first = &metaArr[i]
-					}
 				}
 				before := make([]map[string]string, len(copies))
 				for i := range metaArr {
@@ -209,14 +205,65 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 						t.Errorf("order %v: %s = %q, want %q", copies, key, got, tc.want[key])
 					}
 				}
-				// The data location stays that of the first copy.
-				if fi.DataDir != first.DataDir || fi.Erasure.Index != first.Erasure.Index {
-					t.Errorf("data taken from %s/%d, want %s/%d", fi.DataDir, fi.Erasure.Index, first.DataDir, first.Erasure.Index)
+				// Everything else is from a single copy.
+				if from := fi.Metadata["x-amz-meta-copy"]; from != fmt.Sprint(fi.Erasure.Index-1) {
+					t.Errorf("metadata from copy %s, erasure info from copy %d", from, fi.Erasure.Index-1)
 				}
 				for i := range metaArr {
 					if !maps.Equal(before[i], metaArr[i].Metadata) {
 						t.Errorf("copy %d was modified", i)
 					}
+				}
+			})
+		})
+	}
+}
+
+// Copies with different data directories were not only updated in place. A
+// replica that was uploaded again has a current state without a timestamp, so
+// a copy with one isn't newer for that reason. The data must be read from where
+// the first copy says, as before.
+func TestFindFileInfoInQuorumCurrentLockStateOtherUpload(t *testing.T) {
+	modTime := time.Unix(1603863445, 0)
+	reuploaded := staleMerge(staleRetention("COMPLIANCE", 48*time.Hour, ""), staleHold("ON", ""))
+	outdated := staleMerge(staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1)), staleHold("OFF", staleTime(1)))
+	for name, tc := range map[string]struct {
+		copies []map[string]string
+		want   map[string]string
+	}{
+		"read quorum": {[]map[string]string{reuploaded, outdated, nil, nil}, reuploaded},
+		"majority":    {[]map[string]string{outdated, reuploaded, reuploaded, reuploaded}, reuploaded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			permuteCopies(tc.copies, func(copies []map[string]string) {
+				metaArr := make([]FileInfo, len(copies))
+				first := ""
+				for i, m := range copies {
+					if m == nil {
+						continue
+					}
+					fi := newFileInfo("object", 2, 2)
+					fi.Erasure.Index = i + 1
+					fi.ModTime = modTime
+					fi.DataDir = "old"
+					if m[staleHoldKey] == "ON" {
+						fi.DataDir = "new"
+					}
+					if first == "" {
+						first = fi.DataDir
+					}
+					fi.Metadata = maps.Clone(m)
+					metaArr[i] = fi
+				}
+				fi, err := findFileInfoInQuorum(t.Context(), metaArr, modTime, "", 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !maps.Equal(fi.Metadata, tc.want) {
+					t.Errorf("order %v: got %v", copies, fi.Metadata)
+				}
+				if fi.DataDir != first {
+					t.Errorf("order %v: data directory %q, want %q", copies, fi.DataDir, first)
 				}
 			})
 		})
@@ -876,16 +923,18 @@ func TestAPIObjectLockDriveMissedUpdateDataLayouts(t *testing.T) {
 				if l.parts == 0 {
 					versionID = f.put(t, object, data, nil)
 				} else {
-					var init struct{ UploadId string }
+					var init struct {
+						UploadID string `xml:"UploadId"`
+					}
 					if err := xml.Unmarshal(f.must(t, http.MethodPost, object, "?uploads", "", nil).Body.Bytes(), &init); err != nil {
 						t.Fatal(err)
 					}
 					body := "<CompleteMultipartUpload>"
 					for i, part := range []string{data[:5*mib], data[5*mib:]} {
-						etag := staleHeader(f.must(t, http.MethodPut, object, fmt.Sprintf("?partNumber=%d&uploadId=%s", i+1, init.UploadId), part, nil), "ETag")
+						etag := staleHeader(f.must(t, http.MethodPut, object, fmt.Sprintf("?partNumber=%d&uploadId=%s", i+1, init.UploadID), part, nil), "ETag")
 						body += fmt.Sprintf("<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", i+1, etag)
 					}
-					versionID = staleHeader(f.must(t, http.MethodPost, object, "?uploadId="+init.UploadId, body+"</CompleteMultipartUpload>", nil), xhttp.AmzVersionID)
+					versionID = staleHeader(f.must(t, http.MethodPost, object, "?uploadId="+init.UploadID, body+"</CompleteMultipartUpload>", nil), xhttp.AmzVersionID)
 				}
 				query := "?versionId=" + versionID
 				f.offline(func() { f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("ON"), nil) }, drive)

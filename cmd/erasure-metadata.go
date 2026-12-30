@@ -424,12 +424,16 @@ const (
 // wrong only for two updates that servers with diverging clocks made in quick
 // succession.
 //
+// Only in-place updates store their time, a new upload of the version doesn't.
+// Unless sameUpload is set the copies are from different uploads, and times
+// tell nothing.
+//
 // The missing copies may make up for a state that has too few now. If such a
 // state has a later time than the one most drives have, that is no evidence.
 //
 // Without evidence the copy is the one that protects the version the most, or
 // else the first one.
-func (s *inPlaceState) current(copies []map[string]string) (idx int, evidence stateEvidence) {
+func (s *inPlaceState) current(copies []map[string]string, sameUpload bool) (idx int, evidence stateEvidence) {
 	var distinct, counts []int
 	missing := 0
 next:
@@ -449,6 +453,9 @@ next:
 
 	// Without a valid time the state is the one the version was created with.
 	updated := func(d int) time.Time {
+		if !sameUpload {
+			return time.Time{}
+		}
 		t, _ := time.Parse(time.RFC3339Nano, copies[d][s.updated])
 		return t
 	}
@@ -502,13 +509,14 @@ next:
 // as in fi if there is no evidence which ones are current.
 func applyCurrentState(fi FileInfo, metaArr []FileInfo, matches func(i int) bool) (_ FileInfo, outdated []map[string]string) {
 	copies := make([]map[string]string, len(metaArr))
-	allCopies := true
+	allCopies, sameUpload := true, true
 	for i, meta := range metaArr {
 		if matches(i) && !meta.Deleted && meta.VersionID == fi.VersionID {
 			copies[i] = meta.Metadata
 			if copies[i] == nil {
 				copies[i] = map[string]string{}
 			}
+			sameUpload = sameUpload && meta.DataDir == fi.DataDir
 		}
 		allCopies = allCopies && copies[i] != nil
 	}
@@ -517,7 +525,7 @@ func applyCurrentState(fi FileInfo, metaArr []FileInfo, matches func(i int) bool
 	var states []*inPlaceState
 	var sources []map[string]string
 	for _, s := range inPlaceStates {
-		idx, evidence := s.current(copies)
+		idx, evidence := s.current(copies, sameUpload)
 		if evidence != stateUnknown || s.compare != nil {
 			states, sources = append(states, s), append(sources, copies[idx])
 		}

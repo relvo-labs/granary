@@ -123,7 +123,9 @@ the storage RPC and the quorum and error rules are unchanged.
 - A state on more drives than can have missed a successful update is current.
   If there isn't exactly one, the one with the latest stored update time is. If
   that is also unknown, or contradicts the majority while drives are missing,
-  the stricter retention or legal hold applies until the drives are back.
+  the stricter retention or legal hold applies until the drives are back. The
+  update time is ignored if drives have copies from different uploads of the
+  version, for example by replication.
 - Tags without evidence which ones are current, such as one current and one
   outdated copy without update times, are read as before. Update times of tags
   are only stored for replicated objects.
