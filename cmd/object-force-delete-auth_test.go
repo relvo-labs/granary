@@ -24,6 +24,7 @@ import (
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/auth"
+	"github.com/relvo-labs/granary/internal/config"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
 
@@ -47,6 +48,12 @@ func (l *forceDeleteRecorder) DeleteObject(ctx context.Context, bucket, object s
 		l.calls.Add(1)
 	}
 	return l.ObjectLayer.DeleteObject(ctx, bucket, object, opts)
+}
+
+// DeleteBucket keeps the bucket: a bucket force-delete that passes
+// authorization ends with BucketNotEmpty.
+func (l *forceDeleteRecorder) DeleteBucket(_ context.Context, bucket string, _ DeleteBucketOptions) error {
+	return BucketNotEmpty{Bucket: bucket}
 }
 
 func forceDeletePolicy(t *testing.T, statements ...string) *policy.Policy {
@@ -485,4 +492,102 @@ func testAPIForceDeleteObjectAuthorization(t *testing.T, obj ObjectLayer, bucket
 		doDenied(t, target(prefix), force, deleter)
 		assertVersions(t, prefix, before)
 	})
+}
+
+// Issue #199: policy conditions on s3:ForceDeleteBucket must see the same
+// values for an object force-delete as for a bucket force-delete. Replication
+// headers make the option parser record the site region in the request info,
+// which anonymous requests would expose as s3:LocationConstraint.
+func TestAPIForceDeleteLocationCondition(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+			t.Run(instance, func(t *testing.T) {
+				testAPIForceDeleteLocationCondition(t, obj, bucket, router, root)
+			})
+		},
+	})
+}
+
+func testAPIForceDeleteLocationCondition(t *testing.T, obj ObjectLayer, bucket string, router http.Handler, root auth.Credentials) {
+	sourceIdentityEnableVersioning(t, router, bucket, root)
+
+	const region = "us-west-2"
+	setRegion := func(region string) {
+		site, err := config.LookupSite(config.KVS{config.KV{Key: config.RegionKey, Value: region}}, config.KVS{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalSite.Update(site)
+	}
+	oldRegion := globalSite.Region()
+	setRegion(region)
+	defer setRegion(oldRegion)
+	if got := globalSite.Region(); got != region {
+		t.Fatalf("site region %q, want %q", got, region)
+	}
+
+	allow := []string{
+		fmt.Sprintf(`{"Effect":"Allow","Action":["s3:DeleteObject","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::%s/*"}`, bucket),
+		fmt.Sprintf(`{"Effect":"Allow","Action":["s3:DeleteBucket","s3:ForceDeleteBucket"],"Resource":"arn:aws:s3:::%s"}`, bucket),
+	}
+	for i, condition := range []struct {
+		name, json string
+		denied     bool
+	}{
+		{"absent", `{"Null":{"s3:LocationConstraint":"true"}}`, true},
+		{"not-site-region", `{"StringNotEquals":{"s3:LocationConstraint":"` + region + `"}}`, true},
+		{"present", `{"Null":{"s3:LocationConstraint":"false"}}`, false},
+		{"site-region", `{"StringEquals":{"s3:LocationConstraint":"` + region + `"}}`, false},
+	} {
+		for j, form := range []struct {
+			name  string
+			extra map[string]string
+		}{
+			{"plain", nil},
+			{"replication-request", map[string]string{xhttp.MinIOSourceReplicationRequest: "true"}},
+			{"replication-request-false", map[string]string{xhttp.MinIOSourceReplicationRequest: "false"}},
+			{"replica", map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}},
+		} {
+			t.Run("deny-"+condition.name+"/"+form.name, func(t *testing.T) {
+				prefix := fmt.Sprintf("location-%d-%d/", i, j)
+				before := forceDeleteFixture(t, obj, bucket, prefix)
+				forceDeleteBucketPolicy(t, bucket, append(slices.Clone(allow),
+					fmt.Sprintf(`{"Effect":"Deny","Action":"s3:ForceDeleteBucket","Resource":"arn:aws:s3:::%s","Condition":%s}`, bucket, condition.json))...)
+
+				h := http.Header{}
+				h.Set(xhttp.MinIOForceDelete, "true")
+				for k, v := range form.extra {
+					h.Set(k, v)
+				}
+				recorder := &forceDeleteRecorder{ObjectLayer: obj, bucket: bucket}
+				setObjectLayer(recorder)
+				defer setObjectLayer(obj)
+				bucketRec := forceDeleteDo(t, router, getDeleteBucketURL("", bucket), h, auth.Credentials{})
+				objectRec := forceDeleteDo(t, router, getDeleteObjectURL("", bucket, prefix), h, auth.Credentials{})
+
+				if condition.denied {
+					for level, rec := range map[string]*httptest.ResponseRecorder{"bucket": bucketRec, "object": objectRec} {
+						if rec.Code != http.StatusForbidden || apiErrorCode(t, rec) != "AccessDenied" {
+							t.Errorf("%s force-delete HTTP %d, want 403 AccessDenied", level, rec.Code)
+						}
+					}
+					if calls := recorder.calls.Load(); calls != 0 {
+						t.Errorf("denied force-delete made %d object layer calls, want 0", calls)
+					}
+				} else {
+					if bucketRec.Code != http.StatusConflict || apiErrorCode(t, bucketRec) != "BucketNotEmpty" {
+						t.Errorf("bucket force-delete HTTP %d, want it to reach the object layer", bucketRec.Code)
+					}
+					if objectRec.Code != http.StatusNoContent {
+						t.Errorf("object force-delete HTTP %d, want 204: %s", objectRec.Code, objectRec.Body.String())
+					}
+					before = nil
+				}
+				if got := forceDeleteVersions(t, obj, bucket, prefix); !slices.Equal(got, before) {
+					t.Errorf("versions under %q:\n got %v\nwant %v", prefix, got, before)
+				}
+			})
+		}
+	}
 }
