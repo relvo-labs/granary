@@ -9,6 +9,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -463,6 +464,101 @@ func TestMakeBucketRecreateKeepsNewerMemory(t *testing.T) {
 	})
 }
 
+// recreateReadHookDisk runs a function before one object's metadata is read.
+type recreateReadHookDisk struct {
+	StorageAPI
+	object string
+	fn     func()
+}
+
+func (d recreateReadHookDisk) ReadXL(ctx context.Context, volume, object string, readData bool) (RawFileInfo, error) {
+	if object == d.object {
+		d.fn()
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, object, readData)
+}
+
+// Another node may store the first settings of a bucket while force create has
+// found none. They are neither overwritten nor hidden by empty ones in memory.
+func TestMakeBucketRecreateConcurrentFirstSettings(t *testing.T) {
+	recreateTest(t, func(t *testing.T, obj ObjectLayer, _ http.Handler) {
+		for _, when := range []string{"after-metadata-read", "before-volumes"} {
+			t.Run(when, func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{})
+				if err := deleteConfig(t.Context(), obj, recreateMetaPath(bucket)); err != nil {
+					t.Fatal(err)
+				}
+				globalBucketMetadataSys.Remove(bucket)
+				// The other node has not notified this one yet.
+				stored := false
+				store := sync.OnceFunc(func() {
+					meta := newBucketMetadata(bucket)
+					meta.VersioningConfigXML = []byte(recreateVersioningXML)
+					if err := meta.Save(context.Background(), obj); err != nil {
+						t.Error(err)
+					}
+					stored = true
+				})
+				var restore func()
+				if when == "before-volumes" {
+					restore = recreateOnMakeVolumes(obj, store)
+				} else {
+					// The last legacy file that is looked up.
+					restore = recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
+						return recreateReadHookDisk{StorageAPI: d, object: path.Join(bucketMetaPrefix, bucket, objectLockConfig), fn: store}
+					})
+				}
+				err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{ForceCreate: true})
+				restore()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !stored {
+					t.Fatal("no settings were stored during the creation")
+				}
+				meta, err := loadBucketMetadata(t.Context(), obj, bucket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(meta.VersioningConfigXML) != recreateVersioningXML {
+					t.Errorf("versioning on disk is %q", meta.VersioningConfigXML)
+				}
+				if meta, err = globalBucketMetadataSys.Get(bucket); err == nil && string(meta.VersioningConfigXML) != recreateVersioningXML {
+					t.Errorf("versioning in memory is %q", meta.VersioningConfigXML)
+				}
+				if !globalBucketVersioningSys.Enabled(bucket) {
+					t.Error("versioning is not in effect")
+				}
+			})
+		}
+	})
+}
+
+// recreateStaleMemory stores a stricter policy and a longer retention that the
+// memory of this node does not know about, and returns what is on disk.
+func recreateStaleMemory(t *testing.T, obj ObjectLayer, bucket string) (disk BucketMetadata) {
+	t.Helper()
+	recreateConfigure(t, bucket)
+	stale, err := globalBucketMetadataSys.Get(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range map[string]string{
+		bucketPolicyConfig: strings.Replace(string(stale.PolicyConfigJSON), "/denied/*", "/*", 1),
+		objectLockConfig:   strings.Replace(recreateLockXML, "<Days>30<", "<Days>60<", 1),
+	} {
+		if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, file, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disk = recreateLoad(t, obj, bucket)
+	globalBucketMetadataSys.Set(bucket, stale)
+	if bytes.Equal(stale.PolicyConfigJSON, disk.PolicyConfigJSON) || bytes.Equal(stale.ObjectLockConfigXML, disk.ObjectLockConfigXML) {
+		t.Fatal("memory is not outdated")
+	}
+	return disk
+}
+
 // Force create repairs missing volumes and keeps the settings.
 func TestMakeBucketRecreateRepairsVolumes(t *testing.T) {
 	recreateTest(t, func(t *testing.T, obj ObjectLayer, _ http.Handler) {
@@ -541,6 +637,27 @@ func TestMakeBucketRecreateWithoutMetadata(t *testing.T) {
 					t.Error(err)
 				}
 			})
+		}
+	})
+}
+
+// Metadata without a creation time may still have settings in legacy files.
+func TestMakeBucketRecreateUnfinishedMigration(t *testing.T) {
+	recreateTest(t, func(t *testing.T, obj ObjectLayer, _ http.Handler) {
+		bucket := recreateMakeBucket(t, obj, MakeBucketOptions{})
+		globalBucketMetadataSys.Remove(bucket)
+		meta := newBucketMetadata(bucket)
+		if err := meta.Save(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveConfig(t.Context(), obj, path.Join(bucketMetaPrefix, bucket, objectLockConfig), []byte(recreateLockXML)); err != nil {
+			t.Fatal(err)
+		}
+		if err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{ForceCreate: true}); err != nil {
+			t.Fatal(err)
+		}
+		if lock, err := globalBucketObjectLockSys.Get(bucket); err != nil || !lock.LockEnabled || !globalBucketVersioningSys.Enabled(bucket) {
+			t.Errorf("lock %t (%v), versioning %t", lock.LockEnabled, err, globalBucketVersioningSys.Enabled(bucket))
 		}
 	})
 }
@@ -1134,21 +1251,62 @@ func TestMakeBucketRecreateSiteReplication(t *testing.T) {
 			}
 		})
 
-		t.Run("peer-read-error", func(t *testing.T) {
-			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
-			disk := recreateMetaOnDisk(t, obj, bucket)
-			restore := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
-				return recreateFailDisk{StorageAPI: d, object: recreateMetaPath(bucket), err: errFaultyDisk}
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("peer-stale-memory-force-%t", force), func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true, CreatedAt: created})
+				want := recreateStaleMemory(t, obj, bucket)
+				if err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{ForceCreate: force, LockEnabled: true, CreatedAt: created}); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(recreateMarshal(t, want), recreateMarshal(t, state(t, bucket))) {
+					t.Error("outdated settings were written back")
+				}
 			})
-			err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{ForceCreate: true})
-			restore()
-			if err == nil {
-				t.Error("read failure was ignored")
-			}
-			if !bytes.Equal(disk, recreateMetaOnDisk(t, obj, bucket)) {
-				t.Error("metadata was overwritten")
-			}
-		})
+			t.Run(fmt.Sprintf("peer-without-metadata-force-%t", force), func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{})
+				if err := deleteConfig(ctx, obj, recreateMetaPath(bucket)); err != nil {
+					t.Fatal(err)
+				}
+				globalBucketMetadataSys.Remove(bucket)
+				if err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{ForceCreate: force, LockEnabled: true, CreatedAt: created}); err != nil {
+					t.Fatal(err)
+				}
+				if meta := state(t, bucket); !meta.ObjectLocking() || !meta.versioningConfig.Enabled() || !meta.Created.Equal(created) {
+					t.Errorf("lock %t, versioning %t, created %v", meta.ObjectLocking(), meta.versioningConfig.Enabled(), meta.Created)
+				}
+			})
+		}
+
+		// The settings must be readable before and after the volumes are made.
+		for _, tc := range []struct {
+			name         string
+			force, later bool
+		}{
+			{"existing", false, false},
+			{"force", true, false},
+			{"force-after-volumes", true, true},
+		} {
+			t.Run("peer-read-error-"+tc.name, func(t *testing.T) {
+				bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true, CreatedAt: created})
+				recreateStaleMemory(t, obj, bucket)
+				disk := recreateMetaOnDisk(t, obj, bucket)
+				failing := new(atomic.Bool)
+				failing.Store(!tc.later)
+				restoreDisks := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
+					return recreateFailDisk{StorageAPI: d, object: recreateMetaPath(bucket), err: errFaultyDisk, on: failing}
+				})
+				restorePeers := recreateOnMakeVolumes(obj, func() { failing.Store(true) })
+				err := c.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{ForceCreate: tc.force, CreatedAt: created})
+				restorePeers()
+				restoreDisks()
+				if err == nil {
+					t.Error("read failure was ignored")
+				}
+				if !bytes.Equal(disk, recreateMetaOnDisk(t, obj, bucket)) {
+					t.Error("metadata was overwritten")
+				}
+			})
+		}
 	})
 }
 
@@ -1161,7 +1319,7 @@ func TestImportBucketMetadataRecreate(t *testing.T) {
 	setObjectLayer(bed.objLayer)
 	obj := bed.objLayer
 	const tagging = `<Tagging><TagSet><Tag><Key>imported</Key><Value>yes</Value></Tag></TagSet></Tagging>`
-	importFiles := func(t *testing.T, bucket string, files ...string) {
+	importFiles := func(t *testing.T, bucket string, files ...string) madmin.BucketStatus {
 		t.Helper()
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
@@ -1186,6 +1344,11 @@ func TestImportBucketMetadataRecreate(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
 		}
+		var report madmin.BucketMetaImportErrs
+		if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report.Buckets[bucket]
 	}
 	load := func(t *testing.T, bucket string) BucketMetadata {
 		t.Helper()
@@ -1299,6 +1462,62 @@ func TestImportBucketMetadataRecreate(t *testing.T) {
 			t.Errorf("lock %t, versioning %t, created %v", meta.ObjectLocking(), meta.versioningConfig.Enabled(), meta.Created)
 		}
 	})
+	failReads := func(d StorageAPI, bucket string, n int, on *atomic.Bool) StorageAPI {
+		left := new(atomic.Int32)
+		left.Store(int32(n))
+		return recreateFailDisk{StorageAPI: d, object: recreateMetaPath(bucket), err: errFaultyDisk, left: left, on: on}
+	}
+	for _, first := range []struct{ file, data string }{
+		{objectLockConfig, recreateLockXML},
+		{bucketVersioningConfig, recreateVersioningXML},
+		{bucketTaggingConfig, tagging},
+	} {
+		// The import first reads the settings once for every file.
+		files := []string{bucketTaggingConfig, tagging}
+		if first.file != bucketTaggingConfig {
+			files = append(files, first.file, first.data)
+		}
+		reads := len(files) / 2
+		t.Run("stale-memory-"+first.file, func(t *testing.T) {
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+			want := recreateStaleMemory(t, obj, bucket)
+			restore := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI { return failReads(d, bucket, reads, nil) })
+			importFiles(t, bucket, files...)
+			restore()
+			meta := load(t, bucket)
+			if !bytes.Equal(meta.PolicyConfigJSON, want.PolicyConfigJSON) {
+				t.Errorf("policy is %s", meta.PolicyConfigJSON)
+			}
+			// Unless the archive has a lock configuration of its own.
+			if first.file != objectLockConfig && !bytes.Equal(meta.ObjectLockConfigXML, want.ObjectLockConfigXML) {
+				t.Errorf("lock is %s", meta.ObjectLockConfigXML)
+			}
+		})
+		// The read after force create fails once, that is enough to leave the
+		// bucket alone for the rest of the import.
+		t.Run("read-error-after-create-"+first.file, func(t *testing.T) {
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+			recreateStaleMemory(t, obj, bucket)
+			disk := recreateMetaOnDisk(t, obj, bucket)
+			made := new(atomic.Bool)
+			restoreDisks := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
+				return failReads(failReads(d, bucket, reads, nil), bucket, 1, made)
+			})
+			restorePeers := recreateOnMakeVolumes(obj, func() { made.Store(true) })
+			status := importFiles(t, bucket, files...)
+			restorePeers()
+			restoreDisks()
+			if !made.Load() {
+				t.Fatal("the bucket was not created again")
+			}
+			if status.Err == "" {
+				t.Errorf("bucket is not reported as failed: %+v", status)
+			}
+			if !bytes.Equal(disk, recreateMetaOnDisk(t, obj, bucket)) {
+				t.Error("metadata was overwritten")
+			}
+		})
+	}
 }
 
 // A pool added later has no volumes until force create or healing adds them.
