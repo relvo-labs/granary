@@ -49,9 +49,18 @@ const (
 	sftpConnectionBufferLimit = 128 << 20
 	// Charge small segments as full blocks to bound the number of queue entries.
 	sftpMinBufferCharge = 32 << 10
+
+	// The SDK allocates one buffer of this size for each upload of unknown
+	// length. Without an explicit size it uses 528 MiB to support 5 TiB objects.
+	sftpUploadPartSize = 64 << 20
+	// Largest upload that fits in the 10000 parts allowed by S3, 625 GiB.
+	sftpMaxUploadSize = sftpUploadPartSize * globalMaxPartID
 )
 
-var errSFTPWriteBufferFull = errors.New("SFTP upload reorder buffer is full")
+var (
+	errSFTPWriteBufferFull = errors.New("SFTP upload reorder buffer is full")
+	errSFTPUploadTooLarge  = errors.New("SFTP upload exceeds the maximum file size of 625 GiB")
+)
 
 type sftpWriteBudget struct {
 	mu    sync.Mutex
@@ -370,6 +379,35 @@ func (w *writerAt) writeAt(b []byte, offset int64) error {
 	return nil
 }
 
+// sftpUploadLimitReader fails uploads larger than remaining bytes. After its
+// last part the SDK completes the upload without reading further, which would
+// leave a truncated object. The bytes that reach the limit are therefore
+// returned only once the end of the upload is confirmed.
+type sftpUploadLimitReader struct {
+	r         io.Reader
+	remaining int64
+	err       error
+}
+
+func (l *sftpUploadLimitReader) Read(b []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+	n, err := l.r.Read(b[:min(int64(len(b)), l.remaining)])
+	l.remaining -= int64(n)
+	if err == nil && l.remaining == 0 {
+		if _, err = io.ReadFull(l.r, make([]byte, 1)); err == nil {
+			err = errSFTPUploadTooLarge
+		}
+	}
+	l.err = err
+	if err != nil && err != io.EOF {
+		// The SDK ignores an error returned with enough bytes to fill a part.
+		return 0, err
+	}
+	return n, err
+}
+
 const sftpMultipartCleanupTimeout = 30 * time.Second
 
 // sftpMultipartTransport records the upload ID returned to this handle. The
@@ -428,7 +466,11 @@ func (t *sftpMultipartTransport) RoundTrip(r *http.Request) (*http.Response, err
 	return resp, nil
 }
 
-func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
+func (f *sftpDriver) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	return f.filewrite(r, sftpUploadPartSize, sftpMaxUploadSize)
+}
+
+func (f *sftpDriver) filewrite(r *sftp.Request, partSize uint64, maxSize int64) (w io.WriterAt, err error) {
 	stopFn := globalSftpMetrics.log(r, f.AccessKey())
 	defer func() {
 		if err != nil {
@@ -462,7 +504,9 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 	}
 
 	return startSFTPWrite(f.uploadCtx, f.writeBudget, ftpMaxWriteOffset, func(r io.Reader) error {
+		r = &sftpUploadLimitReader{r: r, remaining: maxSize}
 		oi, err := clnt.PutObject(f.uploadCtx, bucket, object, r, -1, minio.PutObjectOptions{
+			PartSize:             partSize,
 			ContentType:          mimedb.TypeByExtension(path.Ext(object)),
 			DisableContentSha256: true,
 			Checksum:             minio.ChecksumFullObjectCRC32C,

@@ -23,15 +23,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -452,4 +458,289 @@ func testSFTPMultipartAbortOnDisconnect(t *testing.T, duringInitiation bool) {
 	if pending.Load() {
 		t.Error("interrupted upload was left pending")
 	}
+}
+
+// newSFTPTestBackend starts a server with a bucket and returns the settings to
+// upload to it over SFTP and an S3 client to inspect the result.
+func newSFTPTestBackend(t *testing.T) (*sftpDriver, *minio.Core, string) {
+	t.Helper()
+	ts := StartTestServer(t, ErasureSDStr)
+	t.Cleanup(ts.Stop)
+	endpoint := ts.Server.Listener.Addr().String()
+	client, err := minio.NewCore(endpoint, &minio.Options{
+		Creds: credentials.NewStaticV4(ts.AccessKey, ts.SecretKey, ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := getRandomBucketName()
+	if err := client.MakeBucket(t.Context(), bucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return &sftpDriver{
+		endpoint:    endpoint,
+		uploadCtx:   t.Context(),
+		writeBudget: &sftpWriteBudget{limit: sftpConnectionBufferLimit},
+		permissions: &ssh.Permissions{CriticalOptions: map[string]string{
+			"AccessKey": ts.AccessKey,
+			"SecretKey": ts.SecretKey,
+		}},
+	}, client, bucket
+}
+
+func TestSFTPUploadPartSize(t *testing.T) {
+	const wantPartSize = 64 << 20
+	driver, client, bucket := newSFTPTestBackend(t)
+	req := sftp.NewRequest("Put", "/"+bucket+"/object")
+	req.Flags = 2 // SSH_FXF_WRITE
+	w, err := driver.Filewrite(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := w.(*writerAt)
+	data := make([]byte, 1<<20)
+	for offset := int64(0); offset < wantPartSize; offset += int64(len(data)) {
+		assertSFTPWrite(t, writer, data, offset)
+	}
+	assertSFTPWrite(t, writer, []byte("x"), wantPartSize)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The part size is also the size of the buffer allocated for each upload.
+	for i, want := range []int64{wantPartSize, 1} {
+		info, err := client.StatObject(t.Context(), bucket, "object", minio.StatObjectOptions{PartNumber: i + 1})
+		if err != nil {
+			t.Fatalf("part %d: %v", i+1, err)
+		}
+		if info.Size != want {
+			t.Errorf("part %d has %d bytes, want %d", i+1, info.Size, want)
+		}
+	}
+	if err := client.RemoveObject(t.Context(), bucket, "object", minio.RemoveObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The limit must match what the SDK can upload, or it would stop early.
+	parts, partSize, _, err := minio.OptimalPartInfo(-1, sftpUploadPartSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partSize != wantPartSize || int64(parts)*partSize != sftpMaxUploadSize || sftpMaxUploadSize != 625<<30 {
+		t.Errorf("SDK uploads %d parts of %d bytes, limit is %d bytes", parts, partSize, int64(sftpMaxUploadSize))
+	}
+}
+
+// TestSFTPUploadLimitReader uploads in the same way as the SDK, which stops
+// reading and completes the object after its maximum number of parts.
+func TestSFTPUploadLimitReader(t *testing.T) {
+	const partSize, maxParts, limit = 4, 3, 12
+	backendErr := errors.New("source failed")
+	upload := func(r io.Reader) (string, error) {
+		var object []byte
+		for range maxParts {
+			part := make([]byte, partSize)
+			n, err := io.ReadFull(r, part)
+			if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+				return "", err
+			}
+			object = append(object, part[:n]...)
+			if err == io.EOF {
+				break
+			}
+		}
+		return string(object), nil
+	}
+	const data = "0123456789abcdef"
+	for _, tc := range []struct {
+		name   string
+		source io.Reader
+		want   string
+		err    error
+	}{
+		{"empty", strings.NewReader(""), "", nil},
+		{"below limit", strings.NewReader(data[:limit-1]), data[:limit-1], nil},
+		{"at limit", strings.NewReader(data[:limit]), data[:limit], nil},
+		{"at limit with EOF", iotest.DataErrReader(strings.NewReader(data[:limit])), data[:limit], nil},
+		{"above limit", strings.NewReader(data[:limit+1]), "", errSFTPUploadTooLarge},
+		{"far above limit", strings.NewReader(data), "", errSFTPUploadTooLarge},
+		{"error at limit", io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(backendErr)), "", backendErr},
+		{"error with last bytes", iotest.DataErrReader(io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(backendErr))), "", backendErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &sftpUploadLimitReader{r: tc.source, remaining: limit}
+			got, err := upload(r)
+			if got != tc.want || err != tc.err {
+				t.Fatalf("uploaded %q, %v, want %q, %v", got, err, tc.want, tc.err)
+			}
+			if tc.err != nil {
+				if n, err := r.Read(make([]byte, 1)); n != 0 || err != tc.err {
+					t.Fatalf("read after failure returned %d, %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// newSFTPTestClient connects an SFTP client to the upload handler.
+func newSFTPTestClient(t *testing.T, writer sftp.FileWriter) *sftp.Client {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	server := sftp.NewRequestServer(serverConn, sftp.Handlers{FilePut: writer}, sftp.WithRSAllocator())
+	go func() {
+		defer close(done)
+		_ = server.Serve()
+	}()
+	t.Cleanup(func() {
+		clientConn.Close()
+		serverConn.Close()
+		<-done
+	})
+	client, err := sftp.NewClientPipe(clientConn, clientConn, sftp.UseConcurrentWrites(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// TestSFTPUploadLimit uploads through an SFTP client to an S3 backend with a
+// reduced limit. Empty files are covered by TestSFTPUploadLimitReader.
+func TestSFTPUploadLimit(t *testing.T) {
+	const (
+		partSize  = globalMinPartSize
+		limit     = 3 * partSize
+		blockSize = 256 << 10
+	)
+	driver, client, bucket := newSFTPTestBackend(t)
+	sftpClient := newSFTPTestClient(t, sftpTestFileWriter(func(r *sftp.Request) (io.WriterAt, error) {
+		return driver.filewrite(r, partSize, limit)
+	}))
+	content := make([]byte, limit+(1<<20))
+	rand.New(rand.NewSource(1)).Read(content)
+	previous := []byte("previous content")
+
+	// Both functions return once the server has answered the close request,
+	// which waits for the upload goroutine.
+	concurrent := func(object string, data []byte) error {
+		file, err := sftpClient.Create("/" + bucket + "/" + object)
+		if err != nil {
+			return err
+		}
+		_, err = file.ReadFromWithConcurrency(bytes.NewReader(data), 0)
+		return errors.Join(err, file.Close())
+	}
+	// Swap neighboring blocks so that every other write is out of order.
+	reordered := func(object string, data []byte) error {
+		file, err := sftpClient.Create("/" + bucket + "/" + object)
+		if err != nil {
+			return err
+		}
+		blocks := slices.Collect(slices.Chunk(data, blockSize))
+		for i := range blocks {
+			if j := i ^ 1; j < len(blocks) {
+				i = j
+			}
+			if _, err = file.WriteAt(blocks[i], int64(i)*blockSize); err != nil {
+				break
+			}
+		}
+		return errors.Join(err, file.Close())
+	}
+	pendingUploads := func(t *testing.T, object string) int {
+		t.Helper()
+		result, err := client.ListMultipartUploads(t.Context(), bucket, object, "", "", "", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(result.Uploads)
+	}
+	check := func(t *testing.T, object string, want []byte, uploadErr error, tooLarge, overwrite bool) {
+		t.Helper()
+		if tooLarge {
+			if uploadErr == nil || !strings.Contains(uploadErr.Error(), errSFTPUploadTooLarge.Error()) {
+				t.Errorf("upload returned %v, want %v", uploadErr, errSFTPUploadTooLarge)
+			}
+			want = previous
+		} else if uploadErr != nil {
+			t.Errorf("upload failed: %v", uploadErr)
+		}
+		reader, err := client.Client.GetObject(t.Context(), bucket, object, minio.GetObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		got, err := io.ReadAll(reader)
+		if tooLarge && !overwrite {
+			if minio.ToErrorResponse(err).Code != "NoSuchKey" {
+				t.Errorf("rejected upload left an object of %d bytes, error %v", len(got), err)
+			}
+		} else if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("object has %d bytes, want %d matching bytes, error %v", len(got), len(want), err)
+		}
+		if n := pendingUploads(t, object); n != 0 {
+			t.Errorf("%d multipart uploads left pending", n)
+		}
+		assertSFTPBudgetUsed(t, driver.writeBudget, 0)
+	}
+
+	// Confirm that the listing reports a pending upload.
+	uploadID, err := client.NewMultipartUpload(t.Context(), bucket, "pending", minio.PutObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := pendingUploads(t, "pending"); n != 1 {
+		t.Fatalf("listed %d pending uploads, want 1", n)
+	}
+	if err := client.AbortMultipartUpload(t.Context(), bucket, "pending", uploadID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		size     int
+		tooLarge bool
+	}{
+		{"small", 1000, false},
+		{"one part", partSize, false},
+		{"several parts", 2*partSize + 1, false},
+		{"below limit", limit - 1, false},
+		{"at limit", limit, false},
+		{"above limit", limit + 1, true},
+		{"far above limit", len(content), true},
+	} {
+		for _, mode := range []struct {
+			name      string
+			upload    func(string, []byte) error
+			overwrite bool
+		}{
+			{"concurrent new object", concurrent, false},
+			{"reordered overwrite", reordered, true},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				object := mustGetUUID()
+				if mode.overwrite {
+					if _, err := client.Client.PutObject(t.Context(), bucket, object, bytes.NewReader(previous), int64(len(previous)), minio.PutObjectOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := mode.upload(object, content[:tc.size])
+				check(t, object, content[:tc.size], err, tc.tooLarge, mode.overwrite)
+			})
+		}
+	}
+
+	t.Run("simultaneous files", func(t *testing.T) {
+		sizes := []int{1000, partSize + 1, limit, limit + 1, len(content)}
+		objects := make([]string, len(sizes))
+		results := make([]error, len(sizes))
+		var wg sync.WaitGroup
+		for i, size := range sizes {
+			objects[i] = mustGetUUID()
+			wg.Go(func() { results[i] = concurrent(objects[i], content[:size]) })
+		}
+		wg.Wait()
+		for i, size := range sizes {
+			check(t, objects[i], content[:size], results[i], size > limit, false)
+		}
+	})
 }

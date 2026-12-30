@@ -263,3 +263,8 @@ an LDAP `sshPublicKey` attribute. SFTP uploads allow pipelining with up to
 Overlapping writes and uploads that exceed these limits fail. Recursive FTP and
 SFTP directory removal applies to that directory's contents and reports listing
 or deletion errors.
+
+An SFTP upload can be at most 625 GiB, sent to storage in 10,000 parts of
+64 MiB. Each active upload uses one 64 MiB part buffer in addition to the
+staging above. A larger upload fails with an error and does not create or
+replace the object. Use the S3 API for larger objects.
