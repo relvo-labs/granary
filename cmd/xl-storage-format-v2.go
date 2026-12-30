@@ -1139,6 +1139,17 @@ func (x *xlMetaV2) latestModtime() time.Time {
 }
 
 func (x *xlMetaV2) addVersion(ver xlMetaV2Version) error {
+	// returns error if we have exceeded configured object max versions
+	if int64(len(x.versions)+1) > globalAPIConfig.getObjectMaxVersions() {
+		return errMaxVersionsExceeded
+	}
+
+	return x.insertVersion(ver)
+}
+
+// insertVersion adds ver without enforcing the configured object max versions.
+// Use addVersion unless ver takes the place of a version that was just removed.
+func (x *xlMetaV2) insertVersion(ver xlMetaV2Version) error {
 	modTime := ver.getModTime().UnixNano()
 	if !ver.Valid() {
 		return errors.New("attempted to add invalid version")
@@ -1146,11 +1157,6 @@ func (x *xlMetaV2) addVersion(ver xlMetaV2Version) error {
 	encoded, err := ver.MarshalMsg(nil)
 	if err != nil {
 		return err
-	}
-
-	// returns error if we have exceeded configured object max versions
-	if int64(len(x.versions)+1) > globalAPIConfig.getObjectMaxVersions() {
-		return errMaxVersionsExceeded
 	}
 
 	// Add space at the end.
@@ -1498,8 +1504,10 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 			// if uv has tiered content we add a
 			// free-version to track it for
 			// asynchronous deletion via scanner.
+			// It replaces uv, hence objects already at or above
+			// the configured max versions can still be deleted.
 			if freeVersion, toFree := ver.ObjectV2.InitFreeVersion(fi); toFree {
-				err = x.addVersion(freeVersion)
+				err = x.insertVersion(freeVersion)
 			}
 		}
 
