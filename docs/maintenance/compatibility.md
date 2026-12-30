@@ -44,13 +44,19 @@ query contains something the signature doesn't cover:
   `content-language`, `content-encoding` and `content-disposition`, in any
   letter case. Also the `object-lock`, `replication`, `replication-reset` and
   `restore` subresources, which V2 doesn't sign.
+
+  `content-type` and `x-amz-*` parameters are accepted if they repeat a signed
+  header, as in URLs created by AWS SDKs: once, and with exactly the value of
+  the header, which must be sent once too.
 - On all requests, a parameter V2 does sign, such as `versionId`, that is
   repeated or encoded so that the signed value isn't the one used. The same
   applies to the authentication parameters `AWSAccessKeyId`, `Signature` and
   `Expires`; see the next section.
 
 Send metadata as `x-amz-*` headers when signing, or use SigV4, which signs the
-whole query. Other parameters, SigV4, V2 Authorization headers and anonymous
+whole query. The metadata of a presigned V2 upload now comes only from its
+headers; the expiry of the URL is no longer stored as the object's `Expires`
+metadata. Other parameters, SigV4, V2 Authorization headers and anonymous
 requests are unchanged.
 
 ## One verified identity per request
@@ -61,9 +67,12 @@ federation. Ambiguous authentication parameters are rejected. **Upgrade as soon
 as possible.**
 
 - Presigned V2 URLs must contain `AWSAccessKeyId`, `Signature` and `Expires`
-  exactly once each. Repeated, differently cased or encoded variants fail with
-  HTTP 403 (`SignatureDoesNotMatch`), a missing or empty parameter with
-  HTTP 400.
+  exactly once each, spelled like this. A repeated parameter, also in another
+  letter case, fails with HTTP 403 (`SignatureDoesNotMatch`). A missing or empty
+  `Signature` or `Expires`, or an empty `AWSAccessKeyId`, fails with HTTP 400
+  (`AuthorizationQueryParametersError`). Without `AWSAccessKeyId` the request is
+  anonymous, as before. A name only present in another letter case counts as
+  missing.
 - Credentials in the query never replace those of an Authorization header.
   Requests with both were already rejected with HTTP 400.
 - A session token sent with a service account that has an expiry must be its
@@ -75,7 +84,8 @@ as possible.**
 - Audit records contain the claims of a session token only if the token belongs
   to the account signing the request.
 
-Presigned V2 URLs created by minio-go aren't affected.
+Presigned V2 URLs created by minio-go and by botocore, the core of the AWS SDK
+for Python, aren't affected.
 
 ## Proxied DeleteObjectTagging
 
