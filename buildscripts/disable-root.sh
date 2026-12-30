@@ -3,6 +3,10 @@
 set -x
 
 export MINIO_CI_CD=1
+# Root access off requires non-default root credentials (issue #161).
+# Synthetic CI-only values.
+export MINIO_ROOT_USER=rootdisable-ci
+export MINIO_ROOT_PASSWORD=rootdisable-ci-secret-1234
 killall -9 granary
 
 rm -rf ${HOME}/tmp/dist
@@ -31,7 +35,7 @@ fi
 
 set +e
 
-export MC_HOST_minioadm=http://minioadmin:minioadmin@localhost:9100/
+export MC_HOST_minioadm=http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@localhost:9100/
 ./mc ready minioadm
 
 ./mc ls minioadm/
@@ -42,7 +46,7 @@ sleep 3s # let things settle a little
 
 ./mc ls minioadm/
 if [ $? -eq 0 ]; then
-	echo "listing succeeded, 'minioadmin' was not disabled"
+	echo "listing succeeded, root credentials were not disabled"
 	exit 1
 fi
 
@@ -61,7 +65,7 @@ set +e
 
 ./mc ls minioadm/
 if [ $? -ne 0 ]; then
-	echo "listing failed, 'minioadmin' should be enabled"
+	echo "listing failed, root credentials should be enabled"
 	exit 1
 fi
 
@@ -82,8 +86,8 @@ granary server --address 127.0.0.1:9003 "http://127.0.0.1:9003/tmp/multisiteb/da
 granary server --address 127.0.0.1:9004 "http://127.0.0.1:9003/tmp/multisiteb/data/disterasure/xl{1...4}" \
 	"http://127.0.0.1:9004/tmp/multisiteb/data/disterasure/xl{5...8}" >/tmp/siteb_2.log 2>&1 &
 
-export MC_HOST_sitea=http://minioadmin:minioadmin@127.0.0.1:9001
-export MC_HOST_siteb=http://minioadmin:minioadmin@127.0.0.1:9004
+export MC_HOST_sitea=http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@127.0.0.1:9001
+export MC_HOST_siteb=http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@127.0.0.1:9004
 
 ./mc ready sitea
 ./mc ready siteb

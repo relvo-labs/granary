@@ -132,7 +132,12 @@ func (d *disconnectReader) Close() error {
 	return nil
 }
 
-func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, info os.FileInfo, name string) error, o untarOptions) error {
+// untar extracts the archive in r and calls putObject for every entry. Entries
+// of up to xioutil.MediumBlock bytes are written concurrently, so putObject
+// must be safe for concurrent use. No putObject call is running once untar
+// returns. Unless o.ignoreErrs is set, an entry error stops the extraction and
+// the error of the first failing entry in the archive is returned.
+func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, info os.FileInfo, name string) error, o untarOptions) (retErr error) {
 	// Decompressors may read r from their own goroutines, and canceling
 	// or closing them does not always wait for a Read in progress (the
 	// bzip2 scanner keeps reading ahead after the tar terminator). The
@@ -179,8 +184,21 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 	asyncWriters := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 
+	// asyncErr is the error of the first failing async entry in the archive,
+	// the asyncErrEntry-th.
 	var asyncErr error
+	var asyncErrEntry int
 	var asyncErrMu sync.Mutex
+
+	// Every return below waits for the async writers. They only depend on
+	// their own buffers, not on further progress here. Any entry they handle
+	// precedes the reason for returning, so their error takes precedence.
+	defer func() {
+		wg.Wait()
+		if asyncErr != nil {
+			retErr = asyncErr
+		}
+	}()
 	for {
 		if !o.ignoreErrs {
 			asyncErrMu.Lock()
@@ -195,12 +213,10 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 		switch {
 		// if no more files are found return
 		case err == io.EOF:
-			wg.Wait()
-			return asyncErr
+			return nil
 
 		// return any other error
 		case err != nil:
-			wg.Wait()
 			extra := ""
 			if n > 0 {
 				extra = fmt.Sprintf(" after %d successful object(s)", n)
@@ -241,16 +257,18 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 			bufp := xioutil.ODirectPoolMedium.Get()
 			b := (*bufp)[:header.Size]
 			if _, err := io.ReadFull(tarReader, b); err != nil {
+				xioutil.ODirectPoolMedium.Put(bufp)
+				<-asyncWriters
 				return err
 			}
 			wg.Add(1)
-			go func(name string, fi fs.FileInfo, b []byte) {
+			go func(entry int, name string, fi fs.FileInfo, b []byte) {
 				rc := disconnectReader{r: bytes.NewReader(b)}
 				defer func() {
 					rc.Close()
+					xioutil.ODirectPoolMedium.Put(bufp)
 					<-asyncWriters
 					wg.Done()
-					xioutil.ODirectPoolMedium.Put(bufp)
 				}()
 				if err := putObject(&rc, fi, name); err != nil {
 					if o.ignoreErrs {
@@ -258,12 +276,12 @@ func untar(ctx context.Context, r io.Reader, putObject func(reader io.Reader, in
 						return
 					}
 					asyncErrMu.Lock()
-					if asyncErr == nil {
-						asyncErr = err
+					if asyncErr == nil || entry < asyncErrEntry {
+						asyncErr, asyncErrEntry = err, entry
 					}
 					asyncErrMu.Unlock()
 				}
-			}(name, header.FileInfo(), b)
+			}(n, name, header.FileInfo(), b)
 			continue
 		}
 
