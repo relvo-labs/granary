@@ -281,11 +281,19 @@ func extractSSEReplicationMetadata(h http.Header, m map[string]string) {
 	}
 }
 
-// Returns access credentials in the request Authorization header.
+// getReqAccessCred returns the credentials a request was verified with, or none
+// if it isn't signed.
 func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
+	if cred, ok := r.Context().Value(postPolicyCredKey{}).(auth.Credentials); ok {
+		return cred
+	}
+	accessKey := getReqAccessKey(r, region)
+	if accessKey == "" {
+		return cred
+	}
+	cred, _, s3Err := checkKeyValid(r, accessKey)
+	if s3Err != ErrNone {
+		return auth.Credentials{}
 	}
 	return cred
 }

@@ -41,15 +41,41 @@ query contains something the signature doesn't cover:
 - On requests other than GET and HEAD, parameters stored as object metadata:
   `x-amz-meta-*`, `x-minio-meta-*`, `x-amz-storage-class`, `x-amz-tagging`,
   `x-amz-replication-status`, `content-type`, `cache-control`,
-  `content-language`, `content-encoding`, `content-disposition` and a second
-  `expires`, in any letter case. Also the `object-lock`, `replication`,
-  `replication-reset` and `restore` subresources, which V2 doesn't sign.
+  `content-language`, `content-encoding` and `content-disposition`, in any
+  letter case. Also the `object-lock`, `replication`, `replication-reset` and
+  `restore` subresources, which V2 doesn't sign.
 - On all requests, a parameter V2 does sign, such as `versionId`, that is
-  repeated or encoded so that the signed value isn't the one used.
+  repeated or encoded so that the signed value isn't the one used. The same
+  applies to the authentication parameters `AWSAccessKeyId`, `Signature` and
+  `Expires`; see the next section.
 
 Send metadata as `x-amz-*` headers when signing, or use SigV4, which signs the
 whole query. Other parameters, SigV4, V2 Authorization headers and anonymous
 requests are unchanged.
+
+## One verified identity per request
+
+The account whose signature was verified is the one used for authorization,
+audit records, bucket notifications and requests to other servers of a
+federation. Ambiguous authentication parameters are rejected. **Upgrade as soon
+as possible.**
+
+- Presigned V2 URLs must contain `AWSAccessKeyId`, `Signature` and `Expires`
+  exactly once each. Repeated, differently cased or encoded variants fail with
+  HTTP 403 (`SignatureDoesNotMatch`), a missing or empty parameter with
+  HTTP 400.
+- Credentials in the query never replace those of an Authorization header.
+  Requests with both were already rejected with HTTP 400.
+- A session token sent with a service account that has an expiry must be its
+  own, as for temporary credentials. Service accounts don't need a token; remove
+  a leftover `x-amz-security-token` or `AWS_SESSION_TOKEN`.
+- Bucket notifications of anonymous requests have an empty `principalId`. For
+  POST policy uploads, audit records and bucket notifications now name the
+  signing account, which was empty before.
+- Audit records contain the claims of a session token only if the token belongs
+  to the account signing the request.
+
+Presigned V2 URLs created by minio-go aren't affected.
 
 ## Proxied DeleteObjectTagging
 
