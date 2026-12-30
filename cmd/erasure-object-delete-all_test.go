@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -853,4 +854,101 @@ func TestRebalanceKeepsNestedObjects(t *testing.T) {
 		t.Logf("run %d: %d files and directories in total", run, len(f.tree(t)))
 	}
 	f.requireMoved(t)
+}
+
+// TestDeleteAllVersionsStorageCalls runs the delete against a local drive and
+// one behind the storage REST client, also with metadata that isn't trusted.
+func TestDeleteAllVersionsStorageCalls(t *testing.T) {
+	forEachDerivedConfinementDisk(t, func(t *testing.T, d derivedConfinementDisk) {
+		bucket := gridConfinementBucket
+		er := erasureObjects{getDisks: func() []StorageAPI { return []StorageAPI{d.disk} }}
+		dir := filepath.Join(d.drive, bucket, delAllObject)
+		nested := map[string][]byte{
+			filepath.Join(dir, "b", xlStorageFormatFile):                []byte("b"),
+			filepath.Join(dir, legacyDataDir, xlStorageFormatFile):      []byte("legacy"),
+			filepath.Join(dir, uuid.NewString(), xlStorageFormatFile):   []byte("uuid"),
+			filepath.Join(dir, uuid.NewString(), "c", "xl.meta"):        []byte("deep"),
+			filepath.Join(dir, uuid.NewString(), xlStorageFormatFileV1): []byte("v1"),
+		}
+		reset := func(t *testing.T) {
+			t.Helper()
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			for file, b := range nested {
+				derivedMustWrite(t, file, b)
+			}
+		}
+		remains := func(t *testing.T) (files []string) {
+			t.Helper()
+			if err := filepath.WalkDir(dir, func(path string, de fs.DirEntry, err error) error {
+				if err != nil || de.IsDir() {
+					return err
+				}
+				files = append(files, path)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return files
+		}
+		requireNested := func(t *testing.T) {
+			t.Helper()
+			want := slices.Sorted(maps.Keys(nested))
+			if got := remains(t); !slices.Equal(got, want) {
+				t.Errorf("expected files %v, got %v", want, got)
+			}
+		}
+
+		t.Run("versions", func(t *testing.T) {
+			reset(t)
+			var xl xlMetaV2
+			for i := range 50 {
+				fi := FileInfo{
+					Volume: bucket, Name: delAllObject, VersionID: uuid.NewString(), DataDir: uuid.NewString(),
+					ModTime: UTCNow().Add(time.Duration(i) * time.Second), Size: 1,
+					Erasure:  derivedLegacyObject("").Erasure,
+					Parts:    []ObjectPartInfo{{Number: 1, Size: 1, ActualSize: 1}},
+					Metadata: map[string]string{},
+				}
+				if err := xl.AddVersion(fi); err != nil {
+					t.Fatal(err)
+				}
+				derivedMustWrite(t, filepath.Join(dir, fi.DataDir, "part.1"), []byte("x"))
+			}
+			buf, err := xl.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			derivedMustWrite(t, filepath.Join(dir, xlStorageFormatFile), buf)
+			if err = er.deleteAllVersions(t.Context(), bucket, delAllObject); err != nil {
+				t.Fatal(err)
+			}
+			requireNested(t)
+		})
+		for name, meta := range map[string]func(t *testing.T, dataDir string) []byte{
+			"legacy version with a foreign data directory": poisonedLegacyXL2,
+			"legacy JSON with a foreign data directory":    poisonedLegacyJSON,
+			"garbage": func(*testing.T, string) []byte { return []byte("garbage") },
+		} {
+			t.Run(name, func(t *testing.T) {
+				reset(t)
+				victim := derivedVictim(t, d.root)
+				derivedMustWrite(t, filepath.Join(dir, xlStorageFormatFile), meta(t, "../../../"+victim))
+				if err := er.deleteAllVersions(t.Context(), bucket, delAllObject); err != nil {
+					t.Fatal(err)
+				}
+				requireNested(t)
+				requireDerivedVictimIntact(t, d.root, victim, name)
+			})
+		}
+		t.Run("missing", func(t *testing.T) {
+			if err := er.deleteAllVersions(t.Context(), bucket, "missing/object"); err != nil {
+				t.Errorf("missing object: %v", err)
+			}
+			if err := er.deleteAllVersions(t.Context(), "missing-bucket", delAllObject); err == nil {
+				t.Error("missing bucket: expected an error")
+			}
+		})
+	})
 }

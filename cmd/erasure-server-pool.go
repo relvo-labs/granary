@@ -1114,13 +1114,19 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 	return z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
 }
 
-func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+// deletePrefix deletes everything at and below prefix in all pools. If exact is
+// set, only the versions of the object named prefix are deleted.
+func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, exact bool) (err error) {
 	for _, pool := range z.serverPools {
-		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
-			return err
+		// A failing pool doesn't keep the others from being processed.
+		if _, perr := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{
+			DeletePrefix:       true,
+			DeletePrefixObject: exact,
+		}); perr != nil && err == nil {
+			err = perr
 		}
 	}
-	return nil
+	return err
 }
 
 func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
@@ -1128,7 +1134,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return objInfo, err
 	}
 
-	if !opts.DeletePrefix { // DeletePrefix handles dir object encoding differently.
+	if !opts.DeletePrefix || opts.DeletePrefixObject { // DeletePrefix handles dir object encoding differently.
 		object = encodeDirObject(object)
 	}
 
@@ -1142,7 +1148,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	defer lk.Unlock(lkctx)
 
 	if opts.DeletePrefix {
-		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object)
+		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
 
 	gopts := opts
