@@ -25,6 +25,9 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
+	"github.com/relvo-labs/granary/internal/config"
+	"github.com/relvo-labs/granary/internal/config/storageclass"
 	"github.com/tinylib/msgp/msgp"
 )
 
@@ -78,11 +81,32 @@ func newBatchExpireFixtureWithLayer(t *testing.T, obj ObjectLayer, dirs []string
 		globalBatchJobsMetrics.metrics = nil
 	})
 	setObjectLayer(obj)
+	setBatchExpireStorageClass(t, obj.(*erasureServerPools).serverPools[0].setDriveCount)
 	globalBatchJobsMetrics.metrics = make(map[string]*batchJobInfo)
 	if err := obj.MakeBucket(t.Context(), batchExpireTestBucket, opts); err != nil {
 		t.Fatal(err)
 	}
 	return &batchExpireFixture{obj: obj, api: obj, dirs: dirs, versioned: opts.VersioningEnabled || opts.LockEnabled}
+}
+
+// setBatchExpireStorageClass uses the default parity until the test ends. Tests
+// that load the configuration of a single drive leave a parity of 0 behind, with
+// which nothing can be read or changed while a drive is missing.
+func setBatchExpireStorageClass(t *testing.T, drives int) {
+	t.Helper()
+	cfg, err := storageclass.LookupConfig(config.KVS{}, drives)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Update cannot restore a configuration that was not loaded yet.
+	set := func(cfg storageclass.Config) {
+		storageclass.ConfigLock.Lock()
+		defer storageclass.ConfigLock.Unlock()
+		globalStorageClass = cfg
+	}
+	prev := globalStorageClass
+	t.Cleanup(func() { set(prev) })
+	set(cfg)
 }
 
 // forEachBatchExpireBackend runs fn on a single drive and on an erasure set.
@@ -123,10 +147,16 @@ func (f *batchExpireFixture) putDeleteMarker(t *testing.T, object string) Object
 	return oi
 }
 
-// protect sets lock metadata on an existing version.
-func (f *batchExpireFixture) protect(t *testing.T, oi ObjectInfo, meta map[string]string, noLock bool) {
+// protect sets lock metadata on an existing version, or ends the test.
+func (f *batchExpireFixture) protect(t *testing.T, oi ObjectInfo, meta map[string]string) {
 	t.Helper()
-	if _, err := f.obj.PutObjectMetadata(t.Context(), batchExpireTestBucket, oi.Name, ObjectOptions{
+	if err := f.setLockMeta(t.Context(), oi, meta, false); err != nil {
+		t.Fatalf("unable to change the protection: %v", err)
+	}
+}
+
+func (f *batchExpireFixture) setLockMeta(ctx context.Context, oi ObjectInfo, meta map[string]string, noLock bool) error {
+	_, err := f.obj.PutObjectMetadata(ctx, batchExpireTestBucket, oi.Name, ObjectOptions{
 		VersionID: oi.VersionID,
 		Versioned: true,
 		MTime:     oi.ModTime,
@@ -137,9 +167,8 @@ func (f *batchExpireFixture) protect(t *testing.T, oi ObjectInfo, meta map[strin
 			}
 			return dsc, nil
 		},
-	}); err != nil {
-		t.Error(err)
-	}
+	})
+	return err
 }
 
 // versions returns the "name versionID" of every version left in the bucket.
@@ -372,14 +401,18 @@ func TestBatchExpireLateProtection(t *testing.T) {
 						once.Do(func() { close(deleting) })
 						return nil
 					}}
+					protected := make(chan error, 1)
 					go func() {
 						defer lk.Unlock(lkctx)
 						<-deleting
 						time.Sleep(50 * time.Millisecond) // let the job queue for the lock
-						f.protect(t, late, protection.meta, true)
+						protected <- f.setLockMeta(t.Context(), late, protection.meta, true)
 					}()
 
 					got := f.run(t, newBatchExpireJob("late", retain))
+					if err := <-protected; err != nil {
+						t.Fatalf("unable to protect the version: %v", err)
+					}
 					if retain == 0 {
 						f.assertLeft(t, late)
 						assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 2, ObjectsProtected: 1})
@@ -531,9 +564,7 @@ func TestBatchExpireRetry(t *testing.T) {
 			}
 			return fail
 		}}
-		job := newBatchExpireJob("retry", 0)
-		job.Expire.Retry.Attempts = 6 // a latest version waits for the others
-		got := f.run(t, job)
+		got := f.run(t, newBatchExpireJob("retry", 0))
 		f.assertLeft(t, held...)
 		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))})
 	})
@@ -1276,7 +1307,7 @@ func (f *batchExpireFixture) protectWithout(t *testing.T, drive int, oi ObjectIn
 	drives[drive] = nil
 	defer func() { drives[drive] = offline }()
 	oi.ModTime = time.Time{} // not changed by clients
-	f.protect(t, oi, meta, false)
+	f.protect(t, oi, meta)
 }
 
 // forEachStaleDrive runs fn with each drive as the one that misses an update,
@@ -1348,7 +1379,7 @@ func TestBatchExpireReleaseMissedByDrive(t *testing.T) {
 	for name, repair := range map[string]func(t *testing.T, f *batchExpireFixture, drive int, oi ObjectInfo){
 		"released again": func(t *testing.T, f *batchExpireFixture, _ int, oi ObjectInfo) {
 			oi.ModTime = time.Time{}
-			f.protect(t, oi, released, false)
+			f.protect(t, oi, released)
 		},
 		"copy lost and healed": func(t *testing.T, f *batchExpireFixture, drive int, oi ObjectInfo) {
 			// Healing does not replace a copy that only has other lock
@@ -1379,5 +1410,217 @@ func TestBatchExpireReleaseMissedByDrive(t *testing.T) {
 				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1})
 			})
 		})
+	}
+}
+
+// TestBatchExpireLatestVersionAttempts verifies that waiting for the other
+// versions does not use up the attempts of the latest one, and that a job gives
+// up on every version after the configured number of attempts.
+func TestBatchExpireLatestVersionAttempts(t *testing.T) {
+	const attempts = 3
+	for _, tc := range []struct {
+		name                        string
+		olderFailures, lastFailures int
+		olderTries, lastTries       int
+		want                        batchExpireReport
+	}{
+		{"both recover", attempts - 1, attempts - 1, attempts, attempts, batchExpireReport{Complete: true, Objects: 3}},
+		{"latest keeps failing", attempts - 1, 100, attempts, attempts, batchExpireReport{Failed: true, Objects: 2, ObjectsFailed: 1}},
+		{"older keeps failing", 100, 0, attempts, 0, batchExpireReport{Failed: true, Objects: 1, ObjectsFailed: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+				older := f.put(t, "object", 3*time.Hour, nil)
+				f.put(t, "object", 2*time.Hour, nil)
+				latest := f.put(t, "object", time.Hour, nil)
+				var mu sync.Mutex
+				tries := make(map[string]int)
+				f.api = &batchExpireVersionLayer{ObjectLayer: f.obj, fail: func(o ObjectToDelete) bool {
+					mu.Lock()
+					defer mu.Unlock()
+					tries[o.VersionID]++
+					switch o.VersionID {
+					case older.VersionID:
+						return tries[o.VersionID] <= tc.olderFailures
+					case latest.VersionID:
+						return tries[o.VersionID] <= tc.lastFailures
+					}
+					return false
+				}}
+				job := newBatchExpireJob("attempts", 0)
+				job.Expire.Retry.Attempts = attempts
+				assertBatchExpireReport(t, f.run(t, job), tc.want)
+				if tries[older.VersionID] != tc.olderTries || tries[latest.VersionID] != tc.lastTries {
+					t.Errorf("expected %d and %d attempts, got %d and %d", tc.olderTries, tc.lastTries, tries[older.VersionID], tries[latest.VersionID])
+				}
+			})
+		})
+	}
+}
+
+// purgePending marks a version as waiting for its deletion to be replicated.
+func (f *batchExpireFixture) purgePending(t *testing.T, oi ObjectInfo) {
+	t.Helper()
+	const arn = "arn:minio:replication::target:bucket"
+	pending := arn + "=" + string(replication.VersionPurgePending) + ";"
+	if _, err := f.obj.DeleteObject(t.Context(), batchExpireTestBucket, oi.Name, ObjectOptions{
+		VersionID: oi.VersionID,
+		Versioned: true,
+		DeleteReplication: ReplicationState{
+			VersionPurgeStatusInternal: pending,
+			PurgeTargets:               versionPurgeStatusesMap(pending),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.obj.GetObjectInfo(t.Context(), batchExpireTestBucket, oi.Name, ObjectOptions{VersionID: oi.VersionID, Versioned: true})
+	if !isErrMethodNotAllowed(err) || got.VersionPurgeStatus != replication.VersionPurgePending {
+		t.Fatalf("expected a pending purge of %s, got %q, %v", batchExpireVersionKey(oi), got.VersionPurgeStatus, err)
+	}
+}
+
+// assertVersionsLeft is assertLeft without reading the data.
+func (f *batchExpireFixture) assertVersionsLeft(t *testing.T, want ...ObjectInfo) {
+	t.Helper()
+	keys := make([]string, 0, len(want))
+	for _, oi := range want {
+		keys = append(keys, batchExpireVersionKey(oi))
+	}
+	slices.Sort(keys)
+	if got := f.versions(t); !slices.Equal(got, keys) {
+		t.Errorf("expected versions left\n%s\ngot\n%s", strings.Join(keys, "\n"), strings.Join(got, "\n"))
+	}
+}
+
+// TestBatchExpirePurgePending verifies that an object version waiting for its
+// deletion to be replicated is kept while it is protected, unlike a delete
+// marker in the same state.
+func TestBatchExpirePurgePending(t *testing.T) {
+	for _, protection := range batchExpireProtections {
+		t.Run(protection.name, func(t *testing.T) {
+			forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+				held := f.put(t, "object", 5*time.Hour, protection.meta)
+				lapsed := f.put(t, "object", 4*time.Hour, batchExpireRetention(objectlock.RetCompliance, -time.Hour))
+				plain := f.put(t, "object", 3*time.Hour, nil)
+				marker := f.putDeleteMarker(t, "object")
+				latest := f.put(t, "object", -time.Hour, nil)
+				for _, oi := range []ObjectInfo{held, lapsed, plain, marker} {
+					f.purgePending(t, oi)
+				}
+				f.assertVersionsLeft(t, held, lapsed, plain, marker, latest)
+
+				// The first attempt fails. Listings show versions with
+				// a pending purge as delete markers, and so do counts.
+				var failed atomic.Bool
+				f.api = &batchExpireLayer{ObjectLayer: f.obj, before: func([]ObjectToDelete) error {
+					if failed.CompareAndSwap(false, true) {
+						return errBatchExpireInjected
+					}
+					return nil
+				}}
+				got := f.run(t, newBatchExpireJob("purge", 0))
+				f.assertVersionsLeft(t, held)
+				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1, DeleteMarkers: 3, ObjectsProtected: 1})
+			})
+		})
+	}
+}
+
+// TestBatchExpireInvalidProtection verifies that a version whose lock metadata
+// is incomplete or cannot be parsed is kept and counted as failed.
+func TestBatchExpireInvalidProtection(t *testing.T) {
+	mode := strings.ToLower(objectlock.AmzObjectLockMode)
+	until := strings.ToLower(objectlock.AmzObjectLockRetainUntilDate)
+	hold := strings.ToLower(objectlock.AmzObjectLockLegalHold)
+	past := UTCNow().Add(-time.Hour).Format(time.RFC3339)
+	future := UTCNow().Add(time.Hour).Format(time.RFC3339)
+
+	const expired, failed, protected = "expired", "failed", "protected"
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+		want string
+	}{
+		{"mode only", map[string]string{mode: "COMPLIANCE"}, failed},
+		{"canonical mode only", map[string]string{objectlock.AmzObjectLockMode: "COMPLIANCE"}, failed},
+		{"empty mode only", map[string]string{mode: ""}, failed},
+		{"date only", map[string]string{until: future}, failed},
+		{"empty date", map[string]string{mode: "GOVERNANCE", until: ""}, failed},
+		{"invalid date", map[string]string{mode: "COMPLIANCE", until: "tomorrow"}, failed},
+		{"empty mode", map[string]string{mode: "", until: future}, failed},
+		{"unknown mode", map[string]string{mode: "STRICT", until: future}, failed},
+		{"unknown mode in the past", map[string]string{mode: "STRICT", until: past}, failed},
+		{"unknown hold", map[string]string{hold: "YES"}, failed},
+		{"empty hold", map[string]string{hold: ""}, failed},
+		{"invalid hold, lapsed retention", map[string]string{hold: "?", mode: "COMPLIANCE", until: past}, failed},
+		{"invalid retention, hold", map[string]string{mode: "COMPLIANCE", hold: "ON"}, protected},
+		{"invalid hold, retention", map[string]string{hold: "?", mode: "GOVERNANCE", until: future}, protected},
+		{"removed", map[string]string{mode: "", until: "", hold: "OFF"}, expired},
+		{"lapsed lower case", map[string]string{mode: "governance", until: past, hold: "off"}, expired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One copy is enough, wherever it is.
+			for copies := range 5 {
+				t.Run(fmt.Sprintf("copy %d", copies), func(t *testing.T) {
+					f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+					var oi ObjectInfo
+					if copies == 4 { // on all drives
+						oi = f.put(t, "object", 2*time.Hour, tc.meta)
+					} else {
+						oi = f.put(t, "object", 2*time.Hour, nil)
+						fi, err := f.drives()[copies].ReadVersion(t.Context(), "", batchExpireTestBucket, oi.Name, oi.VersionID, ReadOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						for k, v := range tc.meta {
+							fi.Metadata[k] = v
+						}
+						if err := f.drives()[copies].UpdateMetadata(t.Context(), batchExpireTestBucket, oi.Name, fi, UpdateMetadataOpts{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					latest := f.put(t, "object", time.Hour, nil)
+
+					got := f.run(t, newBatchExpireJob("invalid", 1))
+					switch tc.want {
+					case expired:
+						f.assertLeft(t, latest)
+						assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1})
+					case failed:
+						f.assertLeft(t, oi, latest)
+						assertBatchExpireReport(t, got, batchExpireReport{Failed: true, ObjectsFailed: 1})
+					case protected:
+						f.assertLeft(t, oi, latest)
+						assertBatchExpireReport(t, got, batchExpireReport{Complete: true, ObjectsProtected: 1})
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestBatchExpireInvalidAndProtectedCopies verifies that a version is reported
+// as protected if any copy is, even if another copy cannot be parsed.
+func TestBatchExpireInvalidAndProtectedCopies(t *testing.T) {
+	f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+	for protected := range 4 {
+		oi := f.put(t, fmt.Sprintf("object-%d", protected), 2*time.Hour, map[string]string{
+			strings.ToLower(objectlock.AmzObjectLockMode): "COMPLIANCE",
+		})
+		disk := f.drives()[protected]
+		fi, err := disk.ReadVersion(t.Context(), "", batchExpireTestBucket, oi.Name, oi.VersionID, ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range batchExpireProtections[2].meta {
+			fi.Metadata[k] = v
+		}
+		if err := disk.UpdateMetadata(t.Context(), batchExpireTestBucket, oi.Name, fi, UpdateMetadataOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertBatchExpireReport(t, f.run(t, newBatchExpireJob("mixed", 0)), batchExpireReport{Complete: true, ObjectsProtected: 4})
+	if left := f.versions(t); len(left) != 4 {
+		t.Errorf("expected 4 versions left, got %v", left)
 	}
 }
