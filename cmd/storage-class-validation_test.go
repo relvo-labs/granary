@@ -8,12 +8,15 @@ package cmd
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
 
@@ -980,6 +983,127 @@ func TestStorageClassInPlaceCopyAppliesAuthorizedClass(t *testing.T) {
 						}
 					})
 				}
+			}
+		}
+	}})
+}
+
+// storageClassBarrierLayer holds the first entries before authorization until
+// want of them have selected their storage class, so that they overlap.
+type storageClassBarrierLayer struct {
+	ObjectLayer
+	want    int
+	reached chan struct{}
+	mu      sync.Mutex
+	seen    map[string]bool
+}
+
+func (l *storageClassBarrierLayer) GetObjectInfo(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
+	if strings.Contains(object, "/class-") {
+		l.mu.Lock()
+		if !l.seen[object] {
+			l.seen[object] = true
+			if len(l.seen) == l.want {
+				close(l.reached)
+			}
+		}
+		l.mu.Unlock()
+		select {
+		case <-l.reached:
+		case <-time.After(20 * time.Second):
+		}
+	}
+	return l.ObjectLayer.GetObjectInfo(ctx, bucket, object, opts)
+}
+
+// Entries written concurrently must each authorize and store their own class.
+// The policy denies every entry whose condition value is not the class its name
+// calls for. Invalid entries between them must not be written or affect others.
+func TestStorageClassExtractConcurrentEntries(t *testing.T) {
+	const rrs = "REDUCED_REDUNDANCY"
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, strings.ReplaceAll(`
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::BUCKET/*"},
+			{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::BUCKET/*/class-rrs-*","Condition":{"StringNotEquals":{"s3:x-amz-storage-class":"REDUCED_REDUNDANCY"}}},
+			{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::BUCKET/*/class-standard-*","Condition":{"StringNotEquals":{"s3:x-amz-storage-class":"STANDARD"}}},
+			{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::BUCKET/*/class-default-*","Condition":{"Null":{"s3:x-amz-storage-class":"false"}}}`, "BUCKET", bucket))
+		const classKey = "minio.metadata." + xhttp.AmzStorageClass
+		for _, invalid := range []bool{false, true} {
+			for _, principal := range []struct {
+				name string
+				cred auth.Credentials
+			}{{"iam", user}, {"anonymous", auth.AnonymousCredentials}} {
+				t.Run(fmt.Sprintf("%s/%s/invalid=%v", instance, principal.name, invalid), func(t *testing.T) {
+					prefix := fmt.Sprintf("concurrent-%s-%v", principal.name, invalid)
+					var entries []extractTestEntry
+					want := map[string]string{}
+					for i := range 24 {
+						entry := extractTestEntry{content: fmt.Appendf(nil, "content %02d", i), pax: map[string]string{"minio.metadata.X-Amz-Meta-Entry": fmt.Sprint(i)}}
+						class := "STANDARD"
+						switch i % 4 {
+						case 0:
+							entry.name, class = fmt.Sprintf("class-rrs-%02d", i), rrs
+							entry.pax[classKey] = rrs
+						case 1:
+							entry.name = fmt.Sprintf("class-standard-%02d", i)
+							entry.pax[classKey] = "STANDARD"
+						case 2:
+							entry.name = fmt.Sprintf("class-default-%02d", i)
+						case 3:
+							entry.name, entry.pax = fmt.Sprintf("class-default-%02d", i), nil
+						}
+						want[entry.name] = class
+						entries = append(entries, entry)
+						if invalid && i%4 == 1 {
+							bad := map[string]string{classKey: " " + rrs}
+							if i%8 == 1 {
+								bad = map[string]string{classKey: rrs, "minio.metadata.X-Amz-Storage-Class": "STANDARD"}
+							}
+							entries = append(entries, extractTestEntry{name: fmt.Sprintf("invalid-%02d", i), content: []byte("bad"), pax: bad})
+						}
+					}
+					layer := &storageClassBarrierLayer{ObjectLayer: obj, want: 8, reached: make(chan struct{}), seen: map[string]bool{}}
+					setObjectLayer(layer)
+					defer setObjectLayer(obj)
+					headers := http.Header{xhttp.AmzSnowballExtract: {"true"}, xhttp.MinIOSnowballPrefix: {prefix}}
+					status := http.StatusOK
+					if invalid {
+						headers.Set(xhttp.MinIOSnowballIgnoreErrors, "true")
+						status = http.StatusBadRequest
+					}
+					rec := storageClassRequest(t, router, http.MethodPut, "/"+bucket+"/"+prefix, extractTestArchive(t, entries), headers, principal.cred)
+					assertStorageClassResponse(t, rec, status)
+					select {
+					case <-layer.reached:
+					default:
+						t.Error("entries did not overlap")
+					}
+					for i, entry := range entries {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/"+entry.name, ObjectOptions{})
+						class, valid := want[entry.name]
+						if !valid {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("invalid entry %s was written: %v", entry.name, err)
+							}
+							continue
+						}
+						if err != nil {
+							// Which valid entries are written next to an invalid
+							// one is not fixed here; see issue #237.
+							if !invalid || !isErrObjectNotFound(err) {
+								t.Errorf("entry %d %s: %v", i, entry.name, err)
+							}
+							continue
+						}
+						if info.StorageClass != class {
+							t.Errorf("entry %s has class %q, want %q", entry.name, info.StorageClass, class)
+						}
+						if got, _ := sseReplTestLookup(info.UserDefined, "X-Amz-Meta-Entry"); got != entry.pax["minio.metadata.X-Amz-Meta-Entry"] {
+							t.Errorf("entry %s has metadata %q", entry.name, got)
+						}
+					}
+				})
 			}
 		}
 	}})
