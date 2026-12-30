@@ -172,6 +172,14 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrExpiredPresignRequest
 	}
 
+	// The V2 string to sign covers no x-minio-* header, so the signer can't have
+	// approved one that changes the operation (#244).
+	for header := range r.Header {
+		if isMustSignMinIOHeader(header) {
+			return ErrUnsignedHeaders
+		}
+	}
+
 	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest

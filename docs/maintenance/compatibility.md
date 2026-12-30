@@ -11,6 +11,24 @@ requests carrying unsigned `x-amz-*` headers, such as CloudFront's injected
 header at the proxy or use a configuration that does not inject it. This
 behavior is not relaxed by an allowlist.
 
+## Unsigned MinIO extension headers
+
+Since [issue #244](https://github.com/relvo-labs/granary/issues/244), SigV4
+requests (Authorization header, presigned and streaming) are rejected with
+HTTP 400 if they carry an `x-minio-*` header that changes a write, a delete or
+an authorization decision and is not listed in `SignedHeaders`:
+`x-minio-force-delete`, `x-minio-force-create`, `x-minio-source-*`,
+`x-minio-replication-*` and `x-minio-meta-*`. The header's presence counts,
+even with an empty value. Presigned V2 URLs can't cover these headers, so
+requests using one together with any of them are always rejected.
+
+minio-go, and therefore replication and the built-in options of `mc`, signs
+these headers. Clients that build their own requests must sign them too. The
+`mc --custom-header` option adds headers after signing, so it can't be used to
+send them. Headers that only affect reads, such as `x-minio-extract`, may stay
+unsigned. Requests with a V2 Authorization header and anonymous requests are
+unchanged.
+
 ## Proxied DeleteObjectTagging
 
 Since [PR #51](https://github.com/relvo-labs/granary/pull/51), a
