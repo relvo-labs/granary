@@ -71,3 +71,43 @@ Also:
   them.
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
+
+## Root access off requires strong root credentials
+
+Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
+server refuses to start when `MINIO_API_ROOT_ACCESS` turns root access off
+and the root access and secret key are the public defaults
+(`minioadmin`/`minioadmin`). Any value other than `on`, including one made of
+whitespace only, turns root access off, as at runtime. Earlier
+releases started with the default credentials, and because the root secret
+also signs internode (storage, peer, lock and grid) and STS tokens, anyone
+reaching the API port could mint tokens the cluster accepts. The check runs
+before the server listens.
+
+Before upgrading such a deployment, set strong `MINIO_ROOT_USER` and
+`MINIO_ROOT_PASSWORD` (or `MINIO_ROOT_USER_FILE` and
+`MINIO_ROOT_PASSWORD_FILE`) to the same values on every server. These
+deployments keep starting:
+
+- root access on, including with the default credentials (warning only);
+- configured root credentials, including the legacy `MINIO_ACCESS_KEY` and
+  `MINIO_SECRET_KEY` and the `--config` file;
+- credentials from a legacy (version 33 or earlier) `config.json` in the
+  config directory. They are now also used for internode tokens from the
+  start, instead of only after the configuration is loaded;
+- `MINIO_API_ROOT_ACCESS=off` exactly with a KMS that allows MAC operations,
+  which keeps deriving the root credentials.
+
+Legacy credentials stored only in the backend configuration
+(`.minio.sys/config/config.json` in the version 33 format) can't be read
+before the server listens, so such a deployment with root access turned off
+through `MINIO_API_ROOT_ACCESS` must set the root credentials explicitly.
+Without a KMS it is refused at startup. With a KMS deriving the root
+credentials, it is refused once the configuration is loaded, because the
+legacy credentials would replace the ones internode tokens are already
+signed with.
+
+Turning root access off only through the stored `api` setting `root_access`
+(`mc admin config set ALIAS api root_access=off`) is not covered by this
+check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
+Set strong root credentials before doing so.
