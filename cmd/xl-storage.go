@@ -863,137 +863,6 @@ func metaDataDirPath(objectDir, dataDir string) (string, error) {
 	return confinedPathJoin(errFileCorrupt, objectDir, dataDir)
 }
 
-// maxAbandonedDirChecks limits how many directories one CleanAbandonedData call
-// inspects. Any number of nested objects can have names that look like those of
-// data directories. The directories are picked at random, so others get their
-// turn in a later call.
-const maxAbandonedDirChecks = 1000
-
-// isDataDirFile reports whether name is a file that is stored in a data
-// directory: a part, its metadata from a multipart upload, or a backup of
-// xl.meta. There are at most 2*globalMaxPartID+1 such names.
-func isDataDirFile(name string) bool {
-	if name == xlStorageFormatFileBackup {
-		return true
-	}
-	number, ok := strings.CutPrefix(name, "part.")
-	if !ok {
-		return false
-	}
-	number = strings.TrimSuffix(number, ".meta")
-	n, err := strconv.Atoi(number)
-	return err == nil && n > 0 && n <= globalMaxPartID && strconv.Itoa(n) == number
-}
-
-// listDataDir returns the files in dir that belong to a data directory, and
-// whether there is anything else. If onlyData is set it stops as soon as there
-// is. A directory that doesn't exist is empty.
-func listDataDir(dir string, onlyData bool) (files []string, other bool, err error) {
-	err = readDirFn(dir, func(name string, typ os.FileMode) error {
-		if typ.IsRegular() && isDataDirFile(name) {
-			files = append(files, name)
-			return nil
-		}
-		other = true
-		if onlyData {
-			return errDoneForNow
-		}
-		return nil
-	})
-	return files, other, err
-}
-
-// loadObjectVersions returns the versions of the object stored in dir. found is
-// false if there is no xl.meta.
-func loadObjectVersions(dir string) (xl xlMetaV2, found bool, err error) {
-	buf, err := xioutil.ReadFile(pathJoin(dir, xlStorageFormatFile))
-	if err != nil {
-		if osIsNotExist(err) {
-			return xl, false, nil
-		}
-		return xl, false, err
-	}
-	return xl, true, xl.LoadOrConvert(buf)
-}
-
-// mayKeepPartsInPlace reports whether dir is the directory of an object that
-// has its parts right there, as the xl.json format does. It is also true if
-// that can't be determined.
-func mayKeepPartsInPlace(dir string) bool {
-	if _, err := Lstat(pathJoin(dir, xlStorageFormatFileV1)); !osIsNotExist(err) {
-		return true
-	}
-	xl, found, err := loadObjectVersions(dir)
-	return err != nil || found && slices.ContainsFunc(xl.versions, func(ver xlMetaV2ShallowVersion) bool {
-		return ver.header.Type == LegacyType
-	})
-}
-
-// mayBeDataDirOfParent reports whether dir, the directory of an object, also is
-// a data directory of the object one level up. It is also true if that can't be
-// determined.
-func mayBeDataDirOfParent(volumeDir, dir string) bool {
-	parent, name := pathutil.Dir(dir), pathutil.Base(dir)
-	if !isValidMetaDataDir(name) || !isStrictlyBelow(parent, volumeDir) {
-		return false
-	}
-	xl, _, err := loadObjectVersions(parent)
-	if err != nil {
-		return true
-	}
-	for i := range xl.versions {
-		ver, err := xl.getIdx(i)
-		if err != nil || ver.getDataDir() == name {
-			return true
-		}
-	}
-	return false
-}
-
-// deleteDataDir removes dir, a data directory of an object.
-//
-// S3 allows an object "a" next to "a/<uuid>" and "a/legacy", so dir may be the
-// path of other objects, too. Only the files of the data directory are removed
-// then. If its parts may belong to another object, they are kept.
-//
-// abandoned is set if dir merely looks like a data directory, but no version
-// refers to it. It is left alone unless it has nothing but data.
-func (s *xlStorage) deleteDataDir(dir string, abandoned bool) error {
-	w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
-	return w.Run(func() error {
-		files, other, err := listDataDir(dir, abandoned)
-		if err != nil {
-			return err
-		}
-		switch {
-		case other && abandoned:
-			return nil
-		case other:
-			if mayKeepPartsInPlace(dir) {
-				files = slices.DeleteFunc(files, func(name string) bool {
-					return name != xlStorageFormatFileBackup
-				})
-			}
-		case !abandoned && pathutil.Base(dir) != legacyDataDir:
-			// The name is random and not known to clients, no other
-			// object is going to be stored there in the meantime.
-			return s.moveToTrashNoDeadline(dir, true, false)
-		}
-		if err = s.moveFilesToTrash(dir, files, abandoned); err != nil {
-			return err
-		}
-		return removeDirIfEmpty(dir)
-	})
-}
-
-// removeDirIfEmpty removes dir unless there is something in it.
-func removeDirIfEmpty(dir string) error {
-	if err := Remove(dir); err != nil && !osIsNotExist(err) && !isSysErrNotEmpty(err) {
-		return osErrToFileErr(err)
-	}
-	return nil
-}
-
 // isStrictlyBelow reports whether p, once cleaned, is inside dir and not dir
 // itself.
 func isStrictlyBelow(p, dir string) bool {
@@ -1339,10 +1208,9 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	}
 
 	if legacyJSON {
-		if !slices.ContainsFunc(fis, deletesLegacyJSON) {
-			return errFileVersionNotFound
-		}
-		return s.deleteLegacyJSON(ctx, volumeDir, pathJoin(volumeDir, path))
+		// Delete the meta file, if there are no more versions the
+		// top level parent is automatically removed.
+		return s.deleteFile(volumeDir, pathJoin(volumeDir, path), true, false)
 	}
 
 	var xlMeta xlMetaV2
@@ -1384,7 +1252,7 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 			if err = checkPathLength(filePath); err != nil {
 				return err
 			}
-			if err = s.deleteDataDir(filePath, false); err != nil {
+			if err = s.moveToTrash(filePath, true, false); err != nil {
 				if err != errFileNotFound {
 					return err
 				}
@@ -1404,36 +1272,6 @@ func (s *xlStorage) deleteVersions(ctx context.Context, volume, path string, fis
 	}
 
 	return s.deleteFile(volumeDir, pathJoin(volumeDir, path, xlStorageFormatFile), true, false)
-}
-
-// deletesLegacyJSON reports whether deleting fi removes an object in the xl.json
-// format. It only has a null version. Adding a delete marker removes it, too.
-func deletesLegacyJSON(fi FileInfo) bool {
-	return fi.Deleted || fi.VersionID == "" || fi.VersionID == nullVersionID
-}
-
-// deleteLegacyJSON removes the object in the xl.json format that is stored in
-// dir. Its parts are in the same directory, next to nested objects.
-func (s *xlStorage) deleteLegacyJSON(ctx context.Context, volumeDir, dir string) error {
-	w := xioutil.NewDeadlineWorker(globalDriveConfig.GetMaxTimeout())
-	return w.Run(func() error {
-		files, _, err := listDataDir(dir, false)
-		if err != nil {
-			return err
-		}
-		if mayBeDataDirOfParent(volumeDir, dir) {
-			files = nil
-		}
-		// The object is gone once this is done. Should the parts remain
-		// they merely take up space.
-		if err = s.moveFilesToTrash(dir, []string{xlStorageFormatFileV1}, false); err != nil {
-			return err
-		}
-		if err = s.moveFilesToTrash(dir, files, false); err != nil {
-			storageLogIf(ctx, fmt.Errorf("unable to remove all data of deleted object %s: %w", dir, err))
-		}
-		return s.deleteFile(volumeDir, dir, false, false)
-	})
 }
 
 // DeleteVersions deletes slice of versions, it can be same object
@@ -1513,56 +1351,26 @@ func (s *xlStorage) moveToTrashNoDeadline(filePath string, recursive, immediateP
 		return err
 	}
 
-	s.purgeTrash(immediatePurge, targetPath, targetPath2)
-	return nil
-}
+	if !immediatePurge && s.diskAlmostFilled() {
+		immediatePurge = true
+	}
 
-// purgeTrash immediately purges targets if requested, or if the drive is almost
-// full. Otherwise this is left to the regular cleanup of the trash.
-func (s *xlStorage) purgeTrash(immediatePurge bool, targets ...string) {
-	if !immediatePurge && !s.diskAlmostFilled() {
-		return
-	}
-	for _, target := range targets {
-		if target == "" {
-			continue
-		}
-		select {
-		case s.immediatePurge <- target:
-		default:
-			// Too much back pressure, we will perform the delete
-			// blocking at this point we need to serialize operations.
-			removeAll(target)
-		}
-	}
-}
-
-// moveFilesToTrash moves the named files from dir to the trash, where they are
-// a single entry. Anything else in dir isn't touched, including what is added
-// in the meantime.
-func (s *xlStorage) moveFilesToTrash(dir string, names []string, immediatePurge bool) error {
-	if len(names) == 0 {
-		return nil
-	}
-	target := pathutil.Join(s.drivePath, minioMetaTmpDeletedBucket, mustGetUUID())
-	err := mkdirAll(target, 0o777, pathutil.Join(s.drivePath, minioMetaBucket))
-	full := errors.Is(err, errDiskFull)
-	if err != nil && !full {
-		return err
-	}
-	defer s.purgeTrash(immediatePurge, target)
-
-	for _, name := range names {
-		if !full {
-			err = Rename(pathJoin(dir, name), pathJoin(target, name))
-			full = isSysErrNoSpace(err)
-		}
-		if full {
-			// Without space for a rename the file can still be removed.
-			err = Remove(pathJoin(dir, name))
-		}
-		if err != nil && !osIsNotExist(err) {
-			return osErrToFileErr(err)
+	// immediately purge the target
+	if immediatePurge {
+		for _, target := range []string{
+			targetPath,
+			targetPath2,
+		} {
+			if target == "" {
+				continue
+			}
+			select {
+			case s.immediatePurge <- target:
+			default:
+				// Too much back pressure, we will perform the delete
+				// blocking at this point we need to serialize operations.
+				removeAll(target)
+			}
 		}
 	}
 	return nil
@@ -1643,10 +1451,9 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 	}
 
 	if legacyJSON {
-		if !deletesLegacyJSON(fi) {
-			return errFileVersionNotFound
-		}
-		return s.deleteLegacyJSON(ctx, volumeDir, pathJoin(volumeDir, path))
+		// Delete the meta file, if there are no more versions the
+		// top level parent is automatically removed.
+		return s.deleteFile(volumeDir, pathJoin(volumeDir, path), true, false)
 	}
 
 	var xlMeta xlMetaV2
@@ -1682,7 +1489,7 @@ func (s *xlStorage) DeleteVersion(ctx context.Context, volume, path string, fi F
 		if err = checkPathLength(filePath); err != nil {
 			return err
 		}
-		if err = s.deleteDataDir(filePath, false); err != nil {
+		if err = s.moveToTrash(filePath, true, false); err != nil {
 			if err != errFileNotFound {
 				return err
 			}
@@ -2894,19 +2701,6 @@ func (s *xlStorage) Delete(ctx context.Context, volume string, path string, dele
 		return err
 	}
 
-	// Once an object is overwritten, commitRenameDataDir deletes the replaced
-	// data directory. A requested recursive delete is always immediate.
-	if parent := pathutil.Dir(filePath); deleteOpts.Recursive && !deleteOpts.Immediate && !skipAccessChecks(volume) &&
-		isValidMetaDataDir(pathutil.Base(filePath)) && isStrictlyBelow(parent, volumeDir) {
-		if err = s.deleteDataDir(filePath, false); err != nil {
-			if err == errFileNotFound {
-				return nil
-			}
-			return osErrToFileErr(err)
-		}
-		return s.deleteFile(volumeDir, parent, false, false)
-	}
-
 	// Delete file and delete parent directory as well if it's empty.
 	return s.deleteFile(volumeDir, filePath, deleteOpts.Recursive, deleteOpts.Immediate)
 }
@@ -3084,19 +2878,6 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	}
 
 	var legacyDataPath string
-	var legacyMoved []string
-	// Moves the legacy data back if the rename fails. The directory may be the
-	// path of another object, too, so nothing else in there is touched.
-	undoLegacy := func() {
-		if !legacyPreserved || legacyDataPath == "" {
-			return
-		}
-		for _, entry := range legacyMoved {
-			Rename(pathJoin(legacyDataPath, entry), pathJoin(currentDataPath, entry))
-		}
-		Remove(pathJoin(legacyDataPath, xlStorageFormatFileBackup))
-		Remove(legacyDataPath)
-	}
 	if formatLegacy {
 		legacyDataPath = pathJoin(dstVolumeDir, dstPath, legacyDataDir)
 		if legacyPreserved {
@@ -3107,7 +2888,8 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			if len(legacyEntries) > 0 {
 				// legacy data dir means its old content, honor system umask.
 				if err = mkdirAll(legacyDataPath, 0o777, dstVolumeDir); err != nil {
-					undoLegacy()
+					// any failed mkdir-calls delete them.
+					s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
 					return res, osErrToFileErr(err)
 				}
 				for _, entry := range legacyEntries {
@@ -3118,11 +2900,10 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 					if err = Rename(pathJoin(currentDataPath, entry), pathJoin(legacyDataPath, entry)); err != nil {
 						// Any failed rename calls un-roll previous transaction.
-						undoLegacy()
+						s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
 
 						return res, osErrToFileErr(err)
 					}
-					legacyMoved = append(legacyMoved, entry)
 				}
 			}
 		}
@@ -3187,8 +2968,10 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	}
 
 	if err = xlMeta.AddVersion(fi); err != nil {
-		// Any failed rename calls un-roll previous transaction.
-		undoLegacy()
+		if legacyPreserved {
+			// Any failed rename calls un-roll previous transaction.
+			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+		}
 		return res, err
 	}
 
@@ -3207,8 +2990,9 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	newDstBuf, err := xlMeta.AppendTo(metaDataPoolGet())
 	defer metaDataPoolPut(newDstBuf)
 	if err != nil {
-		// Any failed rename calls un-roll previous transaction.
-		undoLegacy()
+		if legacyPreserved {
+			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+		}
 		return res, errFileCorrupt
 	}
 
@@ -3217,8 +3001,9 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 	}
 
 	if err = s.WriteAll(ctx, srcVolume, pathJoin(srcPath, xlStorageFormatFile), newDstBuf); err != nil {
-		// Any failed rename calls un-roll previous transaction.
-		undoLegacy()
+		if legacyPreserved {
+			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+		}
 		return res, osErrToFileErr(err)
 	}
 	diskHealthCheckOK(ctx, err)
@@ -3231,21 +3016,21 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			// that for fresh PutObject() call dstDataPath can never exist.
 			// if its an overwrite then the caller deletes the DataDir
 			// in a separate RPC call.
-			s.deleteDataDir(dstDataPath, false)
+			s.moveToTrash(dstDataPath, true, false)
 
 			// If we are healing we should purge any legacyDataPath content,
 			// that was previously preserved during PutObject() call
 			// on a versioned bucket.
-			if legacyDataPath != "" {
-				s.deleteDataDir(legacyDataPath, false)
-			}
+			s.moveToTrash(legacyDataPath, true, false)
 		}
 		if contextCanceled(ctx) {
 			return res, ctx.Err()
 		}
 		if err = renameAll(srcDataPath, dstDataPath, skipParent); err != nil {
-			// Any failed rename calls un-roll previous transaction.
-			undoLegacy()
+			if legacyPreserved {
+				// Any failed rename calls un-roll previous transaction.
+				s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			}
 			// if its a partial rename() do not attempt to delete recursively.
 			s.deleteFile(dstVolumeDir, dstDataPath, false, false)
 			return res, osErrToFileErr(err)
@@ -3262,8 +3047,9 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 		// preserve current xl.meta inside the oldDataDir.
 		if err = s.writeAll(ctx, dstVolume, pathJoin(dstPath, res.OldDataDir, xlStorageFormatFileBackup), dstBuf, true, skipParent); err != nil {
-			// Any failed rename calls un-roll previous transaction.
-			undoLegacy()
+			if legacyPreserved {
+				s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+			}
 			return res, osErrToFileErr(err)
 		}
 		diskHealthCheckOK(ctx, err)
@@ -3275,8 +3061,10 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 
 	// Commit meta-file
 	if err = renameAll(srcFilePath, dstFilePath, skipParent); err != nil {
-		// Any failed rename calls un-roll previous transaction.
-		undoLegacy()
+		if legacyPreserved {
+			// Any failed rename calls un-roll previous transaction.
+			s.deleteFile(dstVolumeDir, legacyDataPath, true, false)
+		}
 		// if its a partial rename() do not attempt to delete recursively.
 		// this can be healed since all parts are available.
 		s.deleteFile(dstVolumeDir, dstDataPath, false, false)
@@ -3751,6 +3539,122 @@ func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob 
 	return stat, nil
 }
 
+// maxAbandonedDirChecks limits how many directories one CleanAbandonedData call
+// inspects. Any number of nested objects can have names that look like those of
+// data directories. The directories are picked at random, so others get their
+// turn in a later call.
+const maxAbandonedDirChecks = 1000
+
+// isDataDirFile reports whether name is a file that is stored in a data
+// directory: a part, its metadata from a multipart upload, or a backup of
+// xl.meta. There are at most 2*globalMaxPartID+1 such names.
+func isDataDirFile(name string) bool {
+	if name == xlStorageFormatFileBackup {
+		return true
+	}
+	number, ok := strings.CutPrefix(name, "part.")
+	if !ok {
+		return false
+	}
+	number = strings.TrimSuffix(number, ".meta")
+	n, err := strconv.Atoi(number)
+	return err == nil && n > 0 && n <= globalMaxPartID && strconv.Itoa(n) == number
+}
+
+// removeAbandonedDirs calls remove with the path of each of the named directories
+// below objectDir, up to maxAbandonedDirChecks.
+// Directories that can't be accessed are skipped. Any other error, including a
+// timeout, is likely to affect the whole drive. The rest is left to a later call
+// then, instead of piling up more blocked operations.
+func removeAbandonedDirs(ctx context.Context, objectDir string, names map[string]struct{}, remove func(ctx context.Context, dir string) error) error {
+	var checked int
+	for name := range names {
+		if checked++; checked > maxAbandonedDirChecks {
+			break
+		}
+		if contextCanceled(ctx) {
+			return ctx.Err()
+		}
+		dir := pathJoin(objectDir, name)
+		_, err := xioutil.WithDeadline(ctx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, remove(ctx, dir)
+		})
+		diskHealthCheckOK(ctx, err)
+		if errors.Is(err, errFileAccessDenied) {
+			storageLogOnceIf(ctx, fmt.Errorf("unable to check %s for abandoned data: %w", dir, err), "clean-abandoned-data-"+dir)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeAbandonedDir removes dir, which has the name of a data directory that no
+// version refers to. It may also be the path of other objects, since S3 allows
+// an object "a" next to "a/<uuid>" and "a/<uuid>/b". So it is left alone unless
+// it has nothing but data, and is never removed recursively, because an object
+// may be stored there in the meantime.
+//
+// It can stop halfway. What is left is still not referenced.
+func (s *xlStorage) removeAbandonedDir(ctx context.Context, dir string) error {
+	var files []string
+	var other bool
+	if err := readDirFn(dir, func(name string, typ os.FileMode) error {
+		if !typ.IsRegular() || !isDataDirFile(name) {
+			other = true
+			return errDoneForNow
+		}
+		files = append(files, name)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if other {
+		return nil
+	}
+	if len(files) > 0 && !contextCanceled(ctx) {
+		// The files become a single entry in the trash.
+		target := pathutil.Join(s.drivePath, minioMetaTmpDeletedBucket, mustGetUUID())
+		err := mkdirAll(target, 0o777, pathutil.Join(s.drivePath, minioMetaBucket))
+		full := errors.Is(err, errDiskFull)
+		if err != nil && !full {
+			return err
+		}
+		defer func() {
+			select {
+			case s.immediatePurge <- target:
+			default:
+				// Left to the regular cleanup of the trash.
+			}
+		}()
+		for _, name := range files {
+			if contextCanceled(ctx) {
+				return ctx.Err()
+			}
+			if !full {
+				err = Rename(pathJoin(dir, name), pathJoin(target, name))
+				full = isSysErrNoSpace(err)
+			}
+			if full {
+				// Without space for a rename it can still be removed.
+				err = Remove(pathJoin(dir, name))
+			}
+			if err != nil && !osIsNotExist(err) {
+				return osErrToFileErr(err)
+			}
+		}
+	}
+	if contextCanceled(ctx) {
+		return ctx.Err()
+	}
+	if err := Remove(dir); err != nil && !osIsNotExist(err) && !isSysErrNotEmpty(err) {
+		return osErrToFileErr(err)
+	}
+	return nil
+}
+
 // CleanAbandonedData will read metadata of the object on disk
 // and delete any data directories and inline data that isn't referenced in metadata.
 // Metadata itself is not modified, only inline data.
@@ -3769,6 +3673,10 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if err = checkPathArgs(path); err != nil {
 		return err
 	}
+	// This is for the whole call, callers don't wait any longer.
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+
 	baseDir := pathJoin(volumeDir, path+slashSeparator)
 	metaPath := pathutil.Join(baseDir, xlStorageFormatFile)
 	buf, err := s.readAllData(ctx, volume, volumeDir, metaPath)
@@ -3811,17 +3719,8 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	}
 
 	// Delete excessive directories.
-	// Do not abort on context errors.
-	var checked int
-	for dir := range foundDirs {
-		if checked++; checked > maxAbandonedDirChecks {
-			break
-		}
-		err = s.deleteDataDir(pathJoin(volumeDir, path, dir), true)
-		diskHealthCheckOK(ctx, err)
-		if err != nil {
-			storageLogOnceIf(ctx, fmt.Errorf("unable to check %s for abandoned data: %w", pathJoin(volumeDir, path, dir), err), "clean-abandoned-data-"+s.drivePath)
-		}
+	if err = removeAbandonedDirs(ctx, baseDir, foundDirs, s.removeAbandonedDir); err != nil {
+		return err
 	}
 
 	// Do the same for inline data

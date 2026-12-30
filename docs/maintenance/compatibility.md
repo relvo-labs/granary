@@ -112,20 +112,16 @@ Turning root access off only through the stored `api` setting `root_access`
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
 
-## Objects stored below the name of another object
+## Background cleanup keeps nested objects
 
-S3 allows an object `a` next to `a/b`. On the drives, the directory of `a` then
-also has the directory of `a/b`. Since
-[issue #251](https://github.com/relvo-labs/granary/issues/251), the following no
-longer remove such nested objects:
+S3 allows an object `a` next to `a/<uuid>`. On the drives, the latter is stored
+below the directory of `a`, where the data directories of `a` also have UUID
+names. Since [issue #251](https://github.com/relvo-labs/granary/issues/251), the
+cleanup of abandoned data, which is part of scanning and healing, no longer
+removes such objects. A directory is only removed if it has nothing but object
+data in it. If it has anything else or can't be read, it is kept, so some
+abandoned data may continue to take up space.
 
-- the background cleanup of abandoned data, and healing with removal enabled.
-  A directory named like a UUID is only removed if it has nothing but object
-  data in it. If it has anything else or can't be read, it is kept, so some
-  abandoned data may continue to take up space;
-- deleting, overwriting and healing objects that were written in the early
-  `xl.json` format, including nested objects named `legacy`.
-
-Deleting a version that doesn't exist of an object in the `xl.json` format now
-has no effect. It used to delete the object. Force delete of a prefix and force
-delete of a bucket remain recursive.
+Objects in the early `xl.json` format are not covered. Deleting or overwriting
+one can still remove objects nested below its name; see
+[issue #255](https://github.com/relvo-labs/granary/issues/255).

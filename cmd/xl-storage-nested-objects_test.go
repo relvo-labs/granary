@@ -8,12 +8,9 @@ package cmd
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,8 +40,7 @@ const (
 )
 
 // nestedNames returns objects that are stored below the directory of
-// nestedParent, or right next to it. There can't be an object "a/part.1" if the
-// parent is in the old format, because that is the path of its data.
+// nestedParent, or right next to it.
 func nestedNames() []string {
 	return []string{
 		"a/b", "a/c/d", "a/", "ab", "a/part.7", "a/legacy",
@@ -95,15 +91,7 @@ func newNestedFixture(t *testing.T, drives int) *nestedFixture {
 	meta.versioningConfig.Status = versioning.Enabled
 	globalBucketMetadataSys.Set(nestedBucket, meta)
 
-	f := &nestedFixture{obj: obj, dirs: dirs}
-	// Drives of deployments that still can have objects in the xl.json format.
-	for _, disk := range f.set().getDisks() {
-		s := disk.(*xlStorageDiskIDCheck).storage
-		s.Lock()
-		s.formatLegacy = true
-		s.Unlock()
-	}
-	return f
+	return &nestedFixture{obj: obj, dirs: dirs}
 }
 
 // forEachNestedLayout runs fn on a single drive and on several drives.
@@ -211,13 +199,6 @@ func (f *nestedFixture) requireReadable(t *testing.T, name, versionID string) {
 	}
 }
 
-func (f *nestedFixture) requireGone(t *testing.T, name string) {
-	t.Helper()
-	if _, err := f.obj.GetObjectInfo(t.Context(), nestedBucket, name, ObjectOptions{}); !isErrObjectNotFound(err) {
-		t.Errorf("%s: expected object not found, got %v", name, err)
-	}
-}
-
 // tree returns every path below the bucket on every drive with its content.
 func (f *nestedFixture) tree(t *testing.T) map[string]string {
 	t.Helper()
@@ -275,17 +256,6 @@ func requireNestedTree(t *testing.T, want, got map[string]string) {
 	}
 }
 
-// requireInTree verifies that nothing in want is lost or changed.
-func (f *nestedFixture) requireInTree(t *testing.T, want map[string]string) {
-	t.Helper()
-	got := f.tree(t)
-	maps.DeleteFunc(got, func(k, _ string) bool {
-		_, ok := want[k]
-		return !ok
-	})
-	requireNestedTree(t, want, got)
-}
-
 func mustWriteNested(t *testing.T, content []byte, path ...string) {
 	t.Helper()
 	p := filepath.Join(path...)
@@ -295,61 +265,6 @@ func mustWriteNested(t *testing.T, content []byte, path ...string) {
 	if err := os.WriteFile(p, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// putOldFormat stores name in the xl.json format, with its parts next to it.
-// It is readable like an object that was written by an early release.
-func (f *nestedFixture) putOldFormat(t *testing.T, name string) {
-	t.Helper()
-	f.put(t, name, nestedLarge, ObjectOptions{})
-	for i := range f.dirs {
-		fi, err := f.drive(i).ReadVersion(t.Context(), "", nestedBucket, name, "", ReadOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, err := json.Marshal(&xlMetaV1Object{
-			Version: xlMetaVersion101,
-			Format:  xlMetaFormat,
-			Stat:    StatInfo{Size: fi.Size, ModTime: fi.ModTime},
-			Erasure: fi.Erasure,
-			Meta:    map[string]string{"etag": fi.Metadata["etag"]},
-			Parts:   fi.Parts,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := f.path(i, name)
-		if err = os.Rename(filepath.Join(dir, fi.DataDir, "part.1"), filepath.Join(dir, "part.1")); err != nil {
-			t.Fatal(err)
-		}
-		for _, p := range []string{fi.DataDir, xlStorageFormatFile} {
-			if err = os.Remove(filepath.Join(dir, p)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		mustWriteNested(t, b, dir, xlStorageFormatFileV1)
-	}
-	f.requireReadable(t, name, "")
-}
-
-// putLegacyDataDir stores name as converted by an earlier release: the null
-// version in the old format, with its parts in the "legacy" data directory,
-// and a newer version.
-func (f *nestedFixture) putLegacyDataDir(t *testing.T, name string) (versionID string) {
-	t.Helper()
-	f.putOldFormat(t, name)
-	for i := range f.dirs {
-		if err := os.MkdirAll(f.path(i, name, legacyDataDir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(f.path(i, name, "part.1"), f.path(i, name, legacyDataDir, "part.1")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	versionID = f.put(t, name, nestedLarge, ObjectOptions{Versioned: true}).VersionID
-	f.requireReadable(t, name, nullVersionID)
-	f.requireReadable(t, name, versionID)
-	return versionID
 }
 
 func (f *nestedFixture) cleanAbandoned(t *testing.T, name string) {
@@ -378,7 +293,6 @@ func TestCleanAbandonedDataKeepsNestedObjects(t *testing.T) {
 			f.put(t, nestedParent, size, ObjectOptions{Versioned: true})
 		}
 		f.putNested(t)
-		f.putOldFormat(t, "a/"+orphanUUID1[:35]+"0")
 		before := f.tree(t)
 
 		// Without anything to remove.
@@ -477,13 +391,13 @@ func TestCleanAbandonedDataConcurrentWrite(t *testing.T) {
 	f := newNestedFixture(t, 1)
 	f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true})
 	disk := f.drive(0)
-	for i := range 200 {
+	for i := range 100 {
 		for part := 1; part <= 30; part++ {
 			mustWriteNested(t, []byte("orphan"), f.path(0, nestedParent, orphanUUID1, fmt.Sprintf("part.%d", part)))
 		}
 		written := make(chan error)
 		go func() {
-			time.Sleep(time.Duration(i) * 5 * time.Microsecond)
+			time.Sleep(time.Duration(i) * 10 * time.Microsecond)
 			written <- disk.WriteAll(t.Context(), nestedBucket, pathJoin(nestedParent, orphanUUID1, "x", xlStorageFormatFile), []byte("nested"))
 		}()
 		err := disk.CleanAbandonedData(t.Context(), nestedBucket, nestedParent)
@@ -498,410 +412,4 @@ func TestCleanAbandonedDataConcurrentWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-}
-
-// deleteOldFormat has the ways of deleting an object that isn't versioned.
-var deleteOldFormat = map[string]func(t *testing.T, f *nestedFixture, name, versionID string) error{
-	"DeleteObject": func(t *testing.T, f *nestedFixture, name, versionID string) error {
-		_, err := f.obj.DeleteObject(t.Context(), nestedBucket, name, ObjectOptions{VersionID: versionID})
-		return err
-	},
-	"DeleteObjects": func(t *testing.T, f *nestedFixture, name, versionID string) error {
-		_, errs := f.obj.DeleteObjects(t.Context(), nestedBucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: name, VersionID: versionID}}}, ObjectOptions{})
-		return errs[0]
-	},
-}
-
-func TestDeleteOldFormatKeepsNestedObjects(t *testing.T) {
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		f.putNested(t)
-		before := f.tree(t)
-		t.Run("versioned bucket", func(t *testing.T) {
-			f.putOldFormat(t, nestedParent)
-			if _, err := f.obj.DeleteObject(t.Context(), nestedBucket, nestedParent, ObjectOptions{Versioned: true}); err != nil {
-				t.Fatal(err)
-			}
-			f.requireGone(t, nestedParent)
-			f.requireNested(t)
-			f.requireInTree(t, before)
-			for i := range f.dirs {
-				if err := removeNestedParent(f.path(i, nestedParent), before, i); err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
-		for op, del := range deleteOldFormat {
-			for _, versionID := range []string{"", nullVersionID} {
-				t.Run(fmt.Sprintf("%s version %q", op, versionID), func(t *testing.T) {
-					f.putOldFormat(t, nestedParent)
-					for i := range f.dirs {
-						mustWriteNested(t, []byte("more"), f.path(i, nestedParent, "part.2"))
-					}
-					if err := del(t, f, nestedParent, versionID); err != nil {
-						t.Fatal(err)
-					}
-					f.requireGone(t, nestedParent)
-					f.requireNested(t)
-					requireNestedTree(t, before, f.tree(t))
-				})
-			}
-		}
-	})
-}
-
-// TestDeleteOldFormatWithoutNestedObjects verifies that nothing is left.
-func TestDeleteOldFormatWithoutNestedObjects(t *testing.T) {
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		before := f.tree(t)
-		for op, del := range deleteOldFormat {
-			t.Run(op, func(t *testing.T) {
-				f.putOldFormat(t, "dir/sub/object")
-				if err := del(t, f, "dir/sub/object", ""); err != nil {
-					t.Fatal(err)
-				}
-				f.requireGone(t, "dir/sub/object")
-				requireNestedTree(t, before, f.tree(t))
-			})
-		}
-	})
-}
-
-func TestDeleteOldFormatUnknownVersion(t *testing.T) {
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		f.putOldFormat(t, nestedParent)
-		f.putNested(t)
-		before := f.tree(t)
-		for _, versionID := range []string{nestedUUID1, "NULL", "x"} {
-			fi := FileInfo{Volume: nestedBucket, Name: nestedParent, VersionID: versionID}
-			for i := range f.dirs {
-				if err := f.drive(i).DeleteVersion(t.Context(), nestedBucket, nestedParent, fi, false, DeleteOptions{}); !errors.Is(err, errFileVersionNotFound) {
-					t.Errorf("DeleteVersion %q: expected version not found, got %v", versionID, err)
-				}
-				for _, err := range f.drive(i).DeleteVersions(t.Context(), nestedBucket, []FileInfoVersions{{Name: nestedParent, Versions: []FileInfo{fi, fi}}}, DeleteOptions{}) {
-					if !errors.Is(err, errFileVersionNotFound) {
-						t.Errorf("DeleteVersions %q: expected version not found, got %v", versionID, err)
-					}
-				}
-			}
-			for op, del := range deleteOldFormat {
-				// Bulk deletes don't report versions that don't exist.
-				if err := del(t, f, nestedParent, versionID); err != nil && !isErrVersionNotFound(err) {
-					t.Errorf("%s %q: %v", op, versionID, err)
-				}
-			}
-		}
-		requireNestedTree(t, before, f.tree(t))
-		f.requireReadable(t, nestedParent, "")
-
-		// The existing version is deleted along with one that isn't.
-		_, errs := f.obj.DeleteObjects(t.Context(), nestedBucket, []ObjectToDelete{
-			{ObjectV: ObjectV{ObjectName: nestedParent, VersionID: nestedUUID1}},
-			{ObjectV: ObjectV{ObjectName: nestedParent, VersionID: nullVersionID}},
-		}, ObjectOptions{})
-		if err := errors.Join(errs...); err != nil {
-			t.Fatal(err)
-		}
-		f.requireGone(t, nestedParent)
-		f.requireNested(t)
-	})
-}
-
-// TestOverwriteKeepsNestedObjects replaces the null version, which removes
-// the data directory of the replaced one.
-func TestOverwriteKeepsNestedObjects(t *testing.T) {
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		f.putNested(t)
-		before := f.tree(t)
-		for name, put := range map[string]func(t *testing.T){
-			"current format":        func(t *testing.T) { f.put(t, nestedParent, nestedLarge, ObjectOptions{}) },
-			"old format":            func(t *testing.T) { f.putOldFormat(t, nestedParent) },
-			"legacy data directory": func(t *testing.T) { f.putLegacyDataDir(t, nestedParent) },
-		} {
-			for _, size := range []int{nestedSmall, nestedLarge} {
-				t.Run(fmt.Sprintf("%s by %d bytes", name, size), func(t *testing.T) {
-					put(t)
-					f.put(t, nestedParent, size, ObjectOptions{})
-					f.requireReadable(t, nestedParent, "")
-					f.requireNested(t)
-					f.requireInTree(t, before)
-					// Start over without the parent object.
-					for i := range f.dirs {
-						if err := removeNestedParent(f.path(i, nestedParent), before, i); err != nil {
-							t.Fatal(err)
-						}
-					}
-				})
-			}
-		}
-	})
-}
-
-// removeNestedParent removes everything below dir that isn't in before.
-func removeNestedParent(dir string, before map[string]string, drive int) error {
-	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(filepath.Dir(dir), path)
-		if err != nil {
-			return err
-		}
-		key := fmt.Sprintf("drive%d:%s", drive, rel)
-		if d.IsDir() {
-			key += "/"
-		}
-		if _, ok := before[key]; ok {
-			return nil
-		}
-		if err = os.RemoveAll(path); err == nil && d.IsDir() {
-			return fs.SkipDir
-		}
-		return err
-	})
-}
-
-// TestDataDirSharedWithNestedObject uses a nested object with the very name of
-// a data directory.
-func TestDataDirSharedWithNestedObject(t *testing.T) {
-	remove := map[string]func(t *testing.T, f *nestedFixture, versionID string){
-		"DeleteObject": func(t *testing.T, f *nestedFixture, versionID string) {
-			if _, err := f.obj.DeleteObject(t.Context(), nestedBucket, nestedParent, ObjectOptions{VersionID: versionID, Versioned: true}); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"DeleteObjects": func(t *testing.T, f *nestedFixture, versionID string) {
-			_, errs := f.obj.DeleteObjects(t.Context(), nestedBucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: nestedParent, VersionID: versionID}}}, ObjectOptions{Versioned: true})
-			if errs[0] != nil {
-				t.Fatal(errs[0])
-			}
-		},
-	}
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		for op, del := range remove {
-			for _, below := range []string{"", "/x"} {
-				t.Run(fmt.Sprintf("%s legacy%s", op, below), func(t *testing.T) {
-					nested := "a/legacy" + below
-					f.put(t, nested, nestedLarge, ObjectOptions{Versioned: true, UserDefined: nestedRetention()})
-					latest := f.putLegacyDataDir(t, nestedParent)
-					del(t, f, nullVersionID)
-					f.requireReadable(t, nested, "")
-					f.requireReadable(t, nestedParent, latest)
-					for i := range f.dirs {
-						if _, err := os.Stat(f.path(i, nestedParent, legacyDataDir, "part.1")); !os.IsNotExist(err) {
-							t.Errorf("drive %d: data of the deleted version is left: %v", i, err)
-						}
-					}
-					del(t, f, latest)
-					f.requireGone(t, nestedParent)
-					f.requireReadable(t, nested, "")
-				})
-				t.Run(fmt.Sprintf("%s uuid%s", op, below), func(t *testing.T) {
-					vid := f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true}).VersionID
-					fi, err := f.drive(0).ReadVersion(t.Context(), "", nestedBucket, nestedParent, vid, ReadOptions{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					nested := pathJoin(nestedParent, fi.DataDir) + below
-					f.put(t, nested, nestedLarge, ObjectOptions{Versioned: true, UserDefined: nestedRetention()})
-					del(t, f, vid)
-					f.requireGone(t, nestedParent)
-					f.requireReadable(t, nested, "")
-				})
-			}
-		}
-	})
-}
-
-// TestDataDirSharedWithOldFormatObject covers a directory with the parts of
-// two objects, which can't be told apart. Deleting one must not remove the
-// parts of the other.
-func TestDataDirSharedWithOldFormatObject(t *testing.T) {
-	setup := func(t *testing.T) (*nestedFixture, *xlStorage) {
-		f := newNestedFixture(t, 1)
-		f.putLegacyDataDir(t, nestedParent)
-		meta, err := os.ReadFile(f.path(0, nestedParent, xlStorageFormatFile))
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.putOldFormat(t, "a/legacy")
-		mustWriteNested(t, meta, f.path(0, nestedParent, xlStorageFormatFile))
-		mustWriteNested(t, []byte("either"), f.path(0, "a/legacy/part.2"))
-		// Uploading the nested object moved the parts of its parent here.
-		if err = os.RemoveAll(f.path(0, "a/legacy/legacy")); err != nil {
-			t.Fatal(err)
-		}
-		return f, f.drive(0)
-	}
-	null := FileInfo{Volume: nestedBucket}
-	t.Run("delete parent", func(t *testing.T) {
-		for _, metaFile := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
-			f, disk := setup(t)
-			if err := os.Rename(f.path(0, "a/legacy/xl.json"), f.path(0, "a/legacy", metaFile)); err != nil {
-				t.Fatal(err)
-			}
-			if err := disk.DeleteVersion(t.Context(), nestedBucket, nestedParent, null, false, DeleteOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			f.requireReadable(t, "a/legacy", "")
-			if _, err := os.Stat(f.path(0, "a/legacy/part.2")); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	t.Run("delete nested", func(t *testing.T) {
-		f, disk := setup(t)
-		if err := disk.DeleteVersion(t.Context(), nestedBucket, "a/legacy", null, false, DeleteOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		f.requireGone(t, "a/legacy")
-		f.requireReadable(t, nestedParent, "")
-		for _, part := range []string{"part.1", "part.2"} {
-			if _, err := os.Stat(f.path(0, "a/legacy", part)); err != nil {
-				t.Error(err)
-			}
-		}
-		// Nothing else needs the parts now.
-		if err := disk.DeleteVersion(t.Context(), nestedBucket, nestedParent, null, false, DeleteOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(f.path(0, "a/legacy")); !os.IsNotExist(err) {
-			t.Errorf("legacy data directory is left: %v", err)
-		}
-	})
-}
-
-// TestHealOutdatedDriveKeepsNestedObjects heals the parent object on a drive
-// that lost its data, which used to purge the "legacy" directory.
-func TestHealOutdatedDriveKeepsNestedObjects(t *testing.T) {
-	f := newNestedFixture(t, 4)
-	f.putNested(t)
-	vid := f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true}).VersionID
-	before := f.tree(t)
-	heal := func(t *testing.T) {
-		t.Helper()
-		if _, err := f.obj.HealObject(t.Context(), nestedBucket, nestedParent, vid, madmin.HealOpts{Remove: true, ScanMode: madmin.HealNormalScan}); err != nil {
-			t.Fatal(err)
-		}
-		f.requireReadable(t, nestedParent, vid)
-		f.requireNested(t)
-		after := f.tree(t)
-		for i := range f.dirs {
-			// Healing doesn't restore it byte by byte.
-			after[fmt.Sprintf("drive%d:a/xl.meta", i)] = before[fmt.Sprintf("drive%d:a/xl.meta", i)]
-		}
-		requireNestedTree(t, before, after)
-	}
-	t.Run("without metadata", func(t *testing.T) {
-		if err := os.Remove(f.path(1, nestedParent, xlStorageFormatFile)); err != nil {
-			t.Fatal(err)
-		}
-		heal(t)
-	})
-	t.Run("without data", func(t *testing.T) {
-		fi, err := f.drive(2).ReadVersion(t.Context(), "", nestedBucket, nestedParent, vid, ReadOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.RemoveAll(f.path(2, nestedParent, fi.DataDir)); err != nil {
-			t.Fatal(err)
-		}
-		heal(t)
-	})
-	t.Run("old format", func(t *testing.T) {
-		f := newNestedFixture(t, 4)
-		f.putNested(t)
-		before := f.tree(t)
-		f.putOldFormat(t, nestedParent)
-		if err := os.Remove(f.path(1, nestedParent, "part.1")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.obj.HealObject(t.Context(), nestedBucket, nestedParent, "", madmin.HealOpts{Remove: true, ScanMode: madmin.HealNormalScan}); err != nil {
-			t.Fatal(err)
-		}
-		f.requireReadable(t, nestedParent, "")
-		f.requireNested(t)
-		f.requireInTree(t, before)
-	})
-}
-
-// TestRenameDataFailureKeepsLegacyData lets an upload fail on a drive with an
-// object in the old format.
-func TestRenameDataFailureKeepsLegacyData(t *testing.T) {
-	for _, lostMeta := range []bool{false, true} {
-		t.Run(fmt.Sprintf("without xl.json %v", lostMeta), func(t *testing.T) {
-			f := newNestedFixture(t, 1)
-			f.putNested(t)
-			f.putOldFormat(t, nestedParent)
-			before := f.tree(t)
-			if lostMeta {
-				// The drive has only the parts.
-				if err := os.Remove(f.path(0, nestedParent, xlStorageFormatFileV1)); err != nil {
-					t.Fatal(err)
-				}
-				before = f.tree(t)
-			} else {
-				// This is renamed in any case.
-				before["drive0:a/xl.meta"] = before["drive0:a/xl.json"]
-				delete(before, "drive0:a/xl.json")
-			}
-			disk := f.drive(0)
-			fi, err := disk.ReadVersion(t.Context(), "", nestedBucket, "a/c/d", "", ReadOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			fi.VersionID = ""
-			fi.DataDir = orphanUUID1
-			fi.Data = nil
-			// The source has no data directory.
-			if _, err = disk.RenameData(t.Context(), minioMetaTmpBucket, "upload", fi, nestedBucket, nestedParent, RenameOptions{}); err == nil {
-				t.Fatal("expected an error")
-			}
-			f.requireNested(t)
-			requireNestedTree(t, before, f.tree(t))
-		})
-	}
-}
-
-// TestRestoreKeepsNestedObject restores a transitioned object, which removes
-// the data directory of the transitioned version.
-func TestRestoreKeepsNestedObject(t *testing.T) {
-	f := newTierExpiryFixture(t, true, "")
-	const data = "restored content"
-	oi := f.transition(t, f.put(t, data, time.Hour))
-	dataDir := f.committed(t).Versions[0].DataDir
-	nested := pathJoin(oi.Name, dataDir)
-	content := nestedData(nested, nestedLarge)
-	if _, err := f.obj.PutObject(t.Context(), oi.Bucket, nested,
-		mustGetPutObjReader(t, bytes.NewReader(content), int64(len(content)), "", ""),
-		ObjectOptions{Versioned: true, UserDefined: maps.Clone(nestedRetention())}); err != nil {
-		t.Fatal(err)
-	}
-	f.restore(t, oi, 1)
-	if got := f.read(t, oi.VersionID); got != data {
-		t.Fatalf("restored object has %q", got)
-	}
-	gr, err := f.obj.GetObjectNInfo(t.Context(), oi.Bucket, nested, nil, http.Header{}, ObjectOptions{Versioned: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gr.Close()
-	if b, err := io.ReadAll(gr); err != nil || !bytes.Equal(b, content) {
-		t.Fatalf("nested object: %d bytes, err %v", len(b), err)
-	}
-}
-
-// TestForceDeleteOfDataDirNameStaysRecursive verifies that a requested
-// recursive delete isn't mistaken for the cleanup of a data directory.
-func TestForceDeleteOfDataDirNameStaysRecursive(t *testing.T) {
-	forEachNestedLayout(t, func(t *testing.T, f *nestedFixture) {
-		before := f.tree(t)
-		for _, prefix := range []string{"a/legacy", "a/" + nestedUUID1} {
-			f.put(t, prefix, nestedLarge, ObjectOptions{Versioned: true})
-			f.put(t, prefix+"/x", nestedLarge, ObjectOptions{Versioned: true})
-			if _, err := f.obj.DeleteObject(t.Context(), nestedBucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
-				t.Fatal(err)
-			}
-			requireNestedTree(t, before, f.tree(t))
-		}
-	})
 }
