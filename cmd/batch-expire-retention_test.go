@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,10 +19,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
+	"github.com/tinylib/msgp/msgp"
 )
 
 const batchExpireTestBucket = "batch-expire-bucket"
@@ -425,10 +429,11 @@ func (l *batchExpireLayer) DeleteObjects(ctx context.Context, bucket string, obj
 
 // putBatchExpireMix writes objects that need several delete batches. It
 // returns the versions a job with retainVersions 0 must keep and the number
-// of versions and delete markers it must delete.
+// of versions and delete markers it must delete. Six delete markers, protected
+// and other versions belong to objects whose latest version is a delete marker.
 func putBatchExpireMix(t *testing.T, f *batchExpireFixture) (held []ObjectInfo, objects, markers int64) {
 	t.Helper()
-	for i := range 45 { // one object spanning several batches
+	for i := range 45 { // more versions than a batch usually has
 		age := time.Duration(100-i) * time.Hour
 		if i%3 == 0 {
 			held = append(held, f.put(t, "deep/object", age, batchExpireProtections[i%9/3].meta))
@@ -440,6 +445,10 @@ func putBatchExpireMix(t *testing.T, f *batchExpireFixture) (held []ObjectInfo, 
 	for i := range 12 {
 		// The names cover the ordering of "-", "/" and letters.
 		name := fmt.Sprintf("deep%s%02d", []string{"-", "/", "x"}[i%3], i)
+		if i%2 != 0 {
+			f.put(t, name, 3*time.Hour, nil)
+			objects++
+		}
 		held = append(held, f.put(t, name, 2*time.Hour, batchExpireProtections[i%3].meta))
 		if i%2 == 0 {
 			f.put(t, name, time.Hour, nil)
@@ -455,11 +464,32 @@ func putBatchExpireMix(t *testing.T, f *batchExpireFixture) (held []ObjectInfo, 
 // TestBatchExpireManyVersions verifies the result for objects whose versions
 // are deleted by several concurrent batches.
 func TestBatchExpireManyVersions(t *testing.T) {
-	forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
-		held, objects, markers := putBatchExpireMix(t, f)
-		got := f.run(t, newBatchExpireJob("many", 0))
-		f.assertLeft(t, held...)
-		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))})
+	t.Run("retain 0", func(t *testing.T) {
+		forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+			held, objects, markers := putBatchExpireMix(t, f)
+			got := f.run(t, newBatchExpireJob("many", 0))
+			f.assertLeft(t, held...)
+			assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))})
+		})
+	})
+	t.Run("retain 1", func(t *testing.T) {
+		forEachBatchExpireBackend(t, MakeBucketOptions{LockEnabled: true}, func(t *testing.T, f *batchExpireFixture) {
+			held, objects, _ := putBatchExpireMix(t, f)
+			before := int64(len(f.versions(t)))
+			got := f.run(t, newBatchExpireJob("many", 1))
+			// None of the latest versions is protected: one of the deep
+			// object, six other ones and six delete markers are retained.
+			assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects - 7, ObjectsProtected: int64(len(held))})
+			left := f.versions(t)
+			if int64(len(left)) != before-got.Objects {
+				t.Errorf("expected %d versions left, got %d", before-got.Objects, len(left))
+			}
+			for _, oi := range held {
+				if !slices.Contains(left, batchExpireVersionKey(oi)) {
+					t.Errorf("expected %s to be left", batchExpireVersionKey(oi))
+				}
+			}
+		})
 	})
 }
 
@@ -537,6 +567,11 @@ func TestBatchExpirePartialFailure(t *testing.T) {
 // deletion calls and verifies that resuming it from the saved progress ends
 // with the same report as an uninterrupted job.
 func TestBatchExpireRestart(t *testing.T) {
+	t.Run("all objects", func(t *testing.T) { testBatchExpireRestart(t, false) })
+	t.Run("delete marker rule only", func(t *testing.T) { testBatchExpireRestart(t, true) })
+}
+
+func testBatchExpireRestart(t *testing.T, markersOnly bool) {
 	t.Setenv("_MINIO_BATCH_EXPIRATION_WORKERS", "1") // interrupt at a known point
 	finished := false
 	for calls := 0; !finished; calls++ {
@@ -545,30 +580,41 @@ func TestBatchExpireRestart(t *testing.T) {
 			held, objects, markers := putBatchExpireMix(t, f)
 			want := batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))}
 			job := newBatchExpireJob("restart", 0)
+			if markersOnly {
+				// Expiring the delete marker leaves an object which
+				// no longer matches the rule.
+				job.Expire.Rules = job.Expire.Rules[1:]
+				want.Objects, want.DeleteMarkers, want.ObjectsProtected = 6, 6, 6
+			}
+			left := int64(len(f.versions(t))) - want.Objects - want.DeleteMarkers
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var seen int
-			interrupted := false
+			var interrupted atomic.Bool
+			stopped := make(chan struct{})
 			layer := &batchExpireLayer{ObjectLayer: f.obj, before: func([]ObjectToDelete) error {
 				if seen++; seen <= calls {
 					return nil
 				}
 				// Stop here once the progress so far is saved, as if
 				// the server had gone away before this deletion.
-				interrupted = true
+				defer close(stopped)
+				interrupted.Store(true)
 				cancel()
 				waitForBatchExpire(t, "saved progress", func() bool {
 					return (&batchJobInfo{}).load(t.Context(), f.obj, job) == nil
 				})
 				return context.Canceled
 			}}
-			err := job.Expire.Start(ctx, layer, job)
-			if interrupted != (err != nil) {
-				t.Fatalf("interrupted=%v, job returned %v", interrupted, err)
+			// No error is returned if everything was queued already.
+			if err := job.Expire.Start(ctx, layer, job); err != nil && !interrupted.Load() {
+				t.Fatal(err)
 			}
-			finished = !interrupted
-			if finished {
+			finished = !interrupted.Load()
+			if interrupted.Load() {
+				<-stopped
+			} else {
 				// The final report is saved in the background.
 				waitForBatchExpire(t, "a final report", func() bool {
 					ri := &batchJobInfo{}
@@ -578,7 +624,13 @@ func TestBatchExpireRestart(t *testing.T) {
 
 			// Also covers finished jobs, which run again after a restart.
 			got := f.run(t, job)
-			f.assertLeft(t, held...)
+			if markersOnly {
+				if n := int64(len(f.versions(t))); n != left {
+					t.Errorf("expected %d versions left, got %d", left, n)
+				}
+			} else {
+				f.assertLeft(t, held...)
+			}
 			assertBatchExpireReport(t, got, want)
 			if again := f.run(t, job); again != got {
 				t.Errorf("expected another run to keep report %+v, got %+v", got, again)
@@ -724,5 +776,177 @@ func TestBatchExpireWithoutObjectLock(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// TestBatchExpireLockEnabledWhileRunning verifies that an object listed for an
+// all versions delete is kept if its bucket has Object Lock enabled by then.
+func TestBatchExpireLockEnabledWhileRunning(t *testing.T) {
+	f := newBatchExpireFixture(t, 1, MakeBucketOptions{LockEnabled: true})
+	held := f.put(t, "object", 2*time.Hour, batchExpireProtections[0].meta)
+	latest := f.put(t, "object", time.Hour, nil)
+	job := newBatchExpireJob("enabled", 0)
+	if err := job.Expire.expireAllVersions(t.Context(), f.obj, "object"); !errors.Is(err, errBatchExpireLockedBucket) {
+		t.Errorf("expected %v, got %v", errBatchExpireLockedBucket, err)
+	}
+	f.assertLeft(t, held, latest)
+}
+
+// TestDeleteObjectsWithoutRetentionCheck verifies that DeleteObjects does not
+// check versions unless the caller asks for it.
+func TestDeleteObjectsWithoutRetentionCheck(t *testing.T) {
+	f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+	held := f.put(t, "object", time.Hour, batchExpireProtections[1].meta)
+	objs := []ObjectToDelete{{ObjectV: ObjectV{ObjectName: held.Name, VersionID: held.VersionID}}}
+	opts := ObjectOptions{PrefixEnabledFn: func(string) bool { return true }}
+	opts.EvalRetentionBypassFn = evalBatchExpireRetention(t.Context())
+	if _, errs := f.obj.DeleteObjects(t.Context(), batchExpireTestBucket, slices.Clone(objs), opts); !errors.As(errs[0], &ObjectLocked{}) {
+		t.Fatalf("expected ObjectLocked, got %v", errs)
+	}
+	f.assertLeft(t, held)
+	opts.EvalRetentionBypassFn = nil // governance retention can be bypassed
+	if _, errs := f.obj.DeleteObjects(t.Context(), batchExpireTestBucket, slices.Clone(objs), opts); errs[0] != nil {
+		t.Fatal(errs)
+	}
+	f.assertLeft(t)
+}
+
+// reloadBatchJobInfo returns the job state a restarted server reads.
+func reloadBatchJobInfo(t *testing.T, ri *batchJobInfo) *batchJobInfo {
+	t.Helper()
+	buf, err := ri.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := &batchJobInfo{}
+	if _, err = restored.UnmarshalMsg(buf); err != nil {
+		t.Fatal(err)
+	}
+	return restored
+}
+
+// TestBatchJobInfoProtectedOutOfOrder verifies that protected versions are
+// counted once when concurrent batches finish out of order and the job is
+// resumed, and that the state needed for this does not keep growing.
+func TestBatchJobInfoProtectedOutOfOrder(t *testing.T) {
+	batch := func(names ...string) (objs []expireObjInfo) {
+		for _, name := range names {
+			objs = append(objs, expireObjInfo{ObjectInfo: ObjectInfo{Name: name, VersionID: "v1", Size: 10}})
+		}
+		return objs
+	}
+	batches := [][]expireObjInfo{batch("a", "b"), batch("b/1", "c"), batch("d", "e"), batch("e-1", "f")}
+	batches[1][0].Name = "b" // versions of one object can be in two batches
+	batches[1][0].VersionID = "v2"
+	track := func(ri *batchJobInfo, objs []expireObjInfo) {
+		for _, o := range objs {
+			ri.trackProtectedObject("bucket", o.ObjectInfo, 1)
+		}
+	}
+
+	ri := &batchJobInfo{}
+	for seq, objs := range batches[:3] {
+		ri.startExpireBatch(seq, objs)
+	}
+	track(ri, batches[2])
+	ri.finishExpireBatch(2)
+	track(ri, batches[1])
+	ri.finishExpireBatch(1)
+	track(ri, batches[0][:1]) // interrupted before "b"
+	if ri.ObjectsProtected != 5 || ri.ProtectedBefore != "a" || len(ri.ProtectedSeen) != 5 {
+		t.Fatalf("unexpected state %d %q %v", ri.ObjectsProtected, ri.ProtectedBefore, ri.ProtectedSeen)
+	}
+
+	ri = reloadBatchJobInfo(t, ri)
+	for seq, objs := range batches {
+		ri.startExpireBatch(seq, objs)
+		track(ri, objs)
+		ri.finishExpireBatch(seq)
+	}
+	if ri.ObjectsProtected != 8 || ri.ProtectedBefore != "f" || len(ri.ProtectedSeen) != 1 {
+		t.Fatalf("unexpected state %d %q %v", ri.ObjectsProtected, ri.ProtectedBefore, ri.ProtectedSeen)
+	}
+
+	// Another run starting over changes nothing.
+	ri = reloadBatchJobInfo(t, ri)
+	for seq, objs := range batches {
+		ri.startExpireBatch(seq, objs)
+		track(ri, objs)
+		ri.finishExpireBatch(seq)
+	}
+	if ri.ObjectsProtected != 8 || ri.ProtectedBefore != "f" || len(ri.ProtectedSeen) != 1 {
+		t.Fatalf("unexpected state %d %q %v", ri.ObjectsProtected, ri.ProtectedBefore, ri.ProtectedSeen)
+	}
+}
+
+// TestBatchJobInfoProtectedAfterFailure verifies that a version found to be
+// protected by a retry is no longer counted as failed.
+func TestBatchJobInfoProtectedAfterFailure(t *testing.T) {
+	ri := &batchJobInfo{}
+	oi := ObjectInfo{Name: "object", VersionID: "v1", Size: 10}
+	ri.trackCurrentBucketObject("bucket", oi, false, 1)
+	ri.trackCurrentBucketObject("bucket", oi, false, 2)
+	if ri.ObjectsFailed != 1 || ri.BytesFailed != 10 {
+		t.Fatalf("unexpected failures %d, %d bytes", ri.ObjectsFailed, ri.BytesFailed)
+	}
+	ri.trackProtectedObject("bucket", oi, 3)
+	if ri.ObjectsFailed != 0 || ri.BytesFailed != 0 || ri.Objects != 0 || ri.BytesTransferred != 0 || ri.ObjectsProtected != 1 {
+		t.Fatalf("unexpected state %+v", newBatchExpireReport(t, ri))
+	}
+	if c := ri.clone(); c.ObjectsProtected != 1 {
+		t.Errorf("expected the job metrics to have 1 protected version, got %d", c.ObjectsProtected)
+	}
+}
+
+// batchJobInfoOld is a batchJobInfo written before ObjectsProtected was added.
+const batchJobInfoOld = "de0011a17601a36a6964aa6578706972652d6f6c64a26a74a6657870697265a27374c70c05000000006b0e2ad800000000" +
+	"a26c75c70c05000000006b0e2b1400000000a2726101a2617407a3636d70c2a3666c64c2a46c626b74a162a46c6f626aa16f" +
+	"a26f6204a2646d02a36f626601a3646d6603a2627428a262660a"
+
+// TestBatchJobInfoProgressCompatibility verifies that progress saved by older
+// servers can be read and that new fields are additions which older servers,
+// ignoring unknown keys, can skip.
+func TestBatchJobInfoProgressCompatibility(t *testing.T) {
+	old, err := hex.DecodeString(batchJobInfoOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ri := &batchJobInfo{}
+	if _, err = ri.UnmarshalMsg(old); err != nil {
+		t.Fatal(err)
+	}
+	if ri.JobID != "expire-old" || ri.Object != "o" || ri.Objects != 4 || ri.ObjectsFailed != 1 || ri.ObjectsProtected != 0 {
+		t.Fatalf("unexpected state %+v", newBatchExpireReport(t, ri))
+	}
+
+	oldFields, _, err := msgp.ReadMapStrIntfBytes(old, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ri.startExpireBatch(1, []expireObjInfo{{ObjectInfo: ObjectInfo{Name: "p"}}})
+	ri.trackProtectedObject("b", ObjectInfo{Name: "p", VersionID: "v1"}, 1)
+	ri.Object, ri.Attempts = "o", 7
+	buf, err := ri.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFields, _, err := msgp.ReadMapStrIntfBytes(buf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range oldFields {
+		if fmt.Sprint(newFields[key]) != fmt.Sprint(value) {
+			t.Errorf("field %s changed from %v to %v", key, value, newFields[key])
+		}
+		delete(newFields, key)
+	}
+	if want := map[string]any{"obp": int64(1), "pbf": "", "psn": map[string]any{"p": map[string]any{"v1": true}}}; fmt.Sprint(newFields) != fmt.Sprint(want) {
+		t.Errorf("expected new fields %v, got %v", want, newFields)
+	}
+
+	// madmin has no field for the number of protected versions.
+	ri.JobType = string(madmin.BatchJobExpire)
+	if m := ri.metric(); m.Expired == nil || m.Expired.Objects != 4 || m.Expired.ObjectsFailed != 1 {
+		t.Errorf("unexpected metric %+v", m.Expired)
 	}
 }

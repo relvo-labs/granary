@@ -2,6 +2,7 @@
 MinIO Batch jobs is an MinIO object management feature that lets you manage objects at scale. Jobs currently supported by MinIO
 
 - Replicate objects between buckets on multiple sites
+- Expire objects and object versions of a bucket
 
 Upcoming Jobs
 
@@ -79,6 +80,27 @@ replicate:
 ```
 
 You can create and run multiple 'replication' jobs at a time there are no predefined limits set.
+
+## Expiration Job
+An expiration job deletes the objects of a bucket that match its rules. For each matching object, `purge.retainVersions` is the number of latest versions to keep; the default `0` deletes all of them. Run `mc batch generate alias/ expire` for a commented job description.
+
+### Buckets with Object Lock
+A job never deletes a version that is under `COMPLIANCE` or `GOVERNANCE` retention, or under legal hold, at the time of its deletion. There is no option to bypass governance retention. The job skips such versions, expires all others, and still completes.
+
+- More versions than `retainVersions` can remain. Protected versions are not taken into account when choosing which latest versions to retain.
+- Delete markers and unprotected versions newer than a protected version are deleted as usual. The protected version then becomes the current version of the object, so an object hidden by a delete marker becomes visible again.
+- Run the job again after the retention has ended or the legal hold has been removed to expire the versions that were skipped.
+- If the Object Lock configuration of the bucket or the lock settings of a version cannot be read, the version is not deleted. It is retried and then reported as failed.
+
+The result sent to the `notify` endpoint reports each outcome separately:
+
+| Field | Object versions |
+| :-- | :-- |
+| `objects` | deleted, without delete markers |
+| `objectsProtected` | skipped because of retention or legal hold |
+| `objectsFailed` | not deleted because of an error |
+
+If versions were skipped, the server also logs their number when the job ends. `mc batch status` does not show it. `mc admin trace --call batch-expiration` shows each skipped version with the error `Object is WORM protected and cannot be overwritten`.
 
 ## Batch Jobs Terminology
 

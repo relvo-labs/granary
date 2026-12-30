@@ -111,3 +111,39 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Batch expiration keeps versions protected by Object Lock
+
+Since [issue #206](https://github.com/relvo-labs/granary/issues/206), batch
+expiration skips object versions under `COMPLIANCE` or `GOVERNANCE` retention
+or legal hold, and continues with the others. Earlier releases permanently
+deleted them. The state at the time of deletion counts, including protection
+set after the job listed the version. Existing jobs need no changes, but in
+buckets with Object Lock enabled:
+
+- Scheduled jobs can leave protected versions behind, also more than
+  `retainVersions`. They are not retried once the job has ended; a job started
+  after the protection has ended expires them.
+- When a delete marker or a newer unprotected version is expired, a remaining
+  protected version becomes the current version and is visible to `GET` and
+  listings again.
+- `retainVersions: 0` deletes the listed versions one by one instead of the
+  whole object at once. This is slower, and versions written after the listing
+  are kept.
+- Several prefixes of a job are processed in sorted order, and prefixes
+  covered by another one are ignored.
+
+Skipped versions count neither as deleted nor as failed, and a job that only
+skipped versions completes. Their number is `objectsProtected` in the JSON
+result sent to the job's `notify` endpoint (`0` for other job types), and in the
+server log when a job ends. The admin API type used by `mc batch status` has no
+field for it. See [batch jobs](../batch-jobs/README.md#buckets-with-object-lock).
+
+For any bucket, a job no longer deletes anything while it cannot read the
+bucket's Object Lock configuration; the affected versions are reported as
+failed.
+
+Servers can read the progress of jobs saved by earlier releases and the other
+way around. An earlier release that resumes a job still deletes protected
+versions, so upgrade all servers before running expiration jobs on buckets with
+Object Lock, and cancel such jobs before a downgrade.

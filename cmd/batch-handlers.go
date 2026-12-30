@@ -756,6 +756,22 @@ type batchJobInfo struct {
 	DeleteMarkersFailed int64 `json:"deleteMarkersFailed" msg:"dmf"`
 	BytesTransferred    int64 `json:"bytesTransferred" msg:"bt"`
 	BytesFailed         int64 `json:"bytesFailed" msg:"bf"`
+
+	// Object versions an expire job kept because of their retention or legal
+	// hold. They count neither as expired nor as failed.
+	ObjectsProtected int64 `json:"objectsProtected" msg:"obp"`
+
+	// Protected versions stay in the bucket, so a resumed job can visit them
+	// again. ObjectsProtected already covers all versions of objects named
+	// before ProtectedBefore, and the versions in ProtectedSeen, which maps
+	// object names to version IDs.
+	ProtectedBefore string                     `json:"-" msg:"pbf"`
+	ProtectedSeen   map[string]map[string]bool `json:"-" msg:"psn"`
+
+	// First object of every expire batch in progress, and the last object of
+	// the most recently started one. Batches start in object name order.
+	expiring     map[int]string `json:"-" msg:"-"`
+	expiringLast string         `json:"-" msg:"-"`
 }
 
 const (
@@ -875,6 +891,7 @@ func (ri *batchJobInfo) loadByPath(ctx context.Context, api ObjectLayer, path st
 	return nil
 }
 
+// clone returns a copy for reporting, without the state to resume a job.
 func (ri *batchJobInfo) clone() *batchJobInfo {
 	ri.mu.RLock()
 	defer ri.mu.RUnlock()
@@ -896,6 +913,7 @@ func (ri *batchJobInfo) clone() *batchJobInfo {
 		DeleteMarkersFailed: ri.DeleteMarkersFailed,
 		BytesTransferred:    ri.BytesTransferred,
 		BytesFailed:         ri.BytesFailed,
+		ObjectsProtected:    ri.ObjectsProtected,
 		Attempts:            ri.Attempts,
 	}
 }
@@ -1027,6 +1045,81 @@ func (ri *batchJobInfo) trackCurrentBucketObject(bucket string, info ObjectInfo,
 		ri.Object = info.Name
 	}
 	ri.countItem(info.Size, info.DeleteMarker, success, attempt)
+}
+
+// startExpireBatch records that the expire batch with the given sequence number
+// is in progress. Batches must be started in object name order.
+func (ri *batchJobInfo) startExpireBatch(seq int, batch []expireObjInfo) {
+	if ri == nil || len(batch) == 0 {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	if ri.expiring == nil {
+		ri.expiring = make(map[int]string)
+	}
+	ri.expiring[seq] = batch[0].Name
+	ri.expiringLast = batch[len(batch)-1].Name
+}
+
+// finishExpireBatch records that all objects of an expire batch are handled.
+// It must not be called for a batch that was interrupted.
+func (ri *batchJobInfo) finishExpireBatch(seq int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	delete(ri.expiring, seq)
+	before := ri.expiringLast
+	for _, first := range ri.expiring {
+		before = min(before, first)
+	}
+	// A resumed job starts with objects that were handled already.
+	if before <= ri.ProtectedBefore {
+		return
+	}
+	ri.ProtectedBefore = before
+	for object := range ri.ProtectedSeen {
+		if object < before {
+			delete(ri.ProtectedSeen, object)
+		}
+	}
+}
+
+// trackProtectedObject counts an object version that an expire job kept because
+// of its retention or legal hold. Each version is counted once per job.
+func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, attempt int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	ri.Bucket = bucket
+	ri.Object = info.Name
+	ri.Attempts++
+	if attempt > 1 {
+		// The first attempt was counted as a failure.
+		ri.ObjectsFailed--
+		ri.BytesFailed -= info.Size
+	}
+	if info.Name < ri.ProtectedBefore || ri.ProtectedSeen[info.Name][info.VersionID] {
+		return
+	}
+	if ri.ProtectedSeen == nil {
+		ri.ProtectedSeen = make(map[string]map[string]bool)
+	}
+	if ri.ProtectedSeen[info.Name] == nil {
+		ri.ProtectedSeen[info.Name] = make(map[string]bool)
+	}
+	ri.ProtectedSeen[info.Name][info.VersionID] = true
+	ri.ObjectsProtected++
 }
 
 func (ri *batchJobInfo) trackCurrentBucketBatch(bucket string, batch []ObjectInfo) {
