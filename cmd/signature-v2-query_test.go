@@ -296,18 +296,23 @@ func sdkPresignV2(t *testing.T, method, target, body string, header http.Header,
 		"AWSAccessKeyId=" + url.QueryEscape(cred.AccessKey),
 		"Expires=" + expires,
 	}
-	var amz []string
+	var amz []string // sorted by name, not by whole line
+	signed := make(map[string]string)
 	for name, values := range header {
 		r.Header[name] = values
 		lower, value := strings.ToLower(name), strings.Join(values, ",")
 		if strings.HasPrefix(lower, "x-amz-") {
-			amz = append(amz, lower+":"+value+"\n")
+			amz = append(amz, lower)
+			signed[lower] = value
 		}
 		if strings.HasPrefix(lower, "x-amz-") || lower == "content-type" || lower == "content-md5" {
 			query = append(query, lower+"="+url.QueryEscape(value))
 		}
 	}
 	sort.Strings(amz)
+	for i, name := range amz {
+		amz[i] = name + ":" + signed[name] + "\n"
+	}
 	resource := r.URL.EscapedPath()
 	if r.URL.RawQuery != "" {
 		resource += "?" + strings.TrimSuffix(r.URL.RawQuery, "=")
