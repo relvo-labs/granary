@@ -72,6 +72,23 @@ Also:
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
 
+## Version IDs in s3:versionid conditions
+
+Since [issue #238](https://github.com/relvo-labs/granary/issues/238),
+`s3:versionid` is the standard form of the version ID that the operation uses:
+a lowercase UUID with hyphens, or `null`. Requests may still write the ID in
+other forms, such as uppercase, with braces or surrounding spaces, or the
+all-zero UUID for the `null` version. Earlier releases compared the text of the
+request, so these forms did not match a condition for the same version.
+Without a version ID, the value is still empty. Identity claims named
+`versionid` no longer replace it.
+
+When upgrading, check that policies use the standard form. A condition with
+another form, such as an uppercase ID, no longer matches any request, so a Deny
+with it has no effect. Copy the ID from a `ListObjectVersions`, `PutObject` or
+`HeadObject` response. `DeleteObject` and `GetObjectTagging` responses can
+repeat the form used in the request.
+
 ## Root access off requires strong root credentials
 
 Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the

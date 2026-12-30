@@ -468,12 +468,15 @@ func TestAPIVersionIDConditionReplicaWriteSpellings(t *testing.T) {
 			if effect == "Deny" {
 				statements += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"}`, bucket)
 			} else {
-				// PutObjectExtract authorizes the archive request itself first.
+				// Extract first authorizes the prefix it writes entries to.
 				statements += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/archive"}`, bucket)
 			}
 			setTaggingTestPolicy(t, bucket, user, statements)
 			for _, entry := range []string{"put", "extract"} {
 				key := "entry"
+				if entry == "extract" {
+					key = "archive/entry"
+				}
 				for _, id := range identities {
 					if id.presign && entry == "extract" {
 						continue
@@ -483,9 +486,6 @@ func TestAPIVersionIDConditionReplicaWriteSpellings(t *testing.T) {
 							if id.name != "user" && name != "upper" && name != "spaces" {
 								continue
 							}
-							if entry == "extract" && name == "tab-newline" {
-								continue // not a valid PAX record value
-							}
 							if _, err := obj.DeleteObject(t.Context(), bucket, key, ObjectOptions{VersionID: versionIDTestTarget}); err != nil && !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
 								t.Fatal(err)
 							}
@@ -493,7 +493,8 @@ func TestAPIVersionIDConditionReplicaWriteSpellings(t *testing.T) {
 							target, body := getPutObjectURL("", bucket, key), "replaced"
 							if entry == "extract" {
 								header.Set(xhttp.AmzSnowballExtract, "true")
-								target = getPutObjectURL("", bucket, "archive")
+								header.Set(xhttp.MinIOSnowballPrefix, "archive")
+								target = getPutObjectURL("", bucket, "archive.tar")
 								body = string(writeVersionArchive(t, map[string]string{"minio.versionId": spelling}))
 							} else {
 								target += "?" + url.Values{xhttp.VersionID: {spelling}}.Encode()

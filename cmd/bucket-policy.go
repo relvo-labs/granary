@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
 	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -285,6 +286,26 @@ func contentSHA256ConditionValues(r *http.Request) []string {
 	return nil
 }
 
+// versionIDConditionValue returns the s3:versionid value for a version ID that a
+// request selects: the ID of the version the operation uses, as the server
+// reports it. Operations trim the ID and accept every form uuid.Parse does, and
+// the storage layer keeps the null version under the nil UUID (issue #238). A
+// value that no operation accepts is returned unchanged.
+func versionIDConditionValue(versionID string) string {
+	vid := strings.TrimSpace(versionID)
+	if vid == "" || vid == nullVersionID {
+		return vid
+	}
+	id, err := uuid.Parse(vid)
+	if err != nil {
+		return versionID
+	}
+	if id == uuid.Nil {
+		return nullVersionID
+	}
+	return id.String()
+}
+
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	currTime := UTCNow()
 
@@ -355,7 +376,6 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		"principaltype":    {principalType},
 		"userid":           {username},
 		"username":         {username},
-		"versionid":        {vid},
 		"signatureversion": {signatureVersion},
 		"authType":         {authtype},
 	}
@@ -466,6 +486,9 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 			args["RequestObjectTagKeys"] = keys
 		}
 	}
+
+	// Set after the claims, which must not replace the selected version.
+	args["versionid"] = []string{versionIDConditionValue(vid)}
 
 	// PutObjectLegalHold applies XML rather than headers. Its parsed status
 	// must also win when metadata authorization rechecks the stored tags.
