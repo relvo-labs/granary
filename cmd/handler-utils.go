@@ -142,7 +142,12 @@ var userMetadataKeyPrefixes = []string{
 }
 
 // extractMetadataFromReq extracts metadata from HTTP header and HTTP queryString.
+// The query of a presigned V2 request isn't used: V2 doesn't sign metadata there,
+// so it can only repeat signed headers (see isPresignV2QuerySigned).
 func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[string]string, err error) {
+	if isRequestPresignedSignatureV2(r) {
+		return extractMetadata(ctx, textproto.MIMEHeader(r.Header))
+	}
 	return extractMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
 }
 

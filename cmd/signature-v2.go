@@ -215,7 +215,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		}
 	}
 
-	if !isPresignV2QuerySigned(r.Method, values.query, values.unescapedRest) {
+	if !isPresignV2QuerySigned(r.Method, values.query, values.unescapedRest, r.Header) {
 		return ErrSignatureDoesNotMatch
 	}
 
@@ -241,9 +241,9 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 //
 // V2 signs only the parameters in resourceList, so the signed value must be the
 // only one handlers see. Writes must not have unsigned parameters that become
-// object metadata, as extractMetadataFromReq reads them, or that select another
-// operation.
-func isPresignV2QuerySigned(method string, query url.Values, signedQuery string) bool {
+// object metadata or that select another operation. SDKs repeat signed headers
+// in the query, which is fine as extractMetadataFromReq uses the headers.
+func isPresignV2QuerySigned(method string, query url.Values, signedQuery string, header http.Header) bool {
 	signed := queryValuesV2(signedQuery)
 	for _, name := range resourceList {
 		values, received := query[name]
@@ -255,20 +255,39 @@ func isPresignV2QuerySigned(method string, query url.Values, signedQuery string)
 	if method == http.MethodGet || method == http.MethodHead {
 		return true
 	}
-	for name := range query {
-		// The verified expiry is itself read as the "Expires" metadata.
-		if name == xhttp.Expires {
+	copies := make(map[string]struct{})
+	for name, values := range query {
+		if name == xhttp.Expires { // verified by parsePreSignV2
 			continue
 		}
-		if isMetadataQueryName(name) || slices.Contains(unsignedWriteSubresourcesV2, name) {
+		if slices.Contains(unsignedWriteSubresourcesV2, name) {
 			return false
 		}
+		if !isMetadataQueryName(name) {
+			continue
+		}
+		canonical := http.CanonicalHeaderKey(name)
+		if _, repeated := copies[canonical]; repeated || !isSignedHeaderV2(canonical, values, header) {
+			return false
+		}
+		copies[canonical] = struct{}{}
 	}
 	return true
 }
 
-// isMetadataQueryName reports whether extractMetadataFromMime stores the query
-// parameter name as object metadata.
+// isSignedHeaderV2 reports whether values, a query parameter, is the exact value
+// of a received header that getStringToSignV2 covers. Both must have one value:
+// V2 signs only the first Content-Type and joins repeated x-amz-* headers.
+func isSignedHeaderV2(canonicalName string, values []string, header http.Header) bool {
+	if canonicalName != xhttp.ContentType && !strings.HasPrefix(canonicalName, "X-Amz-") {
+		return false
+	}
+	received := header[canonicalName]
+	return len(values) == 1 && len(received) == 1 && values[0] == received[0]
+}
+
+// isMetadataQueryName reports whether extractMetadataFromMime would store the
+// query parameter name as object metadata.
 func isMetadataQueryName(name string) bool {
 	return slices.ContainsFunc(userMetadataKeyPrefixes, func(prefix string) bool {
 		return stringsHasPrefixFold(name, prefix)
