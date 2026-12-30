@@ -35,8 +35,9 @@ const replicaWorkerTierName = "WARM"
 
 // replicaWorkerTier is an in-memory remote tier.
 type replicaWorkerTier struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+	mu        sync.Mutex
+	objects   map[string][]byte
+	beforeGet func() error // optional
 }
 
 func (f *replicaWorkerTier) Put(ctx context.Context, object string, r io.Reader, length int64) (remoteVersionID, error) {
@@ -55,6 +56,14 @@ func (f *replicaWorkerTier) PutWithMeta(_ context.Context, object string, r io.R
 }
 
 func (f *replicaWorkerTier) Get(_ context.Context, object string, _ remoteVersionID, opts WarmBackendGetOpts) (io.ReadCloser, error) {
+	f.mu.Lock()
+	hook := f.beforeGet
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	data, ok := f.objects[object]
@@ -230,10 +239,18 @@ func (w *replicaWorker) setMetadata(t *testing.T, bucket string, oi ObjectInfo, 
 // restore brings a transitioned version back temporarily, using the S3 API.
 func (w *replicaWorker) restore(t *testing.T, bucket string, oi ObjectInfo) {
 	t.Helper()
-	body := []byte(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Days>1</Days></RestoreRequest>`)
-	replicaLockOK(t, mpReplicaDo(t, w.router, http.MethodPost, getPutObjectURL("", bucket, oi.Name)+"?restore=&versionId="+oi.VersionID, body, nil, w.root))
-	for range 200 {
-		if after := w.info(t, bucket, oi); !after.RestoreOngoing && !after.RestoreExpires.IsZero() {
+	restoreRequest(t, w, bucket, oi, "&versionId="+oi.VersionID)
+	w.awaitRestore(t, bucket, oi)
+}
+
+func (w *replicaWorker) awaitRestore(t *testing.T, bucket string, oi ObjectInfo) {
+	t.Helper()
+	for range 2400 {
+		after := w.info(t, bucket, oi)
+		if _, ok := after.UserDefined[xhttp.AmzRestore]; !ok {
+			t.Fatal("restore failed")
+		}
+		if !after.RestoreOngoing {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
