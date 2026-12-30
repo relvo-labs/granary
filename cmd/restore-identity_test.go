@@ -698,13 +698,14 @@ func TestAPIReplicaCopyKeepsContentMetadata(t *testing.T) {
 							after := w.info(t, w.dst, oi)
 							w.assertContent(t, oi, []byte("original"))
 
-							if tc.want == invalid {
+							switch {
+							case tc.want == invalid:
 								if rec.Code != http.StatusBadRequest || mpReplicaErrorCode(t, rec) != "InvalidStorageClass" {
 									t.Errorf("HTTP %d: %s", rec.Code, rec.Body.String())
 								}
-							} else if tc.want == rewrite && locked {
+							case tc.want == rewrite && locked:
 								replicaRepairLocked(t, rec)
-							} else {
+							default:
 								replicaLockOK(t, rec)
 								got := after.UserDefined[xhttp.AmzStorageClass]
 								if class == storageclass.STANDARD {

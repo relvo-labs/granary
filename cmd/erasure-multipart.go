@@ -1415,13 +1415,14 @@ func (er erasureObjects) completeMultipartUpload(ctx context.Context, bucket str
 	}
 
 	// Save the consolidated actual size.
-	if restored != nil {
+	switch {
+	case restored != nil:
 		// Already part of the metadata of the restored version, if known.
-	} else if opts.ReplicationRequest {
+	case opts.ReplicationRequest:
 		if v := opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"]; v != "" {
 			fi.Metadata[ReservedMetadataPrefix+"actual-size"] = v
 		}
-	} else {
+	default:
 		fi.Metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(objectActualSize, 10)
 	}
 
