@@ -780,6 +780,28 @@ func TestAPIAuditIdentity(t *testing.T) {
 				}
 			})
 		}
+		// Replication headers aren't part of the policy. They neither replace the
+		// account nor authorize replication, which the signer itself could do.
+		replicator := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject")
+		for _, mode := range []string{"v2", "v4"} {
+			for name, query := range map[string]string{"plain": "", "version": "versionId=" + mustGetUUID()} {
+				t.Run(instance+"/post-policy-replication-"+mode+"/"+name, func(t *testing.T) {
+					object := "audit-replication-" + mode + "-" + name
+					r := identityTestPostPolicy(t, mode, bucket, object, replicator, replicator)
+					r.Header.Set(xhttp.MinIOSourceReplicationRequest, "true")
+					r.URL.RawQuery = query
+					e, code := entry(t, r)
+					if e.AccessKey != replicator.AccessKey {
+						t.Errorf("HTTP %d, audit names %q, want %q", code, e.AccessKey, replicator.AccessKey)
+					}
+					// Only authorized replication may choose the version.
+					stored := len(minioHeaderVersions(t, obj, bucket, object)) != 0
+					if allowed := query == ""; (code < http.StatusBadRequest) != allowed || stored != allowed {
+						t.Errorf("HTTP %d, stored %t, want allowed %t", code, stored, allowed)
+					}
+				})
+			}
+		}
 		for _, tc := range ambiguousV2Queries(weak.AccessKey, root.AccessKey) {
 			t.Run(instance+"/ambiguous/"+tc.name, func(t *testing.T) {
 				r := identityTestRequest(t, "presigned-v2", http.MethodGet, target, "", nil, weak)
@@ -817,6 +839,38 @@ func TestMetricsRequestIdentity(t *testing.T) {
 					t.Errorf("claims %v, owner %t, error %v", claims, owner, err)
 				}
 			})
+		}
+	}})
+}
+
+// Checking replication permissions of a POST policy upload keeps the verified
+// account, but doesn't use its permissions.
+func TestPostPolicyReplicationIdentity(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(_ ObjectLayer, instance, bucket string, _ http.Handler, root auth.Credentials, t *testing.T) {
+		bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(fmt.Sprintf(
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:ReplicateObject"],"Resource":["arn:aws:s3:::%s/public/*"]}]}`, bucket)), bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		minioHeaderVersioning(bucket, bp)
+		for name, cred := range map[string]auth.Credentials{"root": root, "user": newSSEReplTestUser(t, bucket, "s3:*")} {
+			for object, want := range map[string]bool{"private/object": false, "public/object": true} {
+				t.Run(instance+"/"+name+"/"+object, func(t *testing.T) {
+					r := identityTestPostPolicy(t, "v4", bucket, object, cred, cred)
+					r.Header.Set(xhttp.MinIOSourceReplicationRequest, "true")
+					r = identityTestParse(t, r)
+					r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
+					ctx := newContext(r, httptest.NewRecorder(), "PostPolicyBucket")
+					info := logger.GetReqInfo(ctx)
+					info.Cred, info.Owner = cred, name == "root"
+					if got := isAuthorizedReplicationRequest(ctx, r, bucket, object); got != want {
+						t.Errorf("replication authorized %t, want the anonymous result %t", got, want)
+					}
+					if info.Cred.AccessKey != cred.AccessKey || info.Owner != (name == "root") {
+						t.Errorf("identity is now %q, owner %t", info.Cred.AccessKey, info.Owner)
+					}
+				})
+			}
 		}
 	}})
 }

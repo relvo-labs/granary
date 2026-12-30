@@ -6,14 +6,19 @@
 package cmd
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/pkg/v3/policy"
@@ -272,6 +277,220 @@ func testAPIPresignedV2Query(obj ObjectLayer, instance, bucket string, router ht
 			if err != nil || oi.UserDefined["x-amz-meta-test"] != "value" {
 				t.Errorf("metadata %v, error %v", oi.UserDefined, err)
 			}
+		})
+	}
+}
+
+// sdkPresignV2 presigns the way the AWS SDKs do: Content-Type, Content-MD5 and
+// x-amz-* headers are signed, sent as headers and also copied to the query with
+// lower-case names. It shares no code with the server's verification. The query
+// of target may only have parameters that V2 signs.
+func sdkPresignV2(t *testing.T, method, target, body string, header http.Header, cred auth.Credentials) *http.Request {
+	t.Helper()
+	r, err := http.NewRequest(method, target, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := fmt.Sprint(time.Now().Add(10 * time.Minute).Unix())
+	query := []string{
+		"AWSAccessKeyId=" + url.QueryEscape(cred.AccessKey),
+		"Expires=" + expires,
+	}
+	var amz []string
+	for name, values := range header {
+		r.Header[name] = values
+		lower, value := strings.ToLower(name), strings.Join(values, ",")
+		if strings.HasPrefix(lower, "x-amz-") {
+			amz = append(amz, lower+":"+value+"\n")
+		}
+		if strings.HasPrefix(lower, "x-amz-") || lower == "content-type" || lower == "content-md5" {
+			query = append(query, lower+"="+url.QueryEscape(value))
+		}
+	}
+	sort.Strings(amz)
+	resource := r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		resource += "?" + strings.TrimSuffix(r.URL.RawQuery, "=")
+		query = append([]string{r.URL.RawQuery}, query...)
+	}
+	mac := hmac.New(sha1.New, []byte(cred.SecretKey))
+	fmt.Fprintf(mac, "%s\n%s\n%s\n%s\n%s%s", method, header.Get("Content-MD5"), header.Get("Content-Type"), expires, strings.Join(amz, ""), resource)
+	query = append(query, "Signature="+url.QueryEscape(base64.StdEncoding.EncodeToString(mac.Sum(nil))))
+	r.URL.RawQuery = strings.Join(query, "&")
+	return r
+}
+
+// Presigned V2 uploads may repeat signed headers in the query. The stored
+// metadata comes from the headers only.
+func TestAPIPresignedV2SignedHeaderQuery(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIPresignedV2SignedHeaderQuery})
+}
+
+func testAPIPresignedV2SignedHeaderQuery(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+	minioHeaderVersioning(bucket, nil)
+	if _, err := obj.PutObject(t.Context(), bucket, "source", mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, header http.Header, metadata map[string]string) {
+		t.Helper()
+		got := make(map[string]string)
+		for k, v := range metadata {
+			lower := strings.ToLower(k)
+			if previous, ok := got[lower]; ok && lower != "x-amz-storage-class" {
+				t.Errorf("%q is stored twice: %q and %q", k, previous, v)
+			}
+			got[lower] = v
+		}
+		if want := header.Get("Content-Type"); want != "" && got["content-type"] != want {
+			t.Errorf("content type %q, want %q", got["content-type"], want)
+		}
+		for name := range header {
+			if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-meta-") {
+				if value, ok := metadata[name]; !ok || value != header.Get(name) {
+					t.Errorf("%s: %q, want %q", name, value, header.Get(name))
+				}
+			}
+		}
+		for name := range got {
+			if name == "expires" || strings.HasPrefix(name, "x-amz-meta-") && header.Get(name) == "" {
+				t.Errorf("unexpected metadata %s", name)
+			}
+		}
+	}
+	headers := map[string]http.Header{
+		"none":          {},
+		"content-type":  {"Content-Type": {"image/png"}},
+		"metadata":      {"X-Amz-Meta-Owner": {"alice, bob"}},
+		"storage-class": {"X-Amz-Storage-Class": {"REDUCED_REDUNDANCY"}},
+		"tagging":       {"X-Amz-Tagging": {"project=blue&team=a%20b"}},
+		"acl":           {"X-Amz-Acl": {"private"}},
+		"all": {
+			"Content-Type": {"text/plain; charset=utf-8"}, "Content-Md5": {getMD5HashBase64([]byte("data"))},
+			"X-Amz-Meta-Owner": {"alice"}, "X-Amz-Meta-Other": {"1+1=2 %41"}, "X-Amz-Storage-Class": {"REDUCED_REDUNDANCY"},
+			"X-Amz-Tagging": {"project=blue"}, "X-Amz-Acl": {"private"},
+		},
+	}
+	for name, header := range headers {
+		class, objTags := header.Get(xhttp.AmzStorageClass), header.Get(xhttp.AmzObjectTagging)
+		t.Run(instance+"/put/"+name, func(t *testing.T) {
+			object := "put-" + name + "/object"
+			rec := minioHeaderDo(t, router, sdkPresignV2(t, http.MethodPut, getPutObjectURL("", bucket, object), "data", header, cred))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d %s", rec.Code, rec.Body)
+			}
+			oi, content := minioHeaderObject(t, obj, bucket, object, "")
+			check(t, header, oi.UserDefined)
+			if want := header.Get("Content-Type"); want != "" && oi.ContentType != want {
+				t.Errorf("content type %q, want %q", oi.ContentType, want)
+			}
+			if string(content) != "data" || oi.UserTags != objTags || class != "" && oi.StorageClass != class {
+				t.Errorf("stored %q with tags %q and class %q", content, oi.UserTags, oi.StorageClass)
+			}
+		})
+		t.Run(instance+"/copy/"+name, func(t *testing.T) {
+			object := "copy-" + name + "/object"
+			h := header.Clone()
+			h.Del("Content-MD5")
+			h.Set(xhttp.AmzCopySource, "/"+bucket+"/source")
+			h.Set(xhttp.AmzMetadataDirective, replaceDirective)
+			h.Set("X-Amz-Tagging-Directive", replaceDirective)
+			rec := minioHeaderDo(t, router, sdkPresignV2(t, http.MethodPut, getPutObjectURL("", bucket, object), "", h, cred))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d %s", rec.Code, rec.Body)
+			}
+			oi, _ := minioHeaderObject(t, obj, bucket, object, "")
+			check(t, header, oi.UserDefined)
+			if oi.UserTags != objTags || class != "" && oi.StorageClass != class {
+				t.Errorf("stored tags %q and class %q", oi.UserTags, oi.StorageClass)
+			}
+		})
+		t.Run(instance+"/multipart/"+name, func(t *testing.T) {
+			object := "multipart-" + name + "/object"
+			h := header.Clone()
+			h.Del("Content-MD5")
+			rec := minioHeaderDo(t, router, sdkPresignV2(t, http.MethodPost, getNewMultipartURL("", bucket, object), "", h, cred))
+			var upload sseReplTestInitResult
+			if err := xml.Unmarshal(rec.Body.Bytes(), &upload); err != nil || rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d %s", rec.Code, rec.Body)
+			}
+			mi, err := obj.GetMultipartInfo(t.Context(), bucket, object, upload.UploadID, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, header, mi.UserDefined)
+		})
+	}
+
+	owner := http.Header{"X-Amz-Meta-Owner": {"alice"}}
+	image := http.Header{"Content-Type": {"image/png"}}
+	query := func(old, updated string) func(*http.Request) {
+		return func(r *http.Request) {
+			if !strings.Contains(r.URL.RawQuery, old) {
+				t.Fatalf("no %q in the query", old)
+			}
+			r.URL.RawQuery = strings.Replace(r.URL.RawQuery, old, updated, 1)
+		}
+	}
+	extra := func(param string) func(*http.Request) {
+		return func(r *http.Request) { r.URL.RawQuery += "&" + param }
+	}
+	remove := func(name string) func(*http.Request) { return func(r *http.Request) { r.Header.Del(name) } }
+	repeat := func(name string) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Add(name, r.Header.Get(name)) }
+	}
+	type rejected struct {
+		header http.Header
+		change func(*http.Request)
+	}
+	cases := map[string]rejected{
+		"metadata-other-query":       {owner, query("x-amz-meta-owner=alice", "x-amz-meta-owner=mallory")},
+		"metadata-empty-query":       {owner, query("x-amz-meta-owner=alice", "x-amz-meta-owner=")},
+		"metadata-letter-case-value": {owner, query("x-amz-meta-owner=alice", "x-amz-meta-owner=Alice")},
+		"metadata-spaces":            {owner, query("x-amz-meta-owner=alice", "x-amz-meta-owner=alice%20")},
+		"metadata-other-header":      {owner, func(r *http.Request) { r.Header.Set("X-Amz-Meta-Owner", "mallory") }},
+		"metadata-no-header":         {owner, remove("X-Amz-Meta-Owner")},
+		"metadata-unrelated":         {owner, extra("x-amz-meta-other=alice")},
+		"metadata-repeated-query":    {owner, extra("x-amz-meta-owner=alice")},
+		"metadata-repeated-case":     {owner, extra("X-Amz-Meta-Owner=alice")},
+		"metadata-repeated-header":   {owner, repeat("X-Amz-Meta-Owner")},
+		"metadata-joined-headers":    {http.Header{"X-Amz-Meta-Owner": {"alice", "bob"}}, nil},
+		"metadata-first-of-headers":  {http.Header{"X-Amz-Meta-Owner": {"alice", "bob"}}, query("alice%2Cbob", "alice")},
+		"content-type-other-query":   {image, query("image%2Fpng", "text%2Fhtml")},
+		"content-type-other-header":  {image, func(r *http.Request) { r.Header.Set("Content-Type", "text/html") }},
+		"content-type-no-header":     {image, remove("Content-Type")},
+		"content-type-no-value":      {http.Header{}, extra("content-type=")},
+		"content-type-repeated":      {image, repeat("Content-Type")},
+		"content-type-second":        {image, func(r *http.Request) { r.Header.Add("Content-Type", "text/html") }},
+		"content-type-query-case":    {image, extra("Content-Type=image%2Fpng")},
+		"storage-class-no-header":    {http.Header{"X-Amz-Storage-Class": {"REDUCED_REDUNDANCY"}}, remove("X-Amz-Storage-Class")},
+		"tagging-other-query":        {http.Header{"X-Amz-Tagging": {"a=1"}}, query("a%3D1", "a%3D2")},
+	}
+	// V2 doesn't sign these headers, so equal values prove nothing.
+	for _, name := range []string{"Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires", "X-Minio-Meta-Owner"} {
+		cases["unsigned-"+strings.ToLower(name)] = rejected{http.Header{name: {"value"}}, extra(strings.ToLower(name) + "=value")}
+	}
+	for name, tc := range cases {
+		t.Run(instance+"/rejected/"+name, func(t *testing.T) {
+			object := "rejected-" + name + "/object"
+			do := func(method, target, body string) *httptest.ResponseRecorder {
+				r := sdkPresignV2(t, method, target, body, tc.header.Clone(), cred)
+				if tc.change != nil {
+					tc.change(r)
+				}
+				return minioHeaderDo(t, router, r)
+			}
+			for operation, rec := range map[string]*httptest.ResponseRecorder{
+				"put":       do(http.MethodPut, getPutObjectURL("", bucket, object), "data"),
+				"multipart": do(http.MethodPost, getNewMultipartURL("", bucket, object), ""),
+			} {
+				if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+					t.Errorf("%s: HTTP %d %s", operation, rec.Code, rec.Body)
+				}
+			}
+			if got := minioHeaderVersions(t, obj, bucket, object); len(got) != 0 {
+				t.Errorf("rejected request stored %v", got)
+			}
+			mpReplicaAssertNoUpload(t, obj, bucket, object)
 		})
 	}
 }
