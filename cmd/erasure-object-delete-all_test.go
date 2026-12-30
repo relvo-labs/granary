@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -27,6 +28,7 @@ import (
 	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
+	"github.com/relvo-labs/granary/internal/config/storageclass"
 )
 
 const (
@@ -71,6 +73,19 @@ func newDelAllFixture(t *testing.T, drives ...int) *delAllFixture {
 		dirs = append(dirs, d...)
 		pools = append(pools, mustGetPoolEndpoints(i, d...)...)
 	}
+	// Don't depend on the parity that other tests have set.
+	sc, err := storageclass.LookupConfig(nil, drives[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevSC := globalStorageClass
+	t.Cleanup(func() {
+		storageclass.ConfigLock.Lock()
+		defer storageclass.ConfigLock.Unlock()
+		globalStorageClass = prevSC
+	})
+	globalStorageClass.Update(sc)
+
 	prev := newObjectLayerFn()
 	obj, _, err := initObjectLayer(t.Context(), pools)
 	if err != nil {
@@ -248,6 +263,18 @@ func (f *delAllFixture) deleteAll(t *testing.T, name string) {
 	}
 }
 
+// requireNoTemporaryMetadata verifies that deletes didn't leave the metadata
+// they moved away.
+func (f *delAllFixture) requireNoTemporaryMetadata(t *testing.T) {
+	t.Helper()
+	for _, dir := range f.dirs {
+		left, err := filepath.Glob(filepath.Join(dir, minioMetaTmpBucket, "*", "xl.*"))
+		if err != nil || len(left) > 0 {
+			t.Errorf("metadata left behind: %v, err %v", left, err)
+		}
+	}
+}
+
 func (f *delAllFixture) putMultipart(t *testing.T, name string) {
 	t.Helper()
 	ctx := t.Context()
@@ -355,6 +382,7 @@ func TestDeleteAllVersionsKeepsNestedObjects(t *testing.T) {
 					t.Error(err)
 				}
 			})
+			f.requireNoTemporaryMetadata(t)
 		})
 	}
 }
@@ -623,8 +651,9 @@ func TestDeleteAllVersionsDriveFailures(t *testing.T) {
 		f.setDisks(disks)
 		healed(t, f, before, versions)
 	})
-	t.Run("interrupted on every drive", func(t *testing.T) {
+	t.Run("metadata delete fails on every drive", func(t *testing.T) {
 		f, disks, before, _ := setup(t)
+		all := f.tree(t)
 		faulty := slices.Clone(disks)
 		for i := range faulty {
 			faulty[i] = &delAllFaultyDisk{StorageAPI: disks[i]}
@@ -633,20 +662,21 @@ func TestDeleteAllVersionsDriveFailures(t *testing.T) {
 		if _, err := f.obj.DeleteObject(t.Context(), delAllBucket, delAllObject, delAllOpts); err == nil {
 			t.Error("expected an error")
 		}
+		requireSameTree(t, all, f.tree(t))
 		f.setDisks(disks)
 		f.deleteAll(t, delAllObject)
 		healed(t, f, before, nil)
 	})
 }
 
-// delAllFaultyDisk fails to remove xl.meta files.
+// delAllFaultyDisk can't move xl.meta files away.
 type delAllFaultyDisk struct{ StorageAPI }
 
-func (d *delAllFaultyDisk) Delete(ctx context.Context, volume, path string, opts DeleteOptions) error {
-	if path == delAllObject || HasSuffix(path, xlStorageFormatFile) {
+func (d *delAllFaultyDisk) RenameFile(ctx context.Context, srcVolume, srcPath, dstVolume, dstPath string) error {
+	if srcVolume == delAllBucket && HasSuffix(srcPath, xlStorageFormatFile) {
 		return errFileAccessDenied
 	}
-	return d.StorageAPI.Delete(ctx, volume, path, opts)
+	return d.StorageAPI.RenameFile(ctx, srcVolume, srcPath, dstVolume, dstPath)
 }
 
 // TestDeleteAllVersionsInconsistentDrives verifies that nothing of the object
@@ -832,6 +862,15 @@ func TestDecommissionKeepsNestedObjects(t *testing.T) {
 		}
 		if run == maxRuns {
 			t.Fatal("decommission doesn't complete")
+		}
+		// The metadata of the bucket is in a random pool. Removing the last
+		// file from .minio.sys/buckets removes that directory as well, and a
+		// decommission can't be started without it. Starting the server
+		// creates it again.
+		for _, d := range f.z.serverPools[0].sets[0].getDisks() {
+			if err := d.MakeVol(t.Context(), dataUsageBucket); err != nil && !errors.Is(err, errVolumeExists) {
+				t.Fatal(err)
+			}
 		}
 	}
 	f.requireMoved(t)
@@ -1171,10 +1210,15 @@ func (f *delAllFixture) putLegacyAt(t *testing.T, name, metaFile string) {
 
 // TestDeleteAllVersionsKeepsLegacyNestedObject deletes an object whose data is
 // in a/legacy, where the object a/legacy has its parts too, being in the old
-// format itself. Its metadata may have been renamed to xl.meta already.
+// format itself. Its metadata may have been renamed to xl.meta already, or be
+// corrupted, so that nobody knows whose parts these are.
 func TestDeleteAllVersionsKeepsLegacyNestedObject(t *testing.T) {
-	for _, metaFile := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
-		t.Run(metaFile, func(t *testing.T) {
+	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile, "corrupted"} {
+		t.Run(name, func(t *testing.T) {
+			metaFile := name
+			if name == "corrupted" {
+				metaFile = xlStorageFormatFile
+			}
 			f := newDelAllFixture(t, 4)
 			f.setLegacyFormat()
 			f.putLegacy(t, delAllObject)
@@ -1206,9 +1250,16 @@ func TestDeleteAllVersionsKeepsLegacyNestedObject(t *testing.T) {
 			const nested = delAllObject + "/" + legacyDataDir
 			f.putLegacyAt(t, nested, metaFile)
 			f.requireReadable(t, nested, map[string]int{"": delAllLarge})
+			if name == "corrupted" {
+				for _, dir := range f.dirs {
+					derivedMustWrite(t, filepath.Join(dir, delAllBucket, nested, metaFile), []byte("garbage"))
+				}
+			}
 			f.deleteAll(t, delAllObject)
 			f.requireGone(t, delAllObject)
-			f.requireReadable(t, nested, map[string]int{"": delAllLarge})
+			if name != "corrupted" {
+				f.requireReadable(t, nested, map[string]int{"": delAllLarge})
+			}
 			for _, dir := range f.dirs {
 				if _, err := os.Stat(filepath.Join(dir, delAllBucket, nested, "part.1")); err != nil {
 					t.Error(err)
