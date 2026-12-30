@@ -22,12 +22,34 @@ an authorization decision and is not listed in `SignedHeaders`:
 even with an empty value. Presigned V2 URLs can't cover these headers, so
 requests using one together with any of them are always rejected.
 
+`x-minio-extract` follows the same rules on uploads (PUT and POST), where it
+also stores an index of the archive. Reads (GET, HEAD and listings) accept it
+unsigned, for example next to a presigned URL.
+
 minio-go, and therefore replication and the built-in options of `mc`, signs
 these headers. Clients that build their own requests must sign them too. The
 `mc --custom-header` option adds headers after signing, so it can't be used to
-send them. Headers that only affect reads, such as `x-minio-extract`, may stay
-unsigned. Requests with a V2 Authorization header and anonymous requests are
-unchanged.
+send them, including `x-minio-extract` on uploads. Requests with a V2
+Authorization header and anonymous requests are unchanged.
+
+## Presigned V2 query parameters
+
+Since [issue #248](https://github.com/relvo-labs/granary/issues/248),
+presigned V2 URLs are rejected with HTTP 403 (`SignatureDoesNotMatch`) if their
+query contains something the signature doesn't cover:
+
+- On requests other than GET and HEAD, parameters stored as object metadata:
+  `x-amz-meta-*`, `x-minio-meta-*`, `x-amz-storage-class`, `x-amz-tagging`,
+  `x-amz-replication-status`, `content-type`, `cache-control`,
+  `content-language`, `content-encoding`, `content-disposition` and a second
+  `expires`, in any letter case. Also the `object-lock`, `replication`,
+  `replication-reset` and `restore` subresources, which V2 doesn't sign.
+- On all requests, a parameter V2 does sign, such as `versionId`, that is
+  repeated or encoded so that the signed value isn't the one used.
+
+Send metadata as `x-amz-*` headers when signing, or use SigV4, which signs the
+whole query. Other parameters, SigV4, V2 Authorization headers and anonymous
+requests are unchanged.
 
 ## Proxied DeleteObjectTagging
 

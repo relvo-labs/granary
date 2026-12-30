@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +68,15 @@ var resourceList = []string{
 	"versioning",
 	"versions",
 	"website",
+}
+
+// Subresources that select another write operation but are missing from
+// resourceList, so that a V2 signature doesn't cover them.
+var unsignedWriteSubresourcesV2 = []string{
+	"object-lock",
+	"replication",
+	"replication-reset",
+	"restore",
 }
 
 // Signature and API related constants.
@@ -175,9 +185,17 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	// The V2 string to sign covers no x-minio-* header, so the signer can't have
 	// approved one that changes the operation (#244).
 	for header := range r.Header {
-		if isMustSignMinIOHeader(header) {
+		if isMustSignMinIOHeader(r.Method, header) {
 			return ErrUnsignedHeaders
 		}
+	}
+
+	query, err := url.ParseQuery(encodedQuery)
+	if err != nil {
+		return ErrInvalidQueryParams
+	}
+	if !isPresignV2QuerySigned(r.Method, query, strings.Join(filteredQueries, "&"), expires) {
+		return ErrSignatureDoesNotMatch
 	}
 
 	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
@@ -193,6 +211,49 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	r.Form.Del(xhttp.Expires)
 
 	return ErrNone
+}
+
+// isPresignV2QuerySigned reports whether a presigned V2 signature covers what
+// handlers read from query (#248). signedQuery is the query the signature is
+// calculated from, expires the verified expiry.
+//
+// V2 signs only the parameters in resourceList, and of a repeated one only the
+// last value, while handlers use the first. It also unescapes the query before
+// splitting it. So the signed value must be the only one handlers see. Writes
+// must not have unsigned parameters that become object metadata, as
+// extractMetadataFromReq reads them, or that select another operation.
+func isPresignV2QuerySigned(method string, query url.Values, signedQuery, expires string) bool {
+	signed := queryValuesV2(signedQuery)
+	for _, name := range resourceList {
+		values, received := query[name]
+		value, ok := signed[name]
+		if received != ok || received && (len(values) != 1 || values[0] != value) {
+			return false
+		}
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		return true
+	}
+	for name, values := range query {
+		// The expiry is itself read as the "Expires" metadata.
+		if name == xhttp.Expires && len(values) == 1 && values[0] == expires {
+			continue
+		}
+		if isMetadataQueryName(name) || slices.Contains(unsignedWriteSubresourcesV2, name) {
+			return false
+		}
+	}
+	return true
+}
+
+// isMetadataQueryName reports whether extractMetadataFromMime stores the query
+// parameter name as object metadata.
+func isMetadataQueryName(name string) bool {
+	return slices.ContainsFunc(userMetadataKeyPrefixes, func(prefix string) bool {
+		return stringsHasPrefixFold(name, prefix)
+	}) || slices.ContainsFunc(supportedHeaders, func(header string) bool {
+		return http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(header)
+	})
 }
 
 func getReqAccessKeyV2(r *http.Request) (auth.Credentials, bool, APIErrorCode) {
@@ -350,20 +411,20 @@ func canonicalizedAmzHeadersV2(headers http.Header) string {
 	return strings.Join(canonicalHeaders, "\n")
 }
 
-// Return canonical resource string.
-func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
-	queries := strings.Split(encodedQuery, "&")
+// queryValuesV2 returns the query parameters as the V2 signature sees them. The
+// last value of a repeated parameter wins.
+func queryValuesV2(query string) map[string]string {
 	keyval := make(map[string]string)
-	for _, query := range queries {
-		key := query
-		val := ""
-		index := strings.Index(query, "=")
-		if index != -1 {
-			key = query[:index]
-			val = query[index+1:]
-		}
+	for param := range strings.SplitSeq(query, "&") {
+		key, val, _ := strings.Cut(param, "=")
 		keyval[key] = val
 	}
+	return keyval
+}
+
+// Return canonical resource string.
+func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
+	keyval := queryValuesV2(encodedQuery)
 
 	var canonicalQueries []string
 	for _, key := range resourceList {
