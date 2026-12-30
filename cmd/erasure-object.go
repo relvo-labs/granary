@@ -1837,6 +1837,10 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 // calls opts.EvalRetentionBypassFn for it. The object must be locked by the
 // caller. It returns whether there is anything to delete.
 //
+// It is called for the copy of every drive, because reading the version picks
+// one of them and that drive may have missed an update of the retention or
+// legal hold. The first error counts, so one protected copy is enough.
+//
 // The version must not be deleted if there is an error, which includes a state
 // that cannot be determined reliably. Unlike getObjectInfo this never removes
 // or heals dangling versions, and tells them apart from missing ones.
@@ -1860,29 +1864,37 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		return false, nil
 	}
 
-	fi, err := func() (FileInfo, error) {
+	if err := func() error {
 		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
 		if err != nil {
-			return FileInfo{}, err
+			return err
 		}
 		if err := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum); err != nil {
-			return FileInfo{}, err
+			return err
 		}
 		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
-		return pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
-	}()
-	if err != nil {
+		_, err = pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+		return err
+	}(); err != nil {
 		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
 			err = errErasureReadQuorum // some drives have it
 		}
 		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
 	}
 
-	var gerr error
-	if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
-		gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
+	for i, fi := range metaArr {
+		if errs[i] != nil {
+			continue
+		}
+		var gerr error
+		if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
+			gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
+		}
+		if err := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr); err != nil {
+			return true, err
+		}
 	}
-	return true, opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
+	return true, nil
 }
 
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {

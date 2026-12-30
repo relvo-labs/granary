@@ -124,6 +124,12 @@ buckets with Object Lock enabled:
 - Scheduled jobs can leave protected versions behind, also more than
   `retainVersions`. They are not retried once the job has ended; a job started
   after the protection has ended expires them.
+- A version is kept as long as the copy on any drive that can be read shows
+  protection. After a legal hold or governance retention has been removed, the
+  version can therefore be kept longer if a drive missed that change, until its
+  copy is repaired. Healing does not yet replace a copy that differs only in its
+  lock settings ([issue #246](https://github.com/relvo-labs/granary/issues/246));
+  remove the protection again while all drives are online to update it.
 - When a delete marker or a newer unprotected version is expired, a remaining
   protected version becomes the current version and is visible to `GET` and
   listings again.
