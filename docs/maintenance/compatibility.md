@@ -111,3 +111,40 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Object force-delete requires s3:ForceDeleteBucket
+
+Since [issue #199](https://github.com/relvo-labs/granary/issues/199), a
+`DELETE` of an object with `x-minio-force-delete: true` (for example
+`mc rm --purge --force`) requires `s3:ForceDeleteBucket` on the bucket in
+addition to `s3:DeleteObject` on the requested name, and is otherwise rejected
+with `AccessDenied`. The request permanently removes every object and version
+under the name, but earlier releases checked only `s3:DeleteObject` on the name
+itself. Identities with `s3:*` on the bucket, and deletes without the header or
+with a false value, are not affected.
+
+Before upgrading, add the permission to restricted identities that use
+force-delete:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ForceDeleteBucket",
+      "Resource": "arn:aws:s3:::BUCKET"
+    }
+  ]
+}
+```
+
+`s3:ForceDeleteBucket` applies to the whole bucket and can't be limited to a
+prefix. Together with `s3:DeleteBucket` it also allows force-deleting the
+bucket with all its contents. A `Deny` on individual names below the requested
+one is still not evaluated.
