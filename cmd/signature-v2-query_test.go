@@ -170,7 +170,7 @@ func testAPIPresignedV2Query(obj ObjectLayer, instance, bucket string, router ht
 	put(t, "source", "source")
 	for name, rewrite := range unsignedV2WriteQueries {
 		t.Run(instance+"/write/"+name, func(t *testing.T) {
-			target := "write-" + name
+			target := "write-" + name + "/object" // no name is a prefix of another
 			minioHeaderRejected(t, do(t, http.MethodPut, getPutObjectURL("", bucket, target), "data", nil, rewrite), ErrSignatureDoesNotMatch)
 			copyHeader := http.Header{xhttp.AmzCopySource: {"/" + bucket + "/source"}, "X-Amz-Metadata-Directive": {"REPLACE"}}
 			minioHeaderRejected(t, do(t, http.MethodPut, getPutObjectURL("", bucket, target), "", copyHeader, rewrite), ErrSignatureDoesNotMatch)
