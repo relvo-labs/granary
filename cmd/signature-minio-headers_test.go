@@ -54,7 +54,7 @@ func mustSignTestHeaders() []string {
 	return headers
 }
 
-// readOnlyTestHeaders only select how a read is presented and stay usable
+// readOnlyTestHeaders only select how a read is presented. Reads accept them
 // without a signature, for example next to a presigned URL.
 var readOnlyTestHeaders = []string{xMinIOExtract, xhttp.MinIOCheckDMReplicationReady}
 
@@ -137,6 +137,51 @@ func TestSigV4UnsignedMinIOHeaders(t *testing.T) {
 	}
 }
 
+// Uploads with x-minio-extract also store an index, so only reads may leave the
+// header unsigned.
+func TestSigV4UnsignedExtractHeader(t *testing.T) {
+	minioHeadersTestConfig(t)
+	for name, mode := range minioHeaderV4Modes() {
+		for method, want := range map[string]APIErrorCode{
+			http.MethodPut:  ErrUnsignedHeaders,
+			http.MethodPost: ErrUnsignedHeaders,
+			http.MethodGet:  ErrNone,
+			http.MethodHead: ErrNone,
+		} {
+			for key, values := range map[string][]string{
+				"X-Minio-Extract": {"true"},
+				"x-minio-extract": {""},
+				"X-MINIO-EXTRACT": {"false", "true"},
+				"x-Minio-extract": nil,
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s", name, method, key), func(t *testing.T) {
+					r, err := http.NewRequest(method, "http://localhost/bucket/object.zip", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					signSelectedV4(t, r, mode.presigned, mode.payload, http.Header{})
+					r.Header[key] = values
+					if got := mode.verify(r); got != want {
+						t.Errorf("unsigned: got %s, want %s", niceError(got), niceError(want))
+					}
+				})
+			}
+			t.Run(fmt.Sprintf("%s/%s/signed", name, method), func(t *testing.T) {
+				r, err := http.NewRequest(method, "http://localhost/bucket/object.zip", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				signSelectedV4(t, r, mode.presigned, mode.payload, http.Header{"X-Minio-Extract": {"true"}})
+				for range 2 {
+					if got := mode.verify(r); got != ErrNone {
+						t.Errorf("signed: %s", niceError(got))
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestSigV4SignedMinIOHeaders(t *testing.T) {
 	minioHeadersTestConfig(t)
 	for name, mode := range minioHeaderV4Modes() {
@@ -179,8 +224,8 @@ func TestSigV4SignedMinIOHeaders(t *testing.T) {
 
 func TestSigV2MinIOHeaders(t *testing.T) {
 	minioHeadersTestConfig(t)
-	newRequest := func(t *testing.T, presigned bool) *http.Request {
-		r, err := newTestRequest(http.MethodPut, "http://localhost/bucket/object", 0, nil)
+	newRequest := func(t *testing.T, method string, presigned bool) *http.Request {
+		r, err := newTestRequest(method, "http://localhost/bucket/object", 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +257,7 @@ func TestSigV2MinIOHeaders(t *testing.T) {
 			strings.ToUpper(header[:9]) + strings.ToLower(header[9:]): nil,
 		} {
 			t.Run(fmt.Sprintf("presigned/%s/%d", key, len(values)), func(t *testing.T) {
-				r := newRequest(t, true)
+				r := newRequest(t, http.MethodPut, true)
 				r.Header[key] = values
 				if got := verify(t, r); got != ErrUnsignedHeaders {
 					t.Errorf("got %s, want %s", niceError(got), niceError(ErrUnsignedHeaders))
@@ -222,16 +267,25 @@ func TestSigV2MinIOHeaders(t *testing.T) {
 		// Known limitation: the V2 Authorization header can't cover x-minio-*
 		// headers either, but its sender holds the credentials.
 		t.Run("header/"+header, func(t *testing.T) {
-			r := newRequest(t, false)
+			r := newRequest(t, http.MethodPut, false)
 			r.Header.Set(header, "true")
 			if got := verify(t, r); got != ErrNone {
 				t.Errorf("V2 Authorization request: %s", niceError(got))
 			}
 		})
 	}
+	for _, method := range []string{http.MethodPut, http.MethodPost} {
+		t.Run("presigned/extract/"+method, func(t *testing.T) {
+			r := newRequest(t, method, true)
+			r.Header["x-Minio-EXTRACT"] = []string{""}
+			if got := verify(t, r); got != ErrUnsignedHeaders {
+				t.Errorf("got %s, want %s", niceError(got), niceError(ErrUnsignedHeaders))
+			}
+		})
+	}
 	for _, header := range append([]string{"User-Agent"}, readOnlyTestHeaders...) {
 		t.Run("presigned/allowed/"+header, func(t *testing.T) {
-			r := newRequest(t, true)
+			r := newRequest(t, http.MethodGet, true)
 			r.Header.Set(header, "true")
 			for range 2 {
 				if got := verify(t, r); got != ErrNone {
@@ -382,8 +436,43 @@ func testAPIUnsignedMinIOHeaders(obj ObjectLayer, instance, bucket string, route
 			if got := minioHeaderVersions(t, obj, other, ""); !slices.Equal(got, want) {
 				t.Errorf("rejected bucket delete left %v, want %v", got, want)
 			}
-			r = minioHeaderRequest(t, mode, http.MethodPut, getMakeBucketURL("", other), nil, cred)
-			minioHeaderRejected(t, minioHeaderDo(t, router, r, "x-minio-force-create: true"), ErrUnsignedHeaders)
+		})
+
+		t.Run(instance+"/force-create/"+mode, func(t *testing.T) {
+			existing, missing := getRandomBucketName(), getRandomBucketName()
+			if err := obj.MakeBucket(t.Context(), existing, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{existing, missing} {
+				r := minioHeaderRequest(t, mode, http.MethodPut, getMakeBucketURL("", name), nil, cred)
+				minioHeaderRejected(t, minioHeaderDo(t, router, r, "x-minio-force-create: true"), ErrUnsignedHeaders)
+			}
+			if _, err := obj.GetBucketInfo(t.Context(), missing, BucketOptions{}); !isErrBucketNotFound(err) {
+				t.Errorf("rejected request created the bucket: %v", err)
+			}
+		})
+
+		t.Run(instance+"/extract/"+mode, func(t *testing.T) {
+			archive := zipListTestArchive(t)
+			object := "extract-" + mode + ".zip"
+			r := minioHeaderRequest(t, mode, http.MethodPut, getPutObjectURL("", bucket, object), archive, cred)
+			minioHeaderRejected(t, minioHeaderDo(t, router, r, "x-minio-extract: true"), ErrUnsignedHeaders)
+
+			uploadID := mpReplicaInit(t, router, bucket, object, "", nil, cred)
+			part := mpReplicaPart(t, router, bucket, object, uploadID, archive, nil, cred)
+			body := []byte(fmt.Sprintf("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>",
+				strings.Trim(strings.Join(part.Header()[xhttp.ETag], ""), `"`)))
+			r = minioHeaderRequest(t, mode, http.MethodPost, getCompleteMultipartUploadURL("", bucket, object, uploadID), body, cred)
+			minioHeaderRejected(t, minioHeaderDo(t, router, r, "X-Minio-Extract: true"), ErrUnsignedHeaders)
+			if got := minioHeaderVersions(t, obj, bucket, object); len(got) != 0 {
+				t.Fatalf("rejected uploads stored %v", got)
+			}
+
+			// The upload is intact and a signed header still stores the index.
+			mpReplicaComplete(t, router, bucket, object, uploadID, part, http.Header{"X-Minio-Extract": {"true"}}, cred)
+			if _, _, ok := zipListTestStoredIndex(t, obj, bucket, object); !ok {
+				t.Error("signed x-minio-extract stored no index")
+			}
 		})
 
 		for _, line := range []string{
@@ -483,6 +572,37 @@ func testAPIMinIOHeadersCompatibility(obj ObjectLayer, instance, bucket string, 
 		})
 	}
 
+	for _, mode := range []string{"signed-v4", "presigned-v4"} {
+		t.Run(instance+"/force-create/"+mode, func(t *testing.T) {
+			name := getRandomBucketName()
+			for _, step := range []struct {
+				force bool
+				want  int
+			}{
+				{true, http.StatusOK},        // creates the bucket
+				{false, http.StatusConflict}, // it exists
+				{true, http.StatusOK},        // forced
+			} {
+				r, err := http.NewRequest(http.MethodPut, "http://127.0.0.1:9000"+getMakeBucketURL("", name), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if step.force {
+					r.Header.Set(xhttp.MinIOForceCreate, "true")
+				}
+				if mode == "signed-v4" {
+					r.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+					r = signer.SignV4(*r, cred.AccessKey, cred.SecretKey, "", globalSite.Region())
+				} else {
+					r = signer.PreSignV4(*r, cred.AccessKey, cred.SecretKey, "", globalSite.Region(), 600)
+				}
+				if rec := minioHeaderDo(t, router, r); rec.Code != step.want {
+					t.Fatalf("force %t: HTTP %d %s, want %d", step.force, rec.Code, rec.Body, step.want)
+				}
+			}
+		})
+	}
+
 	for _, mode := range []string{"signed-v4", "presigned-v4", "signed-v2", "presigned-v2"} {
 		t.Run(instance+"/ordinary/"+mode, func(t *testing.T) {
 			object := "ordinary-" + mode
@@ -514,6 +634,15 @@ func testAPIMinIOHeadersCompatibility(obj ObjectLayer, instance, bucket string, 
 			rec := minioHeaderDo(t, router, r, "x-minio-extract: true")
 			if rec.Code != http.StatusOK || rec.Body.String() != zipListTestContent {
 				t.Errorf("%s: HTTP %d %q", mode, rec.Code, rec.Body)
+			}
+			r = minioHeaderRequest(t, mode, http.MethodHead, getGetObjectURL("", bucket, "archive.zip/"+zipListTestMember), nil, cred)
+			if rec = minioHeaderDo(t, router, r, "x-minio-extract: true"); rec.Code != http.StatusOK {
+				t.Errorf("%s HEAD: HTTP %d", mode, rec.Code)
+			}
+			r = minioHeaderRequest(t, mode, http.MethodGet, zipListTestURL(bucket, url.Values{"prefix": {"archive.zip/"}}), nil, cred)
+			rec = minioHeaderDo(t, router, r, "x-minio-extract: true")
+			if rec.Code != http.StatusOK || !slices.Contains(zipListTestKeys(t, rec), "archive.zip/"+zipListTestMember) {
+				t.Errorf("%s listing: HTTP %d %s", mode, rec.Code, rec.Body)
 			}
 		}
 	})
