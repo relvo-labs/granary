@@ -75,13 +75,21 @@ Also:
 ## Version IDs in s3:versionid conditions
 
 Since [issue #238](https://github.com/relvo-labs/granary/issues/238),
-`s3:versionid` is the standard form of the version ID that the operation uses:
-a lowercase UUID with hyphens, or `null`. Requests may still write the ID in
-other forms, such as uppercase, with braces or surrounding spaces, or the
-all-zero UUID for the `null` version. Earlier releases compared the text of the
-request, so these forms did not match a condition for the same version.
-Without a version ID, the value is still empty. Identity claims named
-`versionid` no longer replace it.
+`s3:versionid` treats all forms of a version ID alike. Its value is the standard
+form of the ID that the request selects: a lowercase UUID with hyphens, or
+`null`. Requests may still write the ID in other forms, such as uppercase, with
+braces or surrounding spaces, or the all-zero UUID for the `null` version.
+Earlier releases compared the text of the request, so these forms did not match
+a condition for the same version. Identity claims named `versionid` no longer
+replace the value.
+
+Without a version ID, the value is still empty, with one exception that already
+existed: listing the members of a ZIP archive checks `s3:GetObject` with the
+version of the archive that the server reads.
+
+In a few cases, a request with replication permission can write a version other
+than the one in the condition value. Earlier releases do the same; see
+[issue #237](https://github.com/relvo-labs/granary/issues/237).
 
 When upgrading, check that policies use the standard form. With another form,
 such as an uppercase ID, `StringEquals` no longer matches any request, so a Deny
