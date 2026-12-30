@@ -1262,3 +1262,122 @@ func TestBatchExpireDeleteMarkerFailure(t *testing.T) {
 		f.assertLeft(t, marker)
 	})
 }
+
+// drives returns the drives of the only erasure set, in the order they are read.
+func (f *batchExpireFixture) drives() []StorageAPI {
+	return f.obj.(*erasureServerPools).serverPools[0].erasureDisks[0]
+}
+
+// protectWithout sets lock metadata like a client while one drive is offline.
+func (f *batchExpireFixture) protectWithout(t *testing.T, drive int, oi ObjectInfo, meta map[string]string) {
+	t.Helper()
+	drives := f.drives()
+	offline := drives[drive]
+	drives[drive] = nil
+	defer func() { drives[drive] = offline }()
+	oi.ModTime = time.Time{} // not changed by clients
+	f.protect(t, oi, meta, false)
+}
+
+// forEachStaleDrive runs fn with each drive as the one that misses an update,
+// at its own position and as the first one, whose copy is used by other reads.
+func forEachStaleDrive(t *testing.T, fn func(t *testing.T, f *batchExpireFixture, drive int)) {
+	for drive := range 4 {
+		for _, first := range []bool{false, true} {
+			if drive == 0 && first {
+				continue // already the first one
+			}
+			t.Run(fmt.Sprintf("drive %d first %v", drive, first), func(t *testing.T) {
+				f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+				if first {
+					drives := f.drives()
+					drives[0], drives[drive] = drives[drive], drives[0]
+					fn(t, f, 0)
+					return
+				}
+				fn(t, f, drive)
+			})
+		}
+	}
+}
+
+// assertLockMeta fails unless a normal read of the version, which uses the copy
+// of the first drive, returns the given lock metadata.
+func (f *batchExpireFixture) assertLockMeta(t *testing.T, oi ObjectInfo, want map[string]string) {
+	t.Helper()
+	got, err := f.obj.GetObjectInfo(t.Context(), batchExpireTestBucket, oi.Name, ObjectOptions{VersionID: oi.VersionID, Versioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, protection := range batchExpireProtections {
+		for k := range protection.meta {
+			if got.UserDefined[k] != want[k] {
+				t.Fatalf("expected %s to be read as %q, got %q", k, want[k], got.UserDefined[k])
+			}
+		}
+	}
+}
+
+// TestBatchExpireProtectionMissedByDrive verifies that a version is kept if
+// one drive missed its protection, whichever copy is read first.
+func TestBatchExpireProtectionMissedByDrive(t *testing.T) {
+	for _, protection := range batchExpireProtections {
+		t.Run(protection.name, func(t *testing.T) {
+			forEachStaleDrive(t, func(t *testing.T, f *batchExpireFixture, drive int) {
+				f.put(t, "object", 3*time.Hour, nil)
+				held := f.put(t, "object", 2*time.Hour, nil)
+				f.put(t, "object", time.Hour, batchExpireRetention(objectlock.RetCompliance, -time.Hour))
+				f.protectWithout(t, drive, held, protection.meta)
+				if drive == 0 {
+					f.assertLockMeta(t, held, nil)
+				}
+
+				got := f.run(t, newBatchExpireJob("missed", 0))
+				f.assertLeft(t, held)
+				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 2, ObjectsProtected: 1})
+			})
+		})
+	}
+}
+
+// TestBatchExpireReleaseMissedByDrive verifies that a version is kept while
+// one drive still has its legal hold, and expired once that copy is updated.
+func TestBatchExpireReleaseMissedByDrive(t *testing.T) {
+	hold := batchExpireProtections[2].meta
+	released := map[string]string{strings.ToLower(objectlock.AmzObjectLockLegalHold): string(objectlock.LegalHoldOff)}
+	for name, repair := range map[string]func(t *testing.T, f *batchExpireFixture, drive int, oi ObjectInfo){
+		"released again": func(t *testing.T, f *batchExpireFixture, _ int, oi ObjectInfo) {
+			oi.ModTime = time.Time{}
+			f.protect(t, oi, released, false)
+		},
+		"copy lost and healed": func(t *testing.T, f *batchExpireFixture, drive int, oi ObjectInfo) {
+			// Healing does not replace a copy that only has other lock
+			// metadata, see https://github.com/relvo-labs/granary/issues/246.
+			if err := f.drives()[drive].Delete(t.Context(), batchExpireTestBucket, oi.Name, DeleteOptions{Recursive: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.obj.HealObject(t.Context(), batchExpireTestBucket, oi.Name, oi.VersionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachStaleDrive(t, func(t *testing.T, f *batchExpireFixture, drive int) {
+				oi := f.put(t, "object", time.Hour, hold)
+				f.protectWithout(t, drive, oi, released)
+				if drive == 0 {
+					f.assertLockMeta(t, oi, hold)
+				}
+
+				got := f.run(t, newBatchExpireJob("held", 0))
+				f.assertLeft(t, oi)
+				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, ObjectsProtected: 1})
+
+				repair(t, f, drive, oi)
+				got = f.run(t, newBatchExpireJob("released", 0))
+				f.assertLeft(t)
+				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1})
+			})
+		})
+	}
+}
