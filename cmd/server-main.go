@@ -49,7 +49,6 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/bandwidth"
 	"github.com/relvo-labs/granary/internal/color"
 	"github.com/relvo-labs/granary/internal/config"
-	"github.com/relvo-labs/granary/internal/config/api"
 	"github.com/relvo-labs/granary/internal/handlers"
 	"github.com/relvo-labs/granary/internal/hash/sha256"
 	xhttp "github.com/relvo-labs/granary/internal/http"
@@ -808,18 +807,11 @@ func serverMain(ctx *cli.Context) {
 	// Load the root credentials from the shell environment or from
 	// the config file if not defined, set the default one.
 	bootstrapTrace("rootCredentials", func() {
-		cred := loadRootCredentials()
-		if !cred.IsValid() && (env.Get(api.EnvAPIRootAccess, config.EnableOn) == config.EnableOff) {
-			// Generate KMS based credentials if root access is disabled
-			// and no ENV is set.
-			cred = autoGenerateRootCredentials()
+		cred, err := bootstrapRootCredentials()
+		if err != nil {
+			logger.Fatal(err, "Unable to start the server")
 		}
 
-		if !cred.IsValid() {
-			cred = auth.DefaultCredentials
-		}
-
-		var err error
 		globalNodeAuthToken, err = authenticateNode(cred.AccessKey, cred.SecretKey)
 		if err != nil {
 			logger.Fatal(err, "Unable to generate internode credentials")

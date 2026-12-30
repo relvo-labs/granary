@@ -312,12 +312,51 @@ func (config *TierConfigMgr) ListTiers() []madmin.TierConfig {
 
 	var tierCfgs []madmin.TierConfig
 	for _, tier := range config.Tiers {
-		// This makes a local copy of tier config before
-		// passing a reference to it.
-		tier := tier.Clone()
-		tierCfgs = append(tierCfgs, tier)
+		tierCfgs = append(tierCfgs, redactTierConfig(tier))
 	}
 	return tierCfgs
+}
+
+func redactTierConfig(tier madmin.TierConfig) madmin.TierConfig {
+	var hasBackend bool
+	switch tier.Type {
+	case madmin.S3:
+		hasBackend = tier.S3 != nil
+	case madmin.Azure:
+		hasBackend = tier.Azure != nil
+	case madmin.GCS:
+		hasBackend = tier.GCS != nil
+	case madmin.MinIO:
+		hasBackend = tier.MinIO != nil
+	}
+	if !hasBackend {
+		// Keep malformed entries visible to callers that count or name tiers.
+		// Clone assumes the active backend is present.
+		return madmin.TierConfig{Version: tier.Version, Type: tier.Type, Name: tier.Name}
+	}
+
+	// Clone copies the active backend struct, including Azure's value-typed
+	// SPAuth. Restore empty credentials and cover the client secret Clone skips.
+	redacted := tier.Clone()
+	switch tier.Type {
+	case madmin.S3:
+		redacted.S3.SecretKey = redactTierSecret(tier.S3.SecretKey)
+	case madmin.Azure:
+		redacted.Azure.AccountKey = redactTierSecret(tier.Azure.AccountKey)
+		redacted.Azure.SPAuth.ClientSecret = redactTierSecret(tier.Azure.SPAuth.ClientSecret)
+	case madmin.GCS:
+		redacted.GCS.Creds = redactTierSecret(tier.GCS.Creds)
+	case madmin.MinIO:
+		redacted.MinIO.SecretKey = redactTierSecret(tier.MinIO.SecretKey)
+	}
+	return redacted
+}
+
+func redactTierSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return "REDACTED"
 }
 
 // Edit replaces the credentials of the remote tier specified by tierName with creds.
