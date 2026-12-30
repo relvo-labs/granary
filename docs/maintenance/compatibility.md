@@ -111,3 +111,32 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Object Lock state and tags after a drive missed an update
+
+Since [issue #246](https://github.com/relvo-labs/granary/issues/246), reads
+use the current retention, legal hold and tags of a version if a drive missed
+their last update, for example because it was offline. Earlier releases used
+the first matching copy, and healing did not correct it. The storage format,
+the storage RPC and the quorum and error rules are unchanged.
+
+- A state on more drives than can have missed a successful update is current.
+  If there isn't exactly one, the one with the latest stored update time is. If
+  that is also unknown, or contradicts the majority while drives are missing,
+  the stricter retention or legal hold applies until the drives are back.
+- Tags without evidence which ones are current, such as one current and one
+  outdated copy without update times, are read as before. Update times of tags
+  are only stored for replicated objects.
+- Clock differences between servers matter only for updates of the same state
+  made within that difference, and only while the majority isn't known.
+- Normal and deep healing, including the scanner's, replace the outdated state
+  in `xl.meta` without rewriting object data that is stored in part files. The
+  drive is reported as `missing` before and `ok` after the heal. The first heal
+  after an upgrade writes once per outdated copy. Other metadata, such as the
+  replication status, is not compared.
+- Servers of an earlier release in the same cluster keep reading the first
+  copy. Upgrade all servers, then heal affected buckets instead of waiting for
+  the scanner, which checks an object only once in many cycles.
+- A state that an earlier release already wrote back to all drives, by updating
+  the version based on an outdated copy, can't be recovered. Check retention
+  and legal hold of versions that were changed while drives were offline.

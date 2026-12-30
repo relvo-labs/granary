@@ -369,7 +369,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	// Latest FileInfo for reference. If a valid metadata is not
 	// present, it is as good as object not found.
-	latestMeta, err := pickValidFileInfo(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
+	latestMeta, outdatedMeta, err := findFileInfoAndOutdated(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
 	if err != nil {
 		return result, err
 	}
@@ -400,8 +400,16 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// to be healed.
 	outDatedDisks := make([]StorageAPI, len(storageDisks))
 	disksToHealCount, xlMetaToHealCount := 0, 0
+	// Drives with intact data that missed an update of the Object Lock state or
+	// tags. Only their metadata is replaced. They are not counted above, since
+	// they are no reason to consider the object damaged or dangling.
+	staleMeta := make(map[int]map[string]string)
 	for i := range onlineDisks {
 		yes, isMeta, reason := shouldHealObjectOnDisk(errs[i], dataErrsByDisk[i], partsMetadata[i], latestMeta)
+		if !yes && reason == nil && onlineDisks[i] != nil && outdatedMeta != nil && outdatedMeta[i] != nil {
+			staleMeta[i] = outdatedMeta[i]
+			reason = errOutdatedXLMeta
+		}
 		if yes {
 			outDatedDisks[i] = storageDisks[i]
 			disksToHealCount++
@@ -424,7 +432,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		})
 	}
 
-	if disksToHealCount == 0 {
+	if disksToHealCount == 0 && len(staleMeta) == 0 {
 		// Nothing to heal!
 		return result, nil
 	}
@@ -433,6 +441,26 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// return if it is a dry-run
 	if dryRun {
 		return result, nil
+	}
+
+	// Drives that fail here don't keep the others from being healed.
+	var staleErr error
+	for i, metadata := range staleMeta {
+		// Everything else in xl.meta is specific to the drive, keep it.
+		fi := partsMetadata[i]
+		fi.Metadata = metadata
+		if !fi.InlineData() {
+			// Small parts are read along, do not inline them.
+			fi.Data = nil
+		}
+		if err := onlineDisks[i].WriteMetadata(ctx, "", bucket, object, fi); err != nil {
+			staleErr = err
+			continue
+		}
+		result.After.Drives[i].State = madmin.DriveStateOk
+	}
+	if disksToHealCount == 0 {
+		return result, staleErr
 	}
 
 	cannotHeal := !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
@@ -680,7 +708,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 	}
 
-	return result, nil
+	return result, staleErr
 }
 
 // checkAbandonedParts will check if an object has abandoned parts,
