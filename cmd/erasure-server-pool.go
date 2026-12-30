@@ -1123,35 +1123,6 @@ func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, pr
 	return nil
 }
 
-var errExpiryDuringDecommission = errors.New("object lifecycle expiry deferred during pool decommission")
-
-// deferDecommissionExpiry checks for a source version without triggering healing.
-// A successful read on any disk, or uncertainty about absence, defers expiry.
-func (z *erasureServerPools) deferDecommissionExpiry(ctx context.Context, bucket, object string) bool {
-	z.poolMetaMutex.RLock()
-	var retiring []int
-	for i, status := range z.poolMeta.Pools {
-		if d := status.Decommission; d != nil && !d.Complete && !d.Failed && !d.Canceled {
-			retiring = append(retiring, i)
-		}
-	}
-	z.poolMetaMutex.RUnlock()
-
-	object = encodeDirObject(object)
-	for _, idx := range retiring {
-		set := z.serverPools[idx].getHashedSet(object)
-		raw, errs := readAllRawFileInfo(ctx, set.getDisks(), bucket, object, false)
-		for _, fi := range raw {
-			metaDataPoolPut(fi.Buf)
-		}
-		missing := countErrs(errs, errFileNotFound) + countErrs(errs, errVolumeNotFound)
-		if countErrs(errs, nil) > 0 || missing < set.defaultRQuorum() {
-			return true
-		}
-	}
-	return false
-}
-
 func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
 	if err = checkDelObjArgs(ctx, bucket, object); err != nil {
 		return objInfo, err
@@ -1169,10 +1140,6 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 	ctx = lkctx.Context()
 	defer lk.Unlock(lkctx)
-
-	if opts.Expiration.Expire && !opts.Transition.ExpireRestored && z.deferDecommissionExpiry(ctx, bucket, object) {
-		return ObjectInfo{}, errExpiryDuringDecommission
-	}
 
 	if opts.DeletePrefix {
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object)
@@ -1293,18 +1260,6 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
-
-	if opts.Expiration.Expire {
-		for object := range objSets {
-			if z.deferDecommissionExpiry(ctx, bucket, object) {
-				// The scanner batches versions of one object together.
-				for i := range derrs {
-					derrs[i] = errExpiryDuringDecommission
-				}
-				return dobjects, derrs
-			}
-		}
-	}
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))

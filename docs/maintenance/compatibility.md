@@ -111,3 +111,17 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Lifecycle expiry during pool decommission
+
+Before starting pool decommission, pause lifecycle expiration rules on all
+buckets that could have objects in the retiring pool. Include delete marker
+expiration and rules that delete all versions of an object. Restore the rules
+after decommission reports complete.
+
+Versions move from oldest to newest. While a stack is split between pools,
+a destination scan can see a historical version or delete marker as current
+and schedule deletion based on that view. Expiry coordination during migration
+is tracked in [issue #227](https://github.com/relvo-labs/granary/issues/227).
+Allow space for eligible versions to move and remain on the destination until
+normal expiry resumes.

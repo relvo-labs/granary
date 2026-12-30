@@ -1634,6 +1634,12 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 			ModTime:   fi.ModTime.UnixNano(),
 			MetaSys:   make(map[string][]byte),
 		}
+		if fi.TierFreeVersion() {
+			ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+freeVersion] = []byte{}
+			ventry.DeleteMarker.MetaSys[metaTierName] = []byte(fi.TransitionTier)
+			ventry.DeleteMarker.MetaSys[metaTierObjName] = []byte(fi.TransitionedObjName)
+			ventry.DeleteMarker.MetaSys[metaTierVersionID] = []byte(fi.TransitionVersionID)
+		}
 		ventry.DeleteMarker.setReplicationState(fi)
 	} else {
 		ventry.Type = ObjectType

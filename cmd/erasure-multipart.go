@@ -1450,13 +1450,20 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		defer lk.Unlock(lkctx)
 	}
 
-	er.cleanupMultipartPath(ctx, paths...) // cleanup all part.N.meta, and skipped part.N's before final rename().
-
 	defer func() {
 		if err == nil {
 			er.deleteAll(context.Background(), minioMetaMultipartBucket, uploadIDPath)
 		}
 	}()
+
+	if opts.DataMovement && decommissionVersionID(fi) == nullVersionID {
+		kept, err := retainedMovementVersion(ctx, &er, bucket, FileInfo{Name: object, ModTime: fi.ModTime})
+		if err != nil || !kept.ModTime.IsZero() {
+			return kept.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended), err
+		}
+	}
+
+	er.cleanupMultipartPath(ctx, paths...) // cleanup all part.N.meta, and skipped part.N's before final rename().
 
 	// Rename the multipart object to final location.
 	onlineDisks, versions, oldDataDir, err := renameData(ctx, onlineDisks, minioMetaMultipartBucket, uploadIDPath,

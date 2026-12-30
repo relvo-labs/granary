@@ -600,8 +600,9 @@ func (z *erasureServerPools) IsDecommissionRunning() bool {
 	return false
 }
 
-func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bucket string, gr *GetObjectReader) (err error) {
+func decommissionObject(ctx context.Context, dst *erasureObjects, bucket string, gr *GetObjectReader) (err error) {
 	objInfo := gr.ObjInfo
+	object := encodeDirObject(objInfo.Name)
 
 	defer func() {
 		gr.Close()
@@ -614,24 +615,35 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 	}
 
 	if objInfo.isMultipart() {
-		res, err := z.NewMultipartUpload(ctx, bucket, objInfo.Name, ObjectOptions{
+		if objInfo.VersionID == "" || objInfo.VersionID == nullVersionID {
+			lk := dst.NewNSLock(bucket, object)
+			lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return err
+			}
+			kept, err := retainedMovementVersion(lkctx.Context(), dst, bucket, FileInfo{Name: object, ModTime: objInfo.ModTime})
+			lk.Unlock(lkctx)
+			if err != nil || !kept.ModTime.IsZero() {
+				return err
+			}
+		}
+		res, err := dst.NewMultipartUpload(ctx, bucket, object, ObjectOptions{
 			VersionID:    objInfo.VersionID,
 			UserDefined:  objInfo.UserDefined,
 			NoAuditLog:   true,
-			SrcPoolIdx:   idx,
 			DataMovement: true,
 		})
 		if err != nil {
 			return fmt.Errorf("decommissionObject: NewMultipartUpload() %w", err)
 		}
-		defer z.AbortMultipartUpload(ctx, bucket, objInfo.Name, res.UploadID, ObjectOptions{NoAuditLog: true})
+		defer dst.AbortMultipartUpload(ctx, bucket, object, res.UploadID, ObjectOptions{NoAuditLog: true})
 		parts := make([]CompletePart, len(objInfo.Parts))
 		for i, part := range objInfo.Parts {
 			hr, err := hash.NewReader(ctx, io.LimitReader(gr, part.Size), part.Size, "", "", part.ActualSize)
 			if err != nil {
 				return fmt.Errorf("decommissionObject: hash.NewReader() %w", err)
 			}
-			pi, err := z.PutObjectPart(ctx, bucket, objInfo.Name, res.UploadID,
+			pi, err := dst.PutObjectPart(ctx, bucket, object, res.UploadID,
 				part.Number,
 				NewPutObjReader(hr),
 				ObjectOptions{
@@ -653,8 +665,7 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 				ChecksumSHA1:   pi.ChecksumSHA1,
 			}
 		}
-		_, err = z.CompleteMultipartUpload(ctx, bucket, objInfo.Name, res.UploadID, parts, ObjectOptions{
-			SrcPoolIdx:   idx,
+		_, err = dst.CompleteMultipartUpload(ctx, bucket, object, res.UploadID, parts, ObjectOptions{
 			DataMovement: true,
 			MTime:        objInfo.ModTime,
 			NoAuditLog:   true,
@@ -670,13 +681,12 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 		return fmt.Errorf("decommissionObject: hash.NewReader() %w", err)
 	}
 
-	_, err = z.PutObject(ctx,
+	_, err = dst.PutObject(ctx,
 		bucket,
-		objInfo.Name,
+		object,
 		NewPutObjReader(hr),
 		ObjectOptions{
 			DataMovement: true,
-			SrcPoolIdx:   idx,
 			VersionID:    objInfo.VersionID,
 			MTime:        objInfo.ModTime,
 			UserDefined:  objInfo.UserDefined,
@@ -784,10 +794,37 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 			versionsSorter(fivs.Versions).reverse()
 
 			var decommissioned int
-			var markers []decommissionMarker
+			var dst *erasureObjects
 			var loneMarker *FileInfo
 			if isLoneDecommissionMarker(fivs) && cfg.replicationConfig == nil {
 				loneMarker = &fivs.Versions[0]
+			}
+			if loneMarker == nil && len(fivs.Versions) != 0 {
+				var size int64
+				for _, version := range fivs.Versions {
+					size = max(size, version.Size)
+				}
+				object := encodeDirObject(entry.name)
+				poolIdx, err := z.getPoolIdxExistingWithOpts(ctx, bi.Name, object, ObjectOptions{
+					NoLock: true, SkipDecommissioned: true, SkipRebalancing: true, DataMovement: true,
+				})
+				if isErrObjectNotFound(err) {
+					poolIdx, err = z.getAvailablePoolIdx(ctx, bi.Name, object, size), nil
+					if poolIdx < 0 {
+						err = toObjectErr(errDiskFull)
+					}
+				}
+				if err == nil && poolIdx == idx {
+					err = errDataMovementSrcDstPoolSame
+				}
+				if err != nil {
+					z.poolMetaMutex.Lock()
+					z.poolMeta.CountItem(idx, 0, true)
+					z.poolMetaMutex.Unlock()
+					decomLogIf(ctx, err)
+					return
+				}
+				dst = z.serverPools[poolIdx].getHashedSet(object)
 			}
 			for _, version := range fivs.Versions {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionObject, idx, bi.Name, version.Name, version.VersionID)
@@ -813,10 +850,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				var failure, ignore bool
 				if version.Deleted {
 					version.VersionID = versionID
-					marker, err := z.copyDecommissionMarker(ctx, idx, bi.Name, version)
-					if err == nil {
-						markers = append(markers, marker)
-					}
+					err := copyDecommissionMarker(ctx, dst, bi.Name, version)
 					stopFn(version.Size, err)
 					if err != nil {
 						decomLogIf(ctx, err)
@@ -836,23 +870,15 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				// gr.Close() is ensured by decommissionObject().
 				for range 3 {
 					if version.IsRemote() {
-						if err := z.DecomTieredObject(ctx, bi.Name, version.Name, version, ObjectOptions{
+						err := dst.DecomTieredObject(ctx, bi.Name, encodeDirObject(version.Name), version, ObjectOptions{
 							VersionID:    versionID,
 							MTime:        version.ModTime,
 							UserDefined:  version.Metadata,
-							SrcPoolIdx:   idx,
 							DataMovement: true,
-						}); err != nil {
-							if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
-								ignore = true
-								stopFn(0, nil)
-							}
-						}
-						if !ignore {
-							stopFn(version.Size, err)
-							failure = err != nil
-							decomLogIf(ctx, err)
-						}
+						})
+						stopFn(version.Size, err)
+						failure = err != nil
+						decomLogIf(ctx, err)
 						break
 					}
 					gr, err := set.GetObjectNInfo(ctx,
@@ -873,12 +899,16 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 						break
 					}
 					if err != nil {
-						failure = true
 						decomLogIf(ctx, err)
 						stopFn(version.Size, err)
+						if isDecommissionCache(bi.Name, entry.name) {
+							ignore = true
+							break
+						}
+						failure = true
 						continue
 					}
-					if err = z.decommissionObject(ctx, idx, bi.Name, gr); err != nil {
+					if err = decommissionObject(ctx, dst, bi.Name, gr); err != nil {
 						if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
 							ignore = true
 							stopFn(0, nil)
@@ -907,7 +937,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 
 			if decommissioned == len(fivs.Versions) {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
-				err := z.removeDecommissionSource(ctx, set, bi.Name, entry.name, loneMarker, markers)
+				err := z.removeDecommissionSource(ctx, set, dst, bi.Name, entry.name, loneMarker, fivs.Versions)
 				stopFn(0, err)
 				auditLogDecom(ctx, "DecomDeleteObject", bi.Name, entry.name, "", err)
 				if err != nil {
@@ -1047,62 +1077,70 @@ func decommissionVersionID(fi FileInfo) string {
 // Read at quorum without initiating dangling-object cleanup.
 func readDecommissionVersion(ctx context.Context, set *erasureObjects, bucket string, version FileInfo) (FileInfo, error) {
 	disks := set.getDisks()
-	infos, errs := readAllFileInfo(ctx, disks, "", bucket, encodeDirObject(version.Name), version.VersionID, false, false)
-	quorum, _, err := objectQuorumFromMeta(ctx, infos, errs, set.defaultParityCount)
-	if err != nil {
-		return FileInfo{}, err
+	id := decommissionVersionID(version)
+	infos, errs := readAllFileInfo(ctx, disks, "", bucket, encodeDirObject(version.Name), id, false, false)
+	fi, err := func() (FileInfo, error) {
+		quorum, _, err := objectQuorumFromMeta(ctx, infos, errs, set.defaultParityCount)
+		if err != nil {
+			return FileInfo{}, err
+		}
+		if err = reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, quorum); err != nil {
+			return FileInfo{}, err
+		}
+		_, mtime, etag := listOnlineDisks(disks, infos, errs, quorum)
+		return pickValidFileInfo(ctx, infos, mtime, etag, quorum)
+	}()
+	if id == nullVersionID {
+		// A newer null generation visible on only some disks must not be
+		// overwritten even when an older generation or absence has quorum.
+		for i, info := range infos {
+			if errs[i] == nil && info.ModTime.After(fi.ModTime) {
+				return FileInfo{}, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+			}
+		}
 	}
-	if err = reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, quorum); err != nil {
-		return FileInfo{}, err
-	}
-	_, mtime, etag := listOnlineDisks(disks, infos, errs, quorum)
-	return pickValidFileInfo(ctx, infos, mtime, etag, quorum)
+	return fi, err
 }
 
-//msgp:ignore decommissionMarker
-type decommissionMarker struct {
-	dst     *erasureObjects
-	version FileInfo
-}
-
-func (m decommissionMarker) present(ctx context.Context, bucket string) (bool, error) {
-	fi, err := readDecommissionVersion(ctx, m.dst, bucket, m.version)
+// retainedMovementVersion checks the destination slot without starting a heal.
+// Call it with the destination object locked when deciding whether to write.
+func retainedMovementVersion(ctx context.Context, dst *erasureObjects, bucket string, src FileInfo) (FileInfo, error) {
+	fi, err := readDecommissionVersion(ctx, dst, bucket, src)
 	if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
-		return false, nil
+		return FileInfo{}, nil
 	}
 	if err != nil {
-		return false, err
+		return FileInfo{}, err
 	}
-	if m.version.VersionID == nullVersionID {
-		return !fi.ModTime.Before(m.version.ModTime), nil
+	if decommissionVersionID(src) == nullVersionID {
+		if fi.ModTime.Before(src.ModTime) {
+			return FileInfo{}, nil
+		}
+		return fi, nil
 	}
-	if !fi.Deleted || fi.VersionID != m.version.VersionID {
-		return false, fmt.Errorf("destination has a different version at delete marker ID %q", m.version.VersionID)
+	if !fi.Deleted || fi.VersionID != src.VersionID || fi.TierFreeVersion() != src.TierFreeVersion() ||
+		(src.TierFreeVersion() && (fi.TransitionedObjName != src.TransitionedObjName ||
+			fi.TransitionTier != src.TransitionTier || fi.TransitionVersionID != src.TransitionVersionID)) {
+		return FileInfo{}, fmt.Errorf("destination has a different version at delete marker ID %q", src.VersionID)
 	}
-	return true, nil
+	return fi, nil
 }
 
-func (z *erasureServerPools) copyDecommissionMarker(ctx context.Context, src int, bucket string, version FileInfo) (decommissionMarker, error) {
+func copyDecommissionMarker(ctx context.Context, dst *erasureObjects, bucket string, version FileInfo) error {
 	object := encodeDirObject(version.Name)
-	lk := z.NewNSLock(bucket, object)
+	lk := dst.NewNSLock(bucket, object)
 	lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 	if err != nil {
-		return decommissionMarker{}, err
+		return err
 	}
 	defer lk.Unlock(lkctx)
 	ctx = lkctx.Context()
 
-	dst, err := z.getPoolIdxNoLock(ctx, bucket, object, 0)
-	if err != nil {
-		return decommissionMarker{}, err
+	if fi, err := retainedMovementVersion(ctx, dst, bucket, version); err != nil || !fi.ModTime.IsZero() {
+		return err
 	}
-	if dst == src {
-		return decommissionMarker{}, errDataMovementSrcDstPoolSame
-	}
-	pool := z.serverPools[dst]
-	marker := decommissionMarker{pool.getHashedSet(object), version}
-	if present, err := marker.present(ctx, bucket); err != nil || present {
-		return marker, err
+	if version.TierFreeVersion() {
+		return dst.DecomTieredObject(ctx, bucket, object, version, ObjectOptions{NoLock: true})
 	}
 	repl := version.ReplicationState
 	// Preserve the marker's stored timestamps when passing the decoded
@@ -1113,18 +1151,18 @@ func (z *erasureServerPools) copyDecommissionMarker(ctx context.Context, src int
 	if ts, err := amztime.ParseReplicationTS(version.Metadata[ReservedMetadataPrefixLower+ReplicaTimestamp]); err == nil {
 		repl.ReplicaTimeStamp = ts
 	}
-	_, err = pool.DeleteObject(ctx, bucket, object, ObjectOptions{
+	_, err = dst.DeleteObject(ctx, bucket, object, ObjectOptions{
 		Versioned: true, VersionID: version.VersionID, MTime: version.ModTime, DeleteMarker: true,
-		DeleteReplication: repl, DataMovement: true, SrcPoolIdx: src, NoAuditLog: true,
+		DeleteReplication: repl, DataMovement: true, NoAuditLog: true,
 	})
-	return marker, err
+	return err
 }
 
 func isLoneDecommissionMarker(fivs FileInfoVersions) bool {
 	return len(fivs.Versions) == 1 && fivs.Versions[0].Deleted && !fivs.Versions[0].TierFreeVersion()
 }
 
-func (z *erasureServerPools) removeDecommissionSource(ctx context.Context, set *erasureObjects, bucket, object string, loneMarker *FileInfo, markers []decommissionMarker) error {
+func (z *erasureServerPools) removeDecommissionSource(ctx context.Context, set, dst *erasureObjects, bucket, object string, loneMarker *FileInfo, versions []FileInfo) error {
 	object = encodeDirObject(object)
 	lk := z.NewNSLock(bucket, object)
 	lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
@@ -1149,19 +1187,39 @@ func (z *erasureServerPools) removeDecommissionSource(ctx context.Context, set *
 		_, err = set.DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: id, NoAuditLog: true})
 		return err
 	}
-	for _, marker := range markers {
-		present, err := marker.present(ctx, bucket)
+	for _, version := range versions {
+		if !version.Deleted && decommissionVersionID(version) != nullVersionID {
+			continue
+		}
+		fi, err := retainedMovementVersion(ctx, dst, bucket, version)
 		if err != nil {
 			return err
 		}
-		if !present {
-			return fmt.Errorf("destination is missing delete marker %q for %s/%s", marker.version.VersionID, bucket, marker.version.Name)
+		if fi.ModTime.IsZero() {
+			return fmt.Errorf("destination is missing version %q for %s/%s", decommissionVersionID(version), bucket, object)
 		}
 	}
 	_, err = set.DeleteObject(ctx, bucket, object, ObjectOptions{
 		DeletePrefix: true, DeletePrefixObject: true, NoAuditLog: true,
 	})
 	return err
+}
+
+func isDecommissionCache(bucket, object string) bool {
+	if bucket != minioMetaBucket {
+		return false
+	}
+	name, ok := strings.CutPrefix(object, bucketMetaPrefix+slashSeparator)
+	if !ok {
+		return false
+	}
+	if cacheBucket, file, ok := strings.Cut(name, slashSeparator); ok {
+		if !IsValidBucketName(cacheBucket) {
+			return false
+		}
+		name = file
+	}
+	return name == dataUsageCacheName || name == dataUsageCacheName+".bkp"
 }
 
 func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error {
@@ -1175,7 +1233,7 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 		for _, bi := range buckets {
 			var versionsFound int
 			if err = set.listObjectsToDecommission(ctx, bi, func(entry metaCacheEntry) {
-				if !entry.isObject() {
+				if !entry.isObject() || isDecommissionCache(bi.Name, entry.name) {
 					return
 				}
 				fivs, err := entry.fileInfoVersions(bi.Name)
