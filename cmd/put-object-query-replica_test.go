@@ -172,9 +172,8 @@ func testAPIPutObjectExtractReplicaAuthorization(obj ObjectLayer, instance, buck
 		}{
 			{"regular", regular}, {"replicator", replicator},
 		} {
-			// One entry per archive: untar writes small entries concurrently
-			// and shares the request between them, which is racy on its own.
-			// Cover the async (small) and sync (large) write paths separately.
+			// One entry per archive, to cover the async (small) and sync (large)
+			// write paths separately.
 			for _, size := range []int{7, xioutil.MediumBlock + 1} {
 				t.Run(fmt.Sprintf("%s/%s/%s/%d", instance, principal.name, tc.name, size), func(t *testing.T) {
 					prefix := fmt.Sprintf("extract-replica-%s-%s-%d", principal.name, tc.name, size)

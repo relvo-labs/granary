@@ -208,6 +208,13 @@ func (sCfg *Config) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, &aux)
 }
 
+// RootAccessEnabled reports whether root access is on for the stored
+// root_access value; a non-empty MINIO_API_ROOT_ACCESS takes precedence.
+// Only the exact value "on" enables it.
+func RootAccessEnabled(stored string) bool {
+	return env.Get(EnvAPIRootAccess, stored) == config.EnableOn
+}
+
 // LookupConfig - lookup api config and override with valid environment settings if any.
 func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 	deprecatedKeys := []string{
@@ -222,7 +229,7 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 	disableODirect := env.Get(EnvAPIDisableODirect, kvs.Get(apiDisableODirect)) == config.EnableOn
 	enableODirect := env.Get(EnvAPIODirect, kvs.Get(apiODirect)) == config.EnableOn
 	gzipObjects := env.Get(EnvAPIGzipObjects, kvs.Get(apiGzipObjects)) == config.EnableOn
-	rootAccess := env.Get(EnvAPIRootAccess, kvs.Get(apiRootAccess)) == config.EnableOn
+	rootAccess := RootAccessEnabled(kvs.Get(apiRootAccess))
 
 	cfg = Config{
 		EnableODirect: enableODirect || !disableODirect,
