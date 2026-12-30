@@ -148,3 +148,7 @@ force-delete:
 prefix. Together with `s3:DeleteBucket` it also allows force-deleting the
 bucket with all its contents. A `Deny` on individual names below the requested
 one is still not evaluated.
+
+With bucket federation, the server that receives a request forwards it to the
+cluster that owns the bucket before authorizing it, like other S3 requests. The
+owning cluster checks the new permission, so upgrade every federated cluster.

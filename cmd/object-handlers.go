@@ -2889,14 +2889,15 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	// A force-delete permanently removes every object and version under the
 	// name, so besides s3:DeleteObject it needs the permission of a bucket
 	// force-delete, evaluated against the bucket (#199). A separate ReqInfo
-	// keeps the object name in this request's audit and trace records.
+	// keeps the object name in this request's audit and trace records. It has
+	// no Region, like for a bucket force-delete: delOpts may have recorded the
+	// site region, which must not become an s3:LocationConstraint value.
 	if opts.DeletePrefix {
 		reqInfo := logger.GetReqInfo(ctx)
 		bucketCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{
 			BucketName: bucket,
 			Cred:       reqInfo.Cred,
 			Owner:      reqInfo.Owner,
-			Region:     reqInfo.Region,
 		})
 		if s3Error := authorizeRequest(bucketCtx, r, policy.ForceDeleteBucketAction); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
