@@ -517,7 +517,9 @@ func TestAdminIdentity(t *testing.T) {
 				for _, position := range []string{"signed", "first", "last"} {
 					t.Run(strings.Join([]string{mode, method, name, position}, "/"), func(t *testing.T) {
 						signed := target
-						if position == "signed" && extra != "" && !(mode == "presigned-v4" && name != "v2") && !(mode == "presigned-v2" && name == "v2") {
+						// The signer itself sets the parameters of its own version.
+						own := mode == "presigned-v4" && name != "v2" || mode == "presigned-v2" && name == "v2"
+						if position == "signed" && extra != "" && !own {
 							sep := "?"
 							if strings.Contains(target, "?") {
 								sep = "&"
