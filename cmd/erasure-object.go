@@ -122,7 +122,7 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	onlineDisks, modTime, etag := listOnlineDisks(storageDisks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return oi, toObjectErr(err, srcBucket, srcObject)
 	}
@@ -176,7 +176,16 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 				// that xl.meta is written as expected.
 				metaArr[index].Data = nil
 			}
-			metaArr[index].Metadata = srcInfo.UserDefined
+			metadata := srcInfo.UserDefined
+			// Only replication sets the state of an existing version here. Other
+			// updates of it leave drives what they have if it isn't known.
+			if len(unknownStates) > 0 && !srcInfo.versionOnly && !dstOpts.ReplicationRequest {
+				metadata = cloneMSS(metadata)
+				for _, s := range unknownStates {
+					s.copyTo(metadata, metaArr[index].Metadata)
+				}
+			}
+			metaArr[index].Metadata = metadata
 			// Preserve existing values
 			if inlineData {
 				metaArr[index].SetInlineData()
@@ -834,7 +843,9 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		minDisks++
 	}
 
-	calcQuorum := func(metaArr []FileInfo, errs []error) (FileInfo, []FileInfo, []StorageAPI, time.Time, string, error) {
+	// Object Lock state and tags that more responses may tell.
+	var unknownStates []*inPlaceState
+	calcQuorum := func(metaArr []FileInfo, errs []error) (fi FileInfo, _ []FileInfo, _ []StorageAPI, _ time.Time, _ string, err error) {
 		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
 		if err != nil {
 			return FileInfo{}, nil, nil, time.Time{}, "", err
@@ -843,7 +854,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			return FileInfo{}, nil, nil, time.Time{}, "", err
 		}
 		onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
-		fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+		fi, unknownStates, err = findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
 		if err != nil {
 			return FileInfo{}, nil, nil, time.Time{}, "", err
 		}
@@ -905,7 +916,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
 		}
 		rw.Unlock()
-		if err == nil && (fi.InlineData() || len(fi.Data) > 0) {
+		if err == nil && len(unknownStates) == 0 && (fi.InlineData() || len(fi.Data) > 0) {
 			break
 		}
 	}
@@ -2201,7 +2212,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 	onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2223,11 +2234,18 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 			return ObjectInfo{}, err
 		}
 	}
+	previous := fi.Metadata
+	fi.Metadata = cloneMSS(previous)
 	maps.Copy(fi.Metadata, objInfo.UserDefined)
 	fi.ModTime = opts.MTime
 	fi.VersionID = opts.VersionID
 
-	if err = er.updateObjectMeta(ctx, bucket, object, fi, onlineDisks); err != nil {
+	// Setting a state again changes at least its time.
+	update := fi
+	update.Metadata = withoutStates(fi.Metadata, slices.DeleteFunc(unknownStates, func(s *inPlaceState) bool {
+		return !s.equal(fi.Metadata, previous) || fi.Metadata[s.updated.name] != previous[s.updated.name]
+	}))
+	if err = er.updateObjectMeta(ctx, bucket, object, update, onlineDisks); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 
@@ -2278,7 +2296,7 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 	onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
+	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2291,11 +2309,15 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 
 	filterOnlineDisksInplace(fi, metaArr, onlineDisks)
 
-	fi.Metadata[xhttp.AmzObjectTagging] = tags
 	fi.ReplicationState = opts.PutReplicationState()
-	maps.Copy(fi.Metadata, opts.UserDefined)
+	update := fi
+	update.Metadata = withoutStates(fi.Metadata, unknownStates)
+	for _, metadata := range []map[string]string{fi.Metadata, update.Metadata} {
+		metadata[xhttp.AmzObjectTagging] = tags
+		maps.Copy(metadata, opts.UserDefined)
+	}
 
-	if err = er.updateObjectMeta(ctx, bucket, object, fi, onlineDisks); err != nil {
+	if err = er.updateObjectMeta(ctx, bucket, object, update, onlineDisks); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 

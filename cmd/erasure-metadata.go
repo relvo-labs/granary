@@ -21,7 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -303,16 +303,16 @@ func (k metadataKey) lookup(m map[string]string) (string, bool) {
 }
 
 // inPlaceState is state of an object version that is updated in place. Such an
-// update changes all keys of the state together and leaves the ModTime of the
-// version as is, so a copy on a drive that missed it looks as current as the
-// others.
+// update leaves the ModTime of the version as is, so a copy on a drive that
+// missed it looks as current as the others.
 type inPlaceState struct {
 	keys []metadataKey
-	// updated is the key with the time of the last update, if known.
-	updated string
-	// compare returns a positive number if a protects the version more than
-	// b does. It is nil if there is no such order.
-	compare func(a, b map[string]string) int
+	// updated is the key with the time of the last update. Clocks differ and
+	// updates may fail, so it tells nothing about which copy is current.
+	updated metadataKey
+	// stricter returns whether a protects the version more than b does. It is
+	// nil if there is no such order.
+	stricter func(a, b map[string]string, now time.Time) bool
 }
 
 // Only state that decides about access is listed. Other metadata may differ
@@ -322,63 +322,43 @@ var (
 		keys: []metadataKey{
 			{strings.ToLower(xhttp.AmzObjectLockMode), xhttp.AmzObjectLockMode},
 			{strings.ToLower(xhttp.AmzObjectLockRetainUntilDate), xhttp.AmzObjectLockRetainUntilDate},
-			{ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp, ""},
 		},
-		updated: ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp,
-		compare: compareRetention,
+		updated:  metadataKey{name: ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp},
+		stricter: stricterRetention,
 	}
 	legalHoldState = inPlaceState{
-		keys: []metadataKey{
-			{strings.ToLower(xhttp.AmzObjectLockLegalHold), xhttp.AmzObjectLockLegalHold},
-			{ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp, ""},
-		},
-		updated: ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp,
-		compare: compareLegalHold,
+		keys:     []metadataKey{{strings.ToLower(xhttp.AmzObjectLockLegalHold), xhttp.AmzObjectLockLegalHold}},
+		updated:  metadataKey{name: ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp},
+		stricter: stricterLegalHold,
 	}
 	taggingState = inPlaceState{
-		keys: []metadataKey{
-			{xhttp.AmzObjectTagging, ""},
-			{ReservedMetadataPrefixLower + TaggingTimestamp, ""},
-		},
-		updated: ReservedMetadataPrefixLower + TaggingTimestamp,
+		keys:    []metadataKey{{name: xhttp.AmzObjectTagging}},
+		updated: metadataKey{name: ReservedMetadataPrefixLower + TaggingTimestamp},
 	}
 	inPlaceStates = [...]*inPlaceState{&retentionState, &legalHoldState, &taggingState}
 )
 
-func compareLegalHold(a, b map[string]string) int {
-	on := func(m map[string]string) int {
-		if objectlock.GetObjectLegalHoldMeta(m).Status == objectlock.LegalHoldOn {
-			return 1
-		}
-		return 0
-	}
-	return on(a) - on(b)
+func stricterLegalHold(a, b map[string]string, _ time.Time) bool {
+	return objectlock.GetObjectLegalHoldMeta(a).Status == objectlock.LegalHoldOn &&
+		objectlock.GetObjectLegalHoldMeta(b).Status != objectlock.LegalHoldOn
 }
 
-func compareRetention(a, b map[string]string) int {
-	ra, rb := objectlock.GetObjectRetentionMeta(a), objectlock.GetObjectRetentionMeta(b)
-	if !ra.Mode.Valid() || !rb.Mode.Valid() {
-		switch {
-		case ra.Mode.Valid():
-			return 1
-		case rb.Mode.Valid():
-			return -1
-		}
-		return 0
-	}
-	if ra.Mode == rb.Mode {
-		return ra.RetainUntilDate.Compare(rb.RetainUntilDate.Time)
-	}
+func stricterRetention(a, b map[string]string, now time.Time) bool {
 	// COMPLIANCE can't be bypassed, but only protects until it expires.
-	if ra.Mode != objectlock.RetCompliance {
-		return -compareRetention(b, a)
-	}
-	if ra.RetainUntilDate.Before(rb.RetainUntilDate.Time) {
-		if now, err := objectlock.UTCNowNTP(); err == nil && ra.RetainUntilDate.Before(now) {
-			return -1
+	level := func(r objectlock.ObjectRetention) int {
+		switch {
+		case !r.Mode.Valid():
+			return 0
+		case r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(now):
+			return 2
 		}
+		return 1
 	}
-	return 1
+	ra, rb := objectlock.GetObjectRetentionMeta(a), objectlock.GetObjectRetentionMeta(b)
+	if la, lb := level(ra), level(rb); la != lb {
+		return la > lb
+	}
+	return ra.RetainUntilDate.After(rb.RetainUntilDate.Time)
 }
 
 // equal returns whether a and b have the same state. A missing key and an
@@ -394,9 +374,10 @@ func (s *inPlaceState) equal(a, b map[string]string) bool {
 	return true
 }
 
-// copyState replaces the state in dst with the one of src.
-func (s *inPlaceState) copyState(dst, src map[string]string) {
-	for _, k := range s.keys {
+// copyTo replaces the state in dst with the one of src, or removes it if src is
+// nil.
+func (s *inPlaceState) copyTo(dst, src map[string]string) {
+	for _, k := range append(slices.Clone(s.keys), s.updated) {
 		v, ok := k.lookup(src)
 		delete(dst, k.name)
 		delete(dst, k.alt)
@@ -406,181 +387,96 @@ func (s *inPlaceState) copyState(dst, src map[string]string) {
 	}
 }
 
-// stateEvidence tells why a copy is considered to have the current state.
-type stateEvidence int
-
-const (
-	stateUnknown stateEvidence = iota
-	stateByTime
-	stateByCount
-)
-
-// current returns which of the copies has the current state. There is one
-// entry per drive, nil if it has no matching copy.
-//
-// An update succeeds only on more than half of the drives. The drives that
-// missed it are hence fewer than that, and a state that more drives have is
-// not outdated. If this doesn't tell, the time of the update does. That can be
-// wrong only for two updates that servers with diverging clocks made in quick
-// succession.
-//
-// Only in-place updates store their time, a new upload of the version doesn't.
-// Unless sameUpload is set the copies are from different uploads, and times
-// tell nothing.
-//
-// The missing copies may make up for a state that has too few now. If such a
-// state has a later time than the one most drives have, that is no evidence.
-//
-// Without evidence the copy is the one that protects the version the most, or
-// else the first one.
-func (s *inPlaceState) current(copies []map[string]string, sameUpload bool) (idx int, evidence stateEvidence) {
-	var distinct, counts []int
-	missing := 0
-next:
-	for i, m := range copies {
-		if m == nil {
-			missing++
-			continue
-		}
-		for j, d := range distinct {
-			if s.equal(copies[d], m) {
-				counts[j]++
-				continue next
+// current returns a copy with the current state, and whether it is known to be.
+// It is if as many copies have it as an update must reach to succeed. Otherwise
+// the update may have failed, or drives with a later one may be missing. Then
+// it is the copy that protects the version the most, or else the first one.
+func (s *inPlaceState) current(copies []map[string]string, writeQuorum int, now time.Time) (current map[string]string, known bool) {
+	current = copies[0]
+	for _, m := range copies {
+		count := 0
+		for _, other := range copies {
+			if s.equal(m, other) {
+				count++
 			}
 		}
-		distinct, counts = append(distinct, i), append(counts, 1)
-	}
-
-	// Without a valid time the state is the one the version was created with.
-	updated := func(d int) time.Time {
-		if !sameUpload {
-			return time.Time{}
+		// There is nothing to decide if all copies agree.
+		if count >= writeQuorum || count == len(copies) {
+			return m, true
 		}
-		t, _ := time.Parse(time.RFC3339Nano, copies[d][s.updated])
-		return t
-	}
-	stricter := func(a, b int) bool {
-		return s.compare != nil && s.compare(copies[a], copies[b]) > 0
-	}
-
-	maxMissed := (len(copies) - 1) / 2
-	proven := 0
-	for j, d := range distinct {
-		if counts[j] > maxMissed {
-			proven++
-			idx = d
+		if s.stricter != nil && s.stricter(m, current, now) {
+			current = m
 		}
 	}
-	if proven == 1 {
-		most := idx
-		evidence = stateByCount
-		for j, d := range distinct {
-			if d != most && counts[j]+missing > maxMissed && updated(d).After(updated(most)) {
-				evidence = stateUnknown
-				if stricter(d, idx) {
-					idx = d
-				}
-			}
-		}
-		return idx, evidence
-	}
-
-	for j, d := range distinct {
-		switch {
-		case j == 0 || updated(d).After(updated(idx)):
-			idx, evidence = d, stateByTime
-		case updated(d).Equal(updated(idx)):
-			evidence = stateUnknown
-			if stricter(d, idx) {
-				idx = d
-			}
-		}
-	}
-	return idx, evidence
+	return current, false
 }
 
-// applyCurrentState returns fi, which is one of the matching copies in metaArr,
-// with the current Object Lock state and tags. The state may come from another
-// copy, but everything that describes how the data is stored is from one copy.
-//
-// The metadata that copies with an outdated state should have is returned in
-// outdated, at the same index. As it replaces what is stored, it isn't based on
-// time alone while copies are missing that may prove otherwise. Tags are left
-// as in fi if there is no evidence which ones are current.
-func applyCurrentState(fi FileInfo, metaArr []FileInfo, matches func(i int) bool) (_ FileInfo, outdated []map[string]string) {
-	copies := make([]map[string]string, len(metaArr))
-	allCopies, sameUpload := true, true
-	for i, meta := range metaArr {
-		if matches(i) && !meta.Deleted && meta.VersionID == fi.VersionID {
-			copies[i] = meta.Metadata
-			if copies[i] == nil {
-				copies[i] = map[string]string{}
-			}
-			sameUpload = sameUpload && meta.DataDir == fi.DataDir
-		}
-		allCopies = allCopies && copies[i] != nil
-	}
-
-	outdated = make([]map[string]string, len(metaArr))
-	var states []*inPlaceState
-	var sources []map[string]string
+// applyCurrentState sets the current Object Lock state and tags in fi, which is
+// the first of the copies. It returns those that aren't known to be current.
+// These must not be written to other drives.
+func applyCurrentState(fi *FileInfo, copies []map[string]string) (unknown []*inPlaceState) {
+	now := UTCNow()
+	cloned := false
 	for _, s := range inPlaceStates {
-		idx, evidence := s.current(copies, sameUpload)
-		if evidence != stateUnknown || s.compare != nil {
-			states, sources = append(states, s), append(sources, copies[idx])
+		current, known := s.current(copies, fi.WriteQuorum(0), now)
+		if !known {
+			unknown = append(unknown, s)
 		}
-		if evidence == stateUnknown || evidence == stateByTime && !allCopies {
+		if s.equal(fi.Metadata, current) {
 			continue
 		}
-		for i, m := range copies {
-			if m == nil || s.equal(m, copies[idx]) {
-				continue
-			}
-			if outdated[i] == nil {
-				outdated[i] = maps.Clone(m)
-			}
-			s.copyState(outdated[i], copies[idx])
+		if !cloned {
+			fi.Metadata = cloneMSS(fi.Metadata)
+			cloned = true
 		}
+		s.copyTo(fi.Metadata, current)
 	}
+	return unknown
+}
 
-	hasStates := func(m map[string]string) bool {
-		for j, s := range states {
-			if !s.equal(m, sources[j]) {
-				return false
-			}
+// withoutStates returns a copy of metadata without the given states. Drives
+// keep the ones they have if they are updated with it.
+func withoutStates(metadata map[string]string, states []*inPlaceState) map[string]string {
+	metadata = cloneMSS(metadata)
+	for _, s := range states {
+		s.copyTo(metadata, nil)
+	}
+	return metadata
+}
+
+// missedUpdate returns the metadata to update a copy with to have the same state
+// as latest, or nil. States that aren't known to be current are left alone.
+//
+// An update can't remove keys. An empty value means the same, except for a time,
+// for which replication uses the ModTime if it is missing.
+func missedUpdate(latest FileInfo, unknown []*inPlaceState, metadata map[string]string) (update map[string]string) {
+	for _, s := range inPlaceStates {
+		if slices.Contains(unknown, s) || s.equal(latest.Metadata, metadata) {
+			continue
 		}
-		return true
-	}
-	if hasStates(fi.Metadata) {
-		return fi, outdated
-	}
-	// Prefer an up to date copy, the rest of its metadata is current as well.
-	// Do not switch to one that stores the data differently.
-	for i, m := range copies {
-		if m != nil && hasStates(m) && metaArr[i].DataDir == fi.DataDir && metaArr[i].ModTime.Equal(fi.ModTime) &&
-			metaArr[i].InlineData() == fi.InlineData() && metaArr[i].Erasure.Equal(fi.Erasure) {
-			return metaArr[i], outdated
+		if update == nil {
+			update = make(map[string]string)
+		}
+		for _, k := range s.keys {
+			update[k.name], _ = k.lookup(latest.Metadata)
+		}
+		if updated, ok := s.updated.lookup(latest.Metadata); ok {
+			update[s.updated.name] = updated
+		} else if _, ok = s.updated.lookup(metadata); ok {
+			update[s.updated.name] = latest.ModTime.UTC().Format(time.RFC3339Nano)
 		}
 	}
-	fi.Metadata = maps.Clone(fi.Metadata)
-	if fi.Metadata == nil {
-		fi.Metadata = map[string]string{}
-	}
-	for j, s := range states {
-		s.copyState(fi.Metadata, sources[j])
-	}
-	return fi, outdated
+	return update
 }
 
 func findFileInfoInQuorum(ctx context.Context, metaArr []FileInfo, modTime time.Time, etag string, quorum int) (FileInfo, error) {
-	fi, _, err := findFileInfoAndOutdated(ctx, metaArr, modTime, etag, quorum)
+	fi, _, err := findFileInfoAndState(ctx, metaArr, modTime, etag, quorum)
 	return fi, err
 }
 
-// findFileInfoAndOutdated returns the FileInfo that a quorum of metaArr agrees
-// on, with the current Object Lock state and tags, see applyCurrentState.
-// outdated is nil if all copies agree on these.
-func findFileInfoAndOutdated(ctx context.Context, metaArr []FileInfo, modTime time.Time, etag string, quorum int) (fi FileInfo, outdated []map[string]string, err error) {
+// findFileInfoAndState returns the FileInfo that a quorum of metaArr agrees on,
+// with the Object Lock state and tags that apply, see applyCurrentState.
+func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.Time, etag string, quorum int) (fi FileInfo, unknown []*inPlaceState, err error) {
 	// with less quorum return error.
 	if quorum < 1 {
 		return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
@@ -663,17 +559,16 @@ func findFileInfoAndOutdated(ctx context.Context, metaArr []FileInfo, modTime ti
 	otherPropsMap := make(counterMap[objProps])
 	var candidate FileInfo
 	var found bool
-	sameState := true
+	copies := make([]map[string]string, 0, len(metaArr))
 	for i, hash := range metaHashes {
 		if hash == maxHash {
 			if metaArr[i].IsValid() {
 				if !found {
 					candidate = metaArr[i]
 					found = true
-				} else if sameState {
-					for _, s := range inPlaceStates {
-						sameState = sameState && s.equal(candidate.Metadata, metaArr[i].Metadata)
-					}
+				}
+				if metaArr[i].VersionID == candidate.VersionID {
+					copies = append(copies, metaArr[i].Metadata)
 				}
 				props := objProps{
 					succModTime: metaArr[i].SuccessorModTime,
@@ -685,8 +580,8 @@ func findFileInfoAndOutdated(ctx context.Context, metaArr []FileInfo, modTime ti
 	}
 
 	if found {
-		if !sameState && !candidate.Deleted {
-			candidate, outdated = applyCurrentState(candidate, metaArr, func(i int) bool { return metaHashes[i] == maxHash })
+		if !candidate.Deleted {
+			unknown = applyCurrentState(&candidate, copies)
 		}
 		// Update candidate FileInfo with succModTime and numVersions in quorum when available
 		if props, ok := otherPropsMap.GetValueWithQuorum(quorum); ok {
@@ -694,7 +589,7 @@ func findFileInfoAndOutdated(ctx context.Context, metaArr []FileInfo, modTime ti
 			candidate.IsLatest = props.succModTime.IsZero()
 			candidate.NumVersions = props.numVersions
 		}
-		return candidate, outdated, nil
+		return candidate, unknown, nil
 	}
 	return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
 }

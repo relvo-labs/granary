@@ -120,22 +120,28 @@ their last update, for example because it was offline. Earlier releases used
 the first matching copy, and healing did not correct it. The storage format,
 the storage RPC and the quorum and error rules are unchanged.
 
-- A state on more drives than can have missed a successful update is current.
-  If there isn't exactly one, the one with the latest stored update time is. If
-  that is also unknown, or contradicts the majority while drives are missing,
-  the stricter retention or legal hold applies until the drives are back. The
-  update time is ignored if drives have copies from different uploads of the
-  version, for example by replication.
-- Tags without evidence which ones are current, such as one current and one
-  outdated copy without update times, are read as before. Update times of tags
-  are only stored for replicated objects.
-- Clock differences between servers matter only for updates of the same state
-  made within that difference, and only while the majority isn't known.
-- Normal and deep healing, including the scanner's, replace the outdated state
-  in `xl.meta` without rewriting object data that is stored in part files. The
-  drive is reported as `missing` before and `ok` after the heal. The first heal
-  after an upgrade writes once per outdated copy. Other metadata, such as the
-  replication status, is not compared.
+- A state is known to be current if as many readable copies have it as an
+  update must reach to succeed (the write quorum of the object, 3 of 4 drives
+  with EC 2+2). Stored update times are not used, as clocks may differ.
+- Otherwise the strictest retention and legal hold of the readable copies
+  apply. After a legal hold or retention was removed, the version may hence
+  still be protected while drives are offline or have not been healed. The
+  same goes for an update that returned an error: a removal may not take
+  effect, and new protection may. Repeat the update once the drives are back.
+- Tags have no strictest value. If it isn't known which ones are current, those
+  of the first matching copy are used, as before.
+- Normal and deep healing, including the scanner's, correct the other copies
+  only if the state is known. Only `xl.meta` is replaced, not object data that
+  is stored in part files. The drive is reported as `missing` before and `ok`
+  after the heal. Other metadata, such as the replication status, is not
+  compared.
+- Unrelated updates of a version, such as its tags or a restore request, leave
+  each drive the state it has if it isn't known which one is current.
+- Operations that write whole copies use the state that applies: healing a
+  drive whose copy is lost or outdated otherwise, storing the data of a
+  restored version, and moving a version to another pool. A removed legal hold
+  or retention may be back for good afterwards if it wasn't known to be
+  removed. Remove it again then.
 - Servers of an earlier release in the same cluster keep reading the first
   copy. Upgrade all servers, then heal affected buckets instead of waiting for
   the scanner, which checks an object only once in many cycles.
