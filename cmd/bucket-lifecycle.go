@@ -25,6 +25,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -369,8 +370,18 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 					}
 					return err
 				}
+				// This free version was read from a single disk. Keep it
+				// for a later attempt unless the removal of the version
+				// it stands for is known to be committed.
+				err := checkTierObjectUnreferenced(es.ctx, es.objAPI, oi)
+				if err != nil {
+					transitionLogIf(es.ctx, err)
+					traceFn(ILMFreeVersionDelete, nil, err)
+					continue
+				}
+
 				// Remove the remote object
-				err := deleteObjectFromRemoteTier(es.ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
+				err = deleteObjectFromRemoteTier(es.ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
 				if ignoreNotFoundErr(err) != nil {
 					transitionLogIf(es.ctx, err)
 					traceFn(ILMFreeVersionDelete, nil, err)
@@ -393,6 +404,88 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 			}
 		}
 	}
+}
+
+// checkTierObjectUnreferenced returns nil only if no version of the object can
+// be read, or healed, that refers to the remote object tracked by the free
+// version oi.
+//
+// A delete that missed write quorum leaves free versions on some disks while
+// the version itself may remain readable from the others. Hence in every pool
+// more than half of the disks must be read and have no version referring to
+// the remote object. How they got there doesn't matter, some may never have had
+// the version. What matters is that fewer than half are left, including those
+// that couldn't be read, while selecting a version takes a read quorum of at
+// least half of the disks for any parity, see listObjectParities.
+//
+// Disks count towards that quorum if they agree on the modification time. If
+// there is no such quorum they may agree on the ETag instead, and a restored
+// copy referring to the remote object then matches another version with the
+// same content, see findFileInfoInQuorum. To rule that out, versions on the
+// disks without reference must have the same modification time on more than half
+// of the disks. Without parity the quorum is all disks, so all are needed.
+func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo) error {
+	z, ok := objAPI.(*erasureServerPools)
+	if !ok {
+		return errServerNotInitialized
+	}
+
+	object := encodeDirObject(oi.Name)
+	lk := z.NewNSLock(oi.Bucket, object)
+	lkctx, err := lk.GetRLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	ctx = lkctx.Context()
+	defer lk.RUnlock(lkctx)
+
+	type versionKey struct {
+		versionID string
+		modTime   int64
+	}
+	for _, pool := range z.serverPools {
+		set := pool.getHashedSet(object)
+		disks := set.getDisks()
+		raw, errs := readAllRawFileInfo(ctx, disks, oi.Bucket, object, false)
+		var unreferenced int
+		versions := make(map[versionKey]int)
+		for i := range disks {
+			switch {
+			case errs[i] == nil:
+				fivs, err := getFileInfoVersions(raw[i].Buf, oi.Bucket, object, false)
+				if err == nil && !slices.ContainsFunc(fivs.Versions, func(fi FileInfo) bool {
+					return fi.TransitionedObjName == oi.TransitionedObject.Name && fi.TransitionTier == oi.TransitionedObject.Tier
+				}) {
+					unreferenced++
+					for _, fi := range fivs.Versions {
+						versions[versionKey{fi.VersionID, fi.ModTime.UnixNano()}]++
+					}
+				}
+				metaDataPoolPut(raw[i].Buf)
+			case errors.Is(errs[i], errFileNotFound):
+				unreferenced++
+			case errors.Is(errs[i], errVolumeNotFound):
+				// A drive that just went missing may report this too, make
+				// sure that it is only the bucket that doesn't exist.
+				if _, err := disks[i].StatVol(ctx, minioMetaBucket); err == nil {
+					unreferenced++
+				}
+			}
+		}
+
+		confirmed := unreferenced == len(disks)
+		if !confirmed && set.defaultParityCount > 0 {
+			confirmed = unreferenced > len(disks)/2
+			for _, count := range versions {
+				confirmed = confirmed && count > len(disks)/2
+			}
+		}
+		if !confirmed {
+			return fmt.Errorf("Keeping remote object of %s/%s on tier %s: unable to confirm that it is no longer in use, not referred to by %d of %d disks",
+				oi.Bucket, oi.Name, oi.TransitionedObject.Tier, unreferenced, len(disks))
+		}
+	}
+	return nil
 }
 
 func initBackgroundExpiry(ctx context.Context, objectAPI ObjectLayer) {
@@ -610,8 +703,9 @@ func enqueueTransitionImmediate(obj ObjectInfo, src lcEventSrc) {
 func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *ObjectInfo, lcEvent lifecycle.Event, src lcEventSrc) error {
 	traceFn := globalLifecycleSys.trace(*oi)
 	opts := ObjectOptions{
-		Versioned:  globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
-		Expiration: ExpirationOptions{Expire: true},
+		Versioned:        globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
+		VersionSuspended: globalBucketVersioningSys.PrefixSuspended(oi.Bucket, oi.Name),
+		Expiration:       ExpirationOptions{Expire: true},
 	}
 	if lcEvent.Action.DeleteVersioned() {
 		opts.VersionID = oi.VersionID
@@ -622,6 +716,10 @@ func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *Ob
 		// from the source, while leaving metadata behind. The data on
 		// transitioned tier lies untouched and still accessible
 		opts.Transition.ExpireRestored = true
+		// Always name the restored version. Without it, expiring the
+		// restored copy of the current version in a versioned bucket is
+		// handled as a regular delete and adds a delete marker.
+		opts.VersionID = oi.VersionID
 		_, err := objectAPI.DeleteObject(ctx, oi.Bucket, oi.Name, opts)
 		if err == nil {
 			// TODO consider including expiry of restored object to events we
@@ -631,17 +729,12 @@ func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *Ob
 		return err
 	}
 
-	// Delete remote object from warm-tier
-	err := deleteObjectFromRemoteTier(ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
-	if err == nil {
-		// Skip adding free version since we successfully deleted the
-		// remote object
-		opts.SkipFreeVersion = true
-	} else {
-		transitionLogIf(ctx, err)
-	}
-
-	// Now, delete object from hot-tier namespace
+	// Delete object from hot-tier namespace only. oi is the result of an
+	// earlier scan, so it can't tell whether the remote object is still
+	// needed: this delete may only add a delete marker, or be rejected.
+	// If it does remove the version, the same xl.meta update adds a free
+	// version, from which the scanner removes the remote object, retrying
+	// until it succeeds.
 	if _, err := objectAPI.DeleteObject(ctx, oi.Bucket, oi.Name, opts); err != nil {
 		return err
 	}
