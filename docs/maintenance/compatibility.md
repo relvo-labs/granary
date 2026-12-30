@@ -94,9 +94,18 @@ unprotected versions continue to accept replica content.
 Synchronizing the metadata of a destination version that a lifecycle rule has
 moved to a remote tier leaves its content in that tier. If the version was
 restored, the temporary copy and its expiry date are kept as well. The requested
-storage class is compared with the class stored for the version. A tier name,
-which a restore stores in its place, counts as the default class. Asking for
-another class is a content write.
+storage class, from the header or the query, is compared with the class stored
+for the version. A tier name, which a restore stores in its place, counts as the
+default class. Asking for another class is a content write.
+
+Restoring a version from a remote tier no longer changes what identifies it: the
+ETag, size, parts, `Expires` and modification time stay the same, also after the
+restored copy expired. Earlier releases changed the ETag of encrypted and
+compressed versions, and the reported size of some multipart ones, so that
+replication sent their content again. They also lost `Expires`, could fail to
+restore compressed multipart versions, and restored a null version as a new
+version if the bucket was versioned. A restore still removes the tags of the
+version.
 
 Metadata replication treats the lock of the destination version as follows
 (issues #178 and #194):
@@ -118,6 +127,16 @@ When upgrading:
 - **Compare the retention of replicated versions on both sides.** A replica
   that already lost its retention does not get it back by itself; set the
   retention again, on the source with a new timestamp or on the destination.
+- **Check encrypted and compressed versions that an earlier release restored from
+  a tier, on either side.** They keep the changed ETag, also after the restored
+  copy expired, and cannot be repaired automatically. Replication still takes
+  them for new content, which a protected destination version rejects: tag
+  changes, retention extensions and legal holds do not reach it, and the
+  replication status is `FAILED`. Such versions have a different ETag or size on
+  each side. Set the retention and the legal hold on the destination by hand,
+  and repeat that for every later change. Unprotected destination versions are
+  replaced by the next synchronization, which moves their content out of the
+  tier.
 - Review replication failures and resync or repair workflows that previously
   replaced protected destination content. Such conflicts now fail with the
   existing WORM error and require manual resolution; periodic retries do not
@@ -133,13 +152,21 @@ Known limitations for protected destination versions:
   extensions and legal holds do not reach it. Apply them on the destination as
   well. Unprotected versions, other encryption types, unencrypted objects and
   the default mode are not affected.
+- **Compressed and encrypted versions.** Objects that were uploaded in a single
+  request and are both compressed and encrypted with SSE-S3 or SSE-KMS are always
+  replicated as a whole, whether or not they were in a tier. A protected
+  destination version rejects that, so tag changes, retention extensions and
+  legal holds do not reach it. Earlier releases replaced the protected content
+  instead. Apply the changes on the destination as well. Compression of encrypted
+  objects is off by default (`MINIO_COMPRESSION_ALLOW_ENCRYPTION`).
 - **Restored source versions.** After a source version of the default storage
   class was restored from a remote tier, replication sends the name of the tier
-  as its storage class, also when the restored copy has expired. The destination
-  rejects such metadata updates with `InvalidStorageClass`, whether or not the
-  version is protected, unless a storage class is configured for the replication
-  target. Apply the changes on the destination as well. Earlier releases behave
-  the same.
+  as its storage class, also when the restored copy has expired (issue #229). The
+  destination rejects such metadata updates with `InvalidStorageClass`, whether
+  or not the version is protected. Setting a storage class for the replication
+  target avoids this; otherwise apply the changes on the destination as well.
+  Earlier releases also rejected them for unencrypted versions, but accepted them
+  for some encrypted and compressed ones by writing the content again.
 - **Identical content.** Sending the content of an existing protected version
   again as a replica returns the WORM error (`400`) instead of `412
   PreconditionFailed`. The stored version is unchanged in both cases.
