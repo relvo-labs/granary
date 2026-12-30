@@ -25,10 +25,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/minio/madmin-go/v3"
+	xnet "github.com/minio/pkg/v3/net"
 	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/config/storageclass"
+	"github.com/relvo-labs/granary/internal/grid"
 )
 
 const (
@@ -876,27 +878,69 @@ func TestDecommissionKeepsNestedObjects(t *testing.T) {
 	f.requireMoved(t)
 }
 
-// TestRebalanceKeepsNestedObjects rebalances a bucket with nested objects.
+// rebalance starts a rebalance of the first pool like the admin API does, waits
+// for it to end and returns the stats of that pool.
+func (f *delAllFixture) rebalance(t *testing.T) rebalanceStats {
+	t.Helper()
+	if f.z.IsRebalanceStarted(t.Context()) {
+		t.Fatal("a rebalance is already started")
+	}
+	if _, err := f.z.initRebalanceMeta(t.Context(), []string{delAllBucket}); err != nil {
+		t.Fatal(err)
+	}
+	// All pools are on the same file system here, so choose the pool to empty.
+	f.z.rebalMu.Lock()
+	f.z.rebalMeta.PercentFreeGoal = 10 // never reached
+	for i, ps := range f.z.rebalMeta.PoolStats {
+		ps.InitFreeSpace, ps.InitCapacity = 0, 1<<40
+		ps.Participating, ps.Info = i == 0, rebalanceInfo{}
+		if i == 0 {
+			ps.Info = rebalanceInfo{StartTime: time.Now(), Status: rebalStarted}
+		}
+	}
+	err := f.z.rebalMeta.save(t.Context(), f.z.serverPools[0])
+	f.z.rebalMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := globalEndpoints
+	defer func() { globalEndpoints = prev }()
+	globalEndpoints = mustGetPoolEndpoints(0, f.dirs[:4]...)
+	globalEndpoints = append(globalEndpoints, mustGetPoolEndpoints(1, f.dirs[4:]...)...)
+	f.z.StartRebalance()
+
+	// The status is final once it has been saved.
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		var saved rebalanceMeta
+		if err := saved.load(t.Context(), f.z.serverPools[0]); err == nil && saved.PoolStats[0].Info.Status != rebalStarted {
+			return *saved.PoolStats[0]
+		}
+	}
+	t.Fatal("rebalance doesn't end")
+	return rebalanceStats{}
+}
+
+// TestRebalanceKeepsNestedObjects rebalances a bucket with nested objects. As
+// listing doesn't descend into an object, objects nested below another one in
+// the same erasure set can remain in the source pool. They stay readable, and
+// are moved the next time.
 func TestRebalanceKeepsNestedObjects(t *testing.T) {
 	f := newDelAllFixture(t, 4, 4)
 	f.putNested(t, f.z.serverPools[0])
 	delAllPut(t, f.z.serverPools[0], delAllObject, delAllLarge, ObjectOptions{Versioned: true})
-	f.z.rebalMu.Lock()
-	f.z.rebalMeta = &rebalanceMeta{
-		PercentFreeGoal: 10, // never reached
-		PoolStats: []*rebalanceStats{
-			{Participating: true, InitCapacity: 1 << 40, Info: rebalanceInfo{Status: rebalStarted}},
-			{InitCapacity: 1 << 40},
-		},
-	}
-	f.z.rebalMu.Unlock()
-
 	for run := 1; run <= 3; run++ {
-		if err := f.z.rebalanceBucket(t.Context(), delAllBucket, 0); err != nil {
-			t.Fatal(err)
+		stats := f.rebalance(t)
+		if stats.Info.Status != rebalCompleted {
+			t.Errorf("run %d: unexpected status %v", run, stats.Info.Status)
 		}
 		f.requireNested(t, 1)
-		t.Logf("run %d: %d files and directories in total", run, len(f.tree(t)))
+		var left int
+		for _, name := range append(delAllNested(), delAllObject) {
+			if _, err := f.z.serverPools[0].GetObjectInfo(t.Context(), delAllBucket, encodeDirObject(name), ObjectOptions{}); err == nil {
+				left++
+			}
+		}
+		t.Logf("run %d: status %v, %d objects moved, %d left in the source pool", run, stats.Info.Status, stats.NumObjects, left)
 	}
 	f.requireMoved(t)
 }
@@ -1322,39 +1366,6 @@ func TestRebalanceSourceCleanupFails(t *testing.T) {
 		want.NumVersions += 2
 		want.Bytes += 2 * 2 * delAllLarge // two data and two parity drives
 	}
-	// run rebalances the pool the way it is started, returning its stats.
-	run := func() rebalanceStats {
-		f.z.rebalMu.Lock()
-		f.z.rebalMeta = &rebalanceMeta{
-			PercentFreeGoal: 10, // never reached
-			PoolStats: []*rebalanceStats{
-				{Participating: true, InitCapacity: 1 << 40, Buckets: []string{delAllBucket}, Info: rebalanceInfo{Status: rebalStarted}},
-				{InitCapacity: 1 << 40},
-			},
-		}
-		err := f.z.rebalMeta.save(t.Context(), f.z.serverPools[0])
-		f.z.rebalMu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = f.z.rebalanceBuckets(t.Context(), 0)
-		deadline := time.Now().Add(time.Minute)
-		for {
-			f.z.rebalMu.RLock()
-			stats := *f.z.rebalMeta.PoolStats[0]
-			f.z.rebalMu.RUnlock()
-			if stats.Info.Status != rebalStarted {
-				if (err != nil) != (stats.Info.Status == rebalFailed) {
-					t.Errorf("unexpected status %v with error %v", stats.Info.Status, err)
-				}
-				return stats
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("rebalance doesn't end")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
 	requireReadable := func() {
 		t.Helper()
 		for _, name := range []string{"x", "y"} {
@@ -1368,7 +1379,7 @@ func TestRebalanceSourceCleanupFails(t *testing.T) {
 		faulty[i] = &delAllSourceDisk{StorageAPI: disks[i]}
 	}
 	f.setDisks(faulty)
-	stats := run()
+	stats := f.rebalance(t)
 	if stats.Info.Status != rebalFailed || !slices.Contains(stats.Buckets, delAllBucket) || len(stats.RebalancedBuckets) != 0 {
 		t.Errorf("expected a failed rebalance with a pending bucket, got %v, pending %v, done %v", stats.Info.Status, stats.Buckets, stats.RebalancedBuckets)
 	}
@@ -1377,8 +1388,22 @@ func TestRebalanceSourceCleanupFails(t *testing.T) {
 	}
 	requireReadable()
 
+	// It counts as started until it is stopped, and doesn't continue by itself.
 	f.setDisks(disks)
-	stats = run()
+	if !f.z.IsRebalanceStarted(t.Context()) {
+		t.Error("expected that a failed rebalance has to be stopped first")
+	}
+	f.z.StartRebalance()
+	if err := f.z.StopRebalance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.z.saveRebalanceStats(t.Context(), 0, rebalSaveStoppedAt); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.z.rebalMeta.PoolStats[0]; got.Info.Status != rebalFailed || got.NumObjects != 0 {
+		t.Errorf("expected that nothing was done, got %v, %d objects", got.Info.Status, got.NumObjects)
+	}
+	stats = f.rebalance(t)
 	if stats.Info.Status != rebalCompleted || len(stats.Buckets) != 0 || !slices.Contains(stats.RebalancedBuckets, delAllBucket) {
 		t.Errorf("expected a completed rebalance, got %v, pending %v, done %v", stats.Info.Status, stats.Buckets, stats.RebalancedBuckets)
 	}
@@ -1408,4 +1433,149 @@ func (d *delAllSourceDisk) RenameFile(ctx context.Context, srcVolume, srcPath, d
 		return errFileAccessDenied
 	}
 	return d.StorageAPI.RenameFile(ctx, srcVolume, srcPath, dstVolume, dstPath)
+}
+
+// delAllFullDisk has no space or inodes left for a temporary directory.
+type delAllFullDisk struct{ StorageAPI }
+
+func (d *delAllFullDisk) RenameFile(ctx context.Context, srcVolume, srcPath, dstVolume, dstPath string) error {
+	if dstVolume == minioMetaTmpBucket {
+		return errDiskFull
+	}
+	return d.StorageAPI.RenameFile(ctx, srcVolume, srcPath, dstVolume, dstPath)
+}
+
+// TestDeleteAllVersionsDiskFull verifies that objects can be deleted from full
+// drives, but only if enough drives take part.
+func TestDeleteAllVersionsDiskFull(t *testing.T) {
+	for _, tc := range []struct {
+		full, failing int
+		deleted       bool
+	}{
+		{1, 0, true},
+		{2, 0, true},
+		{4, 0, true},
+		{1, 1, true},
+		{3, 1, true},
+		{1, 2, false},
+		{2, 2, false},
+	} {
+		t.Run(fmt.Sprintf("%d full and %d failing of 4 drives", tc.full, tc.failing), func(t *testing.T) {
+			f := newDelAllFixture(t, 4) // write quorum is 3
+			nested := map[string]int{delAllPut(t, f.obj, "a/b", delAllLarge, ObjectOptions{Versioned: true}).VersionID: delAllLarge}
+			before := f.tree(t)
+			versions := f.putVersions(t)
+			stored := f.tree(t)
+
+			disks := slices.Clone(f.set().getDisks())
+			faulty := slices.Clone(disks)
+			for i := range tc.full {
+				faulty[i] = &delAllFullDisk{StorageAPI: disks[i]}
+			}
+			for i := range tc.failing {
+				faulty[tc.full+i] = &delAllFaultyDisk{StorageAPI: disks[tc.full+i]}
+			}
+			f.setDisks(faulty)
+			_, err := f.obj.DeleteObject(t.Context(), delAllBucket, delAllObject, delAllOpts)
+			f.requireReadable(t, "a/b", nested)
+			f.requireNoTemporaryMetadata(t)
+			if !tc.deleted {
+				if !isErrWriteQuorum(err) {
+					t.Errorf("expected a write quorum error, got %v", err)
+				}
+				requireSameTree(t, stored, f.tree(t))
+				f.requireReadable(t, delAllObject, versions)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.requireGone(t, delAllObject)
+			f.setDisks(disks)
+			if tc.failing > 0 {
+				f.deleteAll(t, delAllObject)
+			}
+			requireSameTree(t, before, f.tree(t))
+		})
+	}
+}
+
+// TestDeleteUserDegradedPool deletes an IAM user while one of two pools has no
+// write quorum. Files in .minio.sys are deleted from the drives that are online
+// regardless of quorum, so that the other servers are told to forget the user.
+func TestDeleteUserDegradedPool(t *testing.T) {
+	for _, withFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pool has the user %v", withFile), func(t *testing.T) {
+			const accessKey = "p209-test-user"
+			f := newDelAllFixture(t, 4, 4)
+			if err := newTestConfig(globalMinioDefaultRegion, f.obj); err != nil {
+				t.Fatal(err)
+			}
+			prevIAM, prevNotify := globalIAMSys, globalNotificationSys
+			t.Cleanup(func() { globalIAMSys, globalNotificationSys = prevIAM, prevNotify })
+			globalIAMSys, globalNotificationSys = NewIAMSys(), &NotificationSys{}
+			globalIAMSys.Init(t.Context(), f.obj, nil, time.Hour)
+			if _, err := globalIAMSys.CreateUser(t.Context(), accessKey, madmin.AddOrUpdateUserReq{
+				SecretKey: "p209-test-secret", Status: madmin.AccountEnabled,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// The other server is only asked to forget the user.
+			tg, err := grid.SetupTestGrid(2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tg.Cleanup)
+			told := make(chan string, 1)
+			if err = deleteUserRPC.Register(tg.Managers[1], func(mss *grid.MSS) (grid.NoPayload, *grid.RemoteErr) {
+				told <- mss.Get(peerRESTUser)
+				return grid.NewNPErr(nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			host, err := xnet.ParseHost(strings.TrimPrefix(tg.Hosts[1], "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			globalNotificationSys.peerClients = []*peerRESTClient{{
+				host:     host,
+				gridConn: func() *grid.Connection { return tg.Managers[0].Connection(tg.Hosts[1]) },
+			}}
+
+			identity := func(drive int) bool {
+				_, err := os.Stat(filepath.Join(f.dirs[drive], minioMetaBucket, getUserIdentityPath(accessKey, regUser), xlStorageFormatFile))
+				return err == nil
+			}
+			degraded := 0
+			if identity(0) != withFile {
+				degraded = 1
+			}
+			sets := f.z.serverPools[degraded]
+			sets.erasureDisksMu.Lock()
+			clear(sets.erasureDisks[0][:2])
+			sets.erasureDisksMu.Unlock()
+
+			if err = globalIAMSys.DeleteUser(t.Context(), accessKey, true); err != nil {
+				t.Errorf("delete user: %v", err)
+			}
+			select {
+			case got := <-told:
+				if got != accessKey {
+					t.Errorf("unexpected user %q", got)
+				}
+			default:
+				t.Error("the other server wasn't told")
+			}
+			if _, ok := globalIAMSys.GetUser(t.Context(), accessKey); ok {
+				t.Error("the user still exists")
+			}
+			for drive := range f.dirs {
+				offline := withFile && drive/4 == degraded && drive%4 < 2
+				if identity(drive) != offline {
+					t.Errorf("drive %d: has the user: %v", drive, !offline)
+				}
+			}
+		})
+	}
 }
