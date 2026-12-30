@@ -144,6 +144,18 @@ a very large number of days. Check policies that use this key:
   `s3:BypassGovernanceRetention`. To deny every removal, add a Deny with
   `NumericEquals` 0.
 
+Such a request has no mode and no date. Conditions on `s3:object-lock-mode`
+and `s3:object-lock-retain-until-date` are evaluated twice for it, for each
+required action: with the empty mode and zero date (`0001-01-01T00:00:00.000Z`)
+that earlier releases used, and with both keys absent. Both evaluations must
+allow the request:
+
+- A Deny that matches either form denies removing a retention, for example
+  `Null` true or `DateLessThan` a past date.
+- Each form must be matched by an Allow. `Null` false, `StringEquals` with an empty
+  mode, or `DateLessThan` alone no longer allows it. To allow only removals,
+  use `NumericEquals` 0 on `s3:object-lock-remaining-retention-days`.
+
 The number of days is calculated from the retain-until date in milliseconds,
 as it is stored, and has no upper limit. Earlier releases never evaluated more
 than 106752 days (about 292 years), so a higher maximum had no effect. Identity claims with the name of an Object Lock condition key
@@ -165,3 +177,7 @@ rejected with HTTP 400.
 
 Retention that an earlier release stored with such a date is not repaired: it
 still counts as expired. Set a new retain-until date on affected versions.
+
+A `PutObjectRetention` body with a date but no mode is always rejected with
+HTTP 400. Earlier releases took the date `0001-01-01T00:00:00Z` without a mode
+as a request to remove the retention.

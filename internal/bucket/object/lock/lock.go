@@ -439,19 +439,27 @@ const maxObjectRetentionSize = 1 << 12
 
 // ParseObjectRetention constructs ObjectRetention struct from xml input
 func ParseObjectRetention(reader io.Reader) (*ObjectRetention, error) {
-	ret := ObjectRetention{}
-	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectRetentionSize)).Decode(&ret); err != nil {
+	// A date can be the zero time once it is cut to milliseconds. Use a pointer
+	// to tell it from a missing one, which removes the retention.
+	var body struct {
+		XMLNS           string         `xml:"xmlns,attr"`
+		XMLName         xml.Name       `xml:"Retention"`
+		Mode            RetMode        `xml:"Mode"`
+		RetainUntilDate *RetentionDate `xml:"RetainUntilDate"`
+	}
+	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectRetentionSize)).Decode(&body); err != nil {
 		return nil, err
+	}
+	ret := ObjectRetention{XMLNS: body.XMLNS, XMLName: body.XMLName, Mode: body.Mode}
+	hasDate := body.RetainUntilDate != nil
+	if hasDate {
+		ret.RetainUntilDate = *body.RetainUntilDate
 	}
 	if ret.Mode != "" && !ret.Mode.Valid() {
 		return &ret, ErrUnknownWORMModeDirective
 	}
 
-	if ret.Mode.Valid() && ret.RetainUntilDate.IsZero() {
-		return &ret, ErrMalformedXML
-	}
-
-	if !ret.Mode.Valid() && !ret.RetainUntilDate.IsZero() {
+	if ret.Mode.Valid() != hasDate {
 		return &ret, ErrMalformedXML
 	}
 
@@ -461,7 +469,7 @@ func ParseObjectRetention(reader io.Reader) (*ObjectRetention, error) {
 		return &ret, ErrPastObjectLockRetainDate
 	}
 
-	if !ret.RetainUntilDate.IsZero() && ret.RetainUntilDate.Before(t) {
+	if hasDate && ret.RetainUntilDate.Before(t) {
 		return &ret, ErrPastObjectLockRetainDate
 	}
 

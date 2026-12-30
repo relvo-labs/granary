@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -717,23 +718,35 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 	conditions["object-lock-retain-until-date"] = []string{amztime.ISO8601Format(retDate.UTC())}
 	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
 	delete(conditions, "object-lock-legal-hold") // this request applies no legal hold
-	args := policy.Args{
-		AccountName:     cred.AccessKey,
-		Groups:          cred.Groups,
-		Action:          policy.PutObjectRetentionAction,
-		BucketName:      bucketName,
-		ConditionValues: conditions,
-		ObjectName:      objectName,
-		IsOwner:         owner,
-		Claims:          cred.Claims,
+	evaluations := []map[string][]string{conditions}
+	if !retMode.Valid() {
+		// Removing the retention applies no mode and no date, so Null conditions
+		// must see both as absent. Date conditions never match an absent key,
+		// though: a Deny with DateLessThan matches only the zero date that
+		// earlier releases evaluated. Require both forms to be allowed.
+		absent := maps.Clone(conditions)
+		delete(absent, "object-lock-mode")
+		delete(absent, "object-lock-retain-until-date")
+		evaluations = append(evaluations, absent)
 	}
-	if !globalIAMSys.IsAllowed(args) {
-		return ErrAccessDenied
-	}
+	actions := []policy.Action{policy.PutObjectRetentionAction}
 	if bypassGovernance {
-		args.Action = policy.BypassGovernanceRetentionAction
-		if !globalIAMSys.IsAllowed(args) {
-			return ErrAccessDenied
+		actions = append(actions, policy.BypassGovernanceRetentionAction)
+	}
+	for _, values := range evaluations {
+		for _, action := range actions {
+			if !globalIAMSys.IsAllowed(policy.Args{
+				AccountName:     cred.AccessKey,
+				Groups:          cred.Groups,
+				Action:          action,
+				BucketName:      bucketName,
+				ConditionValues: values,
+				ObjectName:      objectName,
+				IsOwner:         owner,
+				Claims:          cred.Claims,
+			}) {
+				return ErrAccessDenied
+			}
 		}
 	}
 	return ErrNone
