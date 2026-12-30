@@ -911,9 +911,10 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 		globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 	}
 
-	meta, err := globalBucketMetadataSys.Get(bucket)
+	// The settings in memory may be outdated, do not write those back.
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 	if err != nil {
-		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
+		return wrapSRErr(c.annotateErr(makeBucketWithVersion, errBucketSettingsUnreadable))
 	}
 
 	meta.SetCreatedAt(opts.CreatedAt)

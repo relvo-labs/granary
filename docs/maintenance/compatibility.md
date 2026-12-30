@@ -122,13 +122,18 @@ get default settings, delete and recreate the bucket.
 
 - Only a bucket without any stored settings, such as one from a very old
   release that was never configured, is initialized as requested.
-- If the stored settings cannot be read, the request fails and changes
-  nothing.
+- If the stored settings cannot be read before the creation, the request fails
+  with HTTP 500 and changes nothing.
 - With site replication, creating a bucket again sends the peers its stored
   object lock state, not the requested one. An existing default retention and
   excluded versioning prefixes are kept. As before, peers take over the
-  creation time and enable versioning. If the stored state cannot be read, the
-  peers are not contacted, and a force create returns HTTP 503.
+  creation time and enable versioning.
+- With site replication, a force create reads the settings a second time after
+  the creation. If that fails it returns HTTP 503 and does not contact the
+  peers. Missing volumes may have been created by then; the settings are
+  unchanged. Repeat the request to complete it.
+- Metadata import skips a bucket, and reports it as failed, if its settings
+  cannot be read after it was created or found to exist.
 - Importing an object lock configuration also enables versioning if the bucket
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer

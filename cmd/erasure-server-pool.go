@@ -851,18 +851,30 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 // errBucketSettingsUnreadable hides the cause, which can quote stored settings.
 var errBucketSettingsUnreadable = errors.New("unable to read the existing bucket settings")
 
-// loadExistingBucketMetadata loads the stored settings of a bucket and migrates
-// legacy ones. found is false only if there are definitely none.
+// loadExistingBucketMetadata loads the stored settings of a bucket, or migrates
+// legacy ones. found is false only if there are definitely none. The metadata
+// is read once, as other nodes may store settings at any time.
 func (z *erasureServerPools) loadExistingBucketMetadata(ctx context.Context, bucket string) (meta BucketMetadata, found bool, err error) {
-	if meta, err = loadBucketMetadata(ctx, z, bucket); err != nil {
+	meta, err = readBucketMetadata(ctx, z, bucket)
+	if errors.Is(err, errConfigNotFound) {
+		var legacy map[string][]byte
+		if legacy, err = meta.getAllLegacyConfigs(ctx, z); err == nil {
+			if len(legacy) == 0 {
+				return meta, false, nil
+			}
+			err = meta.convertLegacyConfigs(ctx, z, legacy)
+		}
+	} else if err == nil {
+		meta.defaultTimestamps()
+		err = meta.parseAllConfigs(ctx, z)
+	}
+	if err == nil {
+		err = meta.migrateTargetConfig(ctx, z)
+	}
+	if err != nil {
 		return meta, false, errBucketSettingsUnreadable
 	}
-	// Loading succeeds without any settings, and a migration stores this file.
-	_, err = readConfig(ctx, z, path.Join(bucketMetaPrefix, bucket, bucketMetadataFile))
-	if err != nil && !errors.Is(err, errConfigNotFound) {
-		return meta, false, errBucketSettingsUnreadable
-	}
-	return meta, err == nil, nil
+	return meta, true, nil
 }
 
 // MakeBucket - creates a new bucket across all serverPools simultaneously
@@ -889,6 +901,7 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		}
 	}
 
+	saveOpts := ObjectOptions{MaxParity: true}
 	if opts.ForceCreate && !isMinioMetaBucketName(bucket) {
 		meta, found, err := z.loadExistingBucketMetadata(ctx, bucket)
 		if err != nil {
@@ -898,15 +911,18 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 			if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
 				return err
 			}
-			// Settings in memory may be newer than what was read above.
+			// Settings in memory may be newer than what was read above. Without
+			// a creation time a regular load still has to look for legacy ones.
 			sys := globalBucketMetadataSys
 			sys.Lock()
-			if _, ok := sys.metadataMap[bucket]; !ok {
+			if _, ok := sys.metadataMap[bucket]; !ok && !meta.Created.IsZero() {
 				sys.metadataMap[bucket] = meta
 			}
 			sys.Unlock()
 			return nil
 		}
+		// Do not replace settings that another node stores from now on.
+		saveOpts.CheckPrecondFn = func(oi ObjectInfo) bool { return oi.Size > 0 }
 	}
 
 	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
@@ -934,7 +950,11 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		meta.VersioningConfigXML = enabledBucketVersioningConfig
 	}
 
-	if err := meta.Save(context.Background(), z); err != nil {
+	if err := meta.saveWithOpts(context.Background(), z, saveOpts); err != nil {
+		if isErrPreconditionFailed(err) {
+			opts.NoLock = true // still held
+			return z.MakeBucket(ctx, bucket, opts)
+		}
 		return toObjectErr(err, bucket)
 	}
 
