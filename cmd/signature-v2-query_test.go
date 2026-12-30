@@ -197,7 +197,7 @@ func testAPIPresignedV2Query(obj ObjectLayer, instance, bucket string, router ht
 		},
 	} {
 		t.Run(instance+"/version/"+name, func(t *testing.T) {
-			object := "version-" + name
+			object := "version-" + name + "/object" // no name is a prefix of another
 			signed, other := put(t, object, "signed"), put(t, object, "other")
 			want := minioHeaderVersions(t, obj, bucket, object)
 			target := makeTestTargetURL("", bucket, object, url.Values{"versionId": {signed.VersionID}})
