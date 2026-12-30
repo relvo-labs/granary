@@ -119,8 +119,11 @@ below the directory of `a`, where the data directories of `a` also have UUID
 names. Since [issue #251](https://github.com/relvo-labs/granary/issues/251), the
 cleanup of abandoned data, which is part of scanning and healing, no longer
 removes such objects. A directory is only removed if it has nothing but object
-data in it. If it has anything else or can't be read, it is kept, so some
-abandoned data may continue to take up space.
+data in it. If it has anything else, such as a symbolic link, or can't be read,
+it is kept, so some abandoned data may continue to take up space.
+
+The files of such a directory are deleted one by one. They no longer go through
+the trash in `.minio.sys/tmp/.trash`, so the space is free right away.
 
 Objects in the early `xl.json` format are not covered. Deleting or overwriting
 one can still remove objects nested below its name; see

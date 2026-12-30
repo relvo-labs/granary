@@ -3566,17 +3566,22 @@ func isDataDirFile(name string) bool {
 // Directories that can't be accessed are skipped. Any other error, including a
 // timeout, is likely to affect the whole drive. The rest is left to a later call
 // then, instead of piling up more blocked operations.
+// The first directory is handled even if ctx is canceled already. Otherwise there
+// would never be any progress if listing the directories takes too long.
 func removeAbandonedDirs(ctx context.Context, objectDir string, names map[string]struct{}, remove func(ctx context.Context, dir string) error) error {
 	var checked int
 	for name := range names {
 		if checked++; checked > maxAbandonedDirChecks {
 			break
 		}
-		if contextCanceled(ctx) {
+		dirCtx := ctx
+		if checked == 1 {
+			dirCtx = context.WithoutCancel(ctx)
+		} else if contextCanceled(ctx) {
 			return ctx.Err()
 		}
 		dir := pathJoin(objectDir, name)
-		_, err := xioutil.WithDeadline(ctx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
+		_, err := xioutil.WithDeadline(dirCtx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, remove(ctx, dir)
 		})
 		diskHealthCheckOK(ctx, err)
@@ -3594,62 +3599,55 @@ func removeAbandonedDirs(ctx context.Context, objectDir string, names map[string
 // removeAbandonedDir removes dir, which has the name of a data directory that no
 // version refers to. It may also be the path of other objects, since S3 allows
 // an object "a" next to "a/<uuid>" and "a/<uuid>/b". So it is left alone unless
-// it has nothing but data, and is never removed recursively, because an object
-// may be stored there in the meantime.
+// it has nothing but data.
+//
+// An object may be stored there in the meantime, even under the name of a file.
+// So nothing is moved or removed recursively: Unlink fails for a directory,
+// unlike Remove, and Rmdir fails unless it is empty.
 //
 // It can stop halfway. What is left is still not referenced.
 func (s *xlStorage) removeAbandonedDir(ctx context.Context, dir string) error {
+	f, err := Open(dir)
+	if osIsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer f.Close()
+
 	var files []string
-	var other bool
-	if err := readDirFn(dir, func(name string, typ os.FileMode) error {
-		if !typ.IsRegular() || !isDataDirFile(name) {
-			other = true
-			return errDoneForNow
+	for err == nil {
+		// Unlike readDirFn this doesn't follow links.
+		var entries []os.DirEntry
+		entries, err = f.ReadDir(1000)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !isDataDirFile(entry.Name()) {
+				return nil
+			}
+			files = append(files, entry.Name())
 		}
-		files = append(files, name)
-		return nil
-	}); err != nil {
-		return err
 	}
-	if other {
-		return nil
+	if err != io.EOF {
+		return osErrToFileErr(err)
 	}
-	if len(files) > 0 && !contextCanceled(ctx) {
-		// The files become a single entry in the trash.
-		target := pathutil.Join(s.drivePath, minioMetaTmpDeletedBucket, mustGetUUID())
-		err := mkdirAll(target, 0o777, pathutil.Join(s.drivePath, minioMetaBucket))
-		full := errors.Is(err, errDiskFull)
-		if err != nil && !full {
-			return err
+	f.Close() // Windows can't remove an open directory.
+	for _, name := range files {
+		if contextCanceled(ctx) {
+			return ctx.Err()
 		}
-		defer func() {
-			select {
-			case s.immediatePurge <- target:
-			default:
-				// Left to the regular cleanup of the trash.
-			}
-		}()
-		for _, name := range files {
-			if contextCanceled(ctx) {
-				return ctx.Err()
-			}
-			if !full {
-				err = Rename(pathJoin(dir, name), pathJoin(target, name))
-				full = isSysErrNoSpace(err)
-			}
-			if full {
-				// Without space for a rename it can still be removed.
-				err = Remove(pathJoin(dir, name))
-			}
-			if err != nil && !osIsNotExist(err) {
-				return osErrToFileErr(err)
-			}
+		err := syscall.Unlink(pathJoin(dir, name))
+		if isSysErrIsDir(err) {
+			return nil // The path of another object by now.
+		}
+		if err != nil && !osIsNotExist(err) {
+			return osErrToFileErr(err)
 		}
 	}
 	if contextCanceled(ctx) {
 		return ctx.Err()
 	}
-	if err := Remove(dir); err != nil && !osIsNotExist(err) && !isSysErrNotEmpty(err) {
+	if err := syscall.Rmdir(dir); err != nil && !osIsNotExist(err) && !isSysErrNotEmpty(err) {
 		return osErrToFileErr(err)
 	}
 	return nil
@@ -3673,27 +3671,11 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if err = checkPathArgs(path); err != nil {
 		return err
 	}
-	// This is for the whole call, callers don't wait any longer.
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
-	defer cancel()
-
+	if contextCanceled(ctx) {
+		return ctx.Err()
+	}
 	baseDir := pathJoin(volumeDir, path+slashSeparator)
-	metaPath := pathutil.Join(baseDir, xlStorageFormatFile)
-	buf, err := s.readAllData(ctx, volume, volumeDir, metaPath)
-	if err != nil {
-		return err
-	}
-	defer metaDataPoolPut(buf)
-
-	if !isXL2V1Format(buf) {
-		return nil
-	}
-	var xl xlMetaV2
-	err = xl.LoadOrConvert(buf)
-	if err != nil {
-		return err
-	}
-	foundDirs := make(map[string]struct{}, len(xl.versions))
+	foundDirs := make(map[string]struct{})
 	err = readDirFn(baseDir, func(name string, typ os.FileMode) error {
 		if !typ.IsDir() {
 			return nil
@@ -3708,6 +3690,24 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if err != nil {
 		return err
 	}
+
+	// Read this after listing the directories. That can take long enough for the
+	// caller to give up and release its lock, so there may be new versions.
+	metaPath := pathutil.Join(baseDir, xlStorageFormatFile)
+	buf, err := s.readAllData(context.WithoutCancel(ctx), volume, volumeDir, metaPath)
+	if err != nil {
+		return err
+	}
+	defer metaDataPoolPut(buf)
+
+	if !isXL2V1Format(buf) {
+		return nil
+	}
+	var xl xlMetaV2
+	err = xl.LoadOrConvert(buf)
+	if err != nil {
+		return err
+	}
 	wantDirs, err := xl.getDataDirs()
 	if err != nil {
 		return err
@@ -3719,6 +3719,8 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	}
 
 	// Delete excessive directories.
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
 	if err = removeAbandonedDirs(ctx, baseDir, foundDirs, s.removeAbandonedDir); err != nil {
 		return err
 	}

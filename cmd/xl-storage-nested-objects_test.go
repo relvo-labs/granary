@@ -8,6 +8,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -362,6 +363,128 @@ func TestCleanAbandonedDataKeepsWhatIsUnclear(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireNestedTree(t, before, f.tree(t))
+}
+
+// TestCleanAbandonedDataKeepsLinks has links next to data, also under the names
+// of data files.
+func TestCleanAbandonedDataKeepsLinks(t *testing.T) {
+	f := newNestedFixture(t, 1)
+	f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true})
+	mustWriteNested(t, []byte("target"), f.path(0, "target", "file"))
+	i := 0
+	for _, target := range []string{f.path(0, "target", "file"), f.path(0, "target"), f.path(0, "missing")} {
+		for _, name := range []string{"part.2", "link"} {
+			dir := f.path(0, nestedParent, fmt.Sprintf("%08x-3f4c-4c5b-9a51-0d5b7f3f9c11", i))
+			i++
+			mustWriteNested(t, []byte("orphan"), dir, "part.1")
+			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := f.tree(t)
+	f.putOrphans(t)
+	f.cleanAbandoned(t, nestedParent)
+	requireNestedTree(t, before, f.tree(t))
+}
+
+// slowListing makes listing the parent directory take longer than atLeast.
+func (f *nestedFixture) slowListing(t *testing.T, atLeast time.Duration) {
+	t.Helper()
+	// Listing looks up the type of what a link refers to. Slow that down
+	// with a chain of links that have a very long path each. Linux allows 40
+	// links, including those from up to two restarts of the lookup.
+	links := t.TempDir()
+	mustWriteNested(t, nil, links, "0")
+	detour := strings.Repeat("../"+filepath.Base(links)+"/", 1000/len(filepath.Base(links)))
+	for i := 1; i <= 10; i++ {
+		if err := os.Symlink(detour+fmt.Sprint(i-1), filepath.Join(links, fmt.Sprint(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var spent time.Duration
+	for i := 0; spent < atLeast; i++ {
+		link := f.path(0, nestedParent, fmt.Sprintf("link%d", i))
+		if err := os.Symlink(filepath.Join(links, "10"), link); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := os.Stat(link); err != nil {
+			t.Fatal(err)
+		}
+		spent += time.Since(start)
+	}
+}
+
+// TestCleanAbandonedDataSlowListing has a parent directory that takes longer to
+// list than the caller waits. Every call must make progress nevertheless.
+func TestCleanAbandonedDataSlowListing(t *testing.T) {
+	const wait = 300 * time.Millisecond
+
+	f := newNestedFixture(t, 1)
+	f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true})
+	f.slowListing(t, 2*wait)
+	before := f.tree(t)
+
+	orphans := []string{orphanUUID1, orphanUUID2, nestedUUID1}
+	for _, name := range orphans {
+		mustWriteNested(t, []byte("orphan"), f.path(0, nestedParent, name, "part.1"))
+	}
+	for left := len(orphans); left > 0; {
+		ctx, cancel := context.WithTimeout(t.Context(), wait)
+		err := f.drive(0).CleanAbandonedData(ctx, nestedBucket, nestedParent)
+		cancel()
+		now := 0
+		for _, name := range orphans {
+			if _, serr := os.Stat(f.path(0, nestedParent, name)); serr == nil {
+				now++
+			}
+		}
+		t.Logf("%d directories left, err %v", now, err)
+		if now >= left {
+			t.Fatal("no progress")
+		}
+		left = now
+	}
+	requireNestedTree(t, before, f.tree(t))
+}
+
+// TestCleanAbandonedDataLockReleased completes an upload while the parent
+// directory is listed, since the caller gave up and released its lock.
+func TestCleanAbandonedDataLockReleased(t *testing.T) {
+	f := newNestedFixture(t, 1)
+	f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true})
+	meta := f.path(0, nestedParent, xlStorageFormatFile)
+	before, err := os.ReadFile(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(t, nestedParent, nestedLarge, ObjectOptions{Versioned: true})
+	f.slowListing(t, time.Second)
+	want := f.tree(t)
+
+	// The data of the second version is there, its metadata is not yet.
+	uploaded := filepath.Join(t.TempDir(), "uploaded")
+	if err = os.Rename(meta, uploaded); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(meta, before, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cleaned := make(chan error, 1)
+	go func() { cleaned <- f.drive(0).CleanAbandonedData(ctx, nestedBucket, nestedParent) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	if err = os.Rename(uploaded, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-cleaned; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	requireNestedTree(t, want, f.tree(t))
+	f.requireReadable(t, nestedParent, "")
 }
 
 // TestCleanAbandonedDataManyNestedObjects has more candidates than the 1000 that

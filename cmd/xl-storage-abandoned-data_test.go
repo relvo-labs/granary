@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -69,6 +70,21 @@ func TestRemoveAbandonedDirsStops(t *testing.T) {
 		})
 		if !errors.Is(err, context.Canceled) || calls.Load() != 3 {
 			t.Fatalf("expected 3 calls and a canceled context, got %d and %v", calls.Load(), err)
+		}
+	})
+
+	t.Run("canceled before the first directory", func(t *testing.T) {
+		// Listing the directories took too long. This must not keep
+		// happening without any progress.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var calls atomic.Int32
+		err := removeAbandonedDirs(ctx, "object", abandonedDirNames(10), func(ctx context.Context, _ string) error {
+			calls.Add(1)
+			return ctx.Err()
+		})
+		if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
+			t.Fatalf("expected 1 call and a canceled context, got %d and %v", calls.Load(), err)
 		}
 	})
 
@@ -153,7 +169,7 @@ func TestRemoveAbandonedDirPartially(t *testing.T) {
 	})
 }
 
-// TestCleanAbandonedDataWriteProtected can list the leftovers, but not move them.
+// TestCleanAbandonedDataWriteProtected can list the leftovers, but not remove them.
 func TestCleanAbandonedDataWriteProtected(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("permissions don't apply to root")
@@ -196,4 +212,55 @@ func TestCleanAbandonedDataCanceled(t *testing.T) {
 		t.Fatalf("expected a canceled context, got %v", err)
 	}
 	requireNestedTree(t, before, f.tree(t))
+}
+
+// onCheck is a context that calls fn when it is checked for the first time.
+type onCheck struct {
+	context.Context
+	fn func()
+}
+
+func (c *onCheck) Done() <-chan struct{} {
+	if fn := c.fn; fn != nil {
+		c.fn = nil
+		fn()
+	}
+	return nil
+}
+
+// TestRemoveAbandonedDirNameReused stores objects under the names of the files
+// after these were listed.
+func TestRemoveAbandonedDirNameReused(t *testing.T) {
+	names := []string{"part.1", xlStorageFormatFileBackup}
+	for _, empty := range []bool{true, false} {
+		t.Run(fmt.Sprintf("empty %v", empty), func(t *testing.T) {
+			f := newNestedFixture(t, 1)
+			dir := f.path(0, nestedParent, orphanUUID1)
+			for _, name := range names {
+				mustWriteNested(t, []byte("orphan"), dir, name)
+			}
+			var want map[string]string
+			ctx := &onCheck{t.Context(), func() {
+				for _, name := range names {
+					if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+						t.Error(err)
+					}
+					if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+						t.Error(err)
+					}
+					if !empty {
+						mustWriteNested(t, []byte("nested"), dir, name, xlStorageFormatFile)
+					}
+				}
+				want = f.tree(t)
+			}}
+			if err := f.drive(0).removeAbandonedDir(ctx, dir); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if want == nil {
+				t.Fatal("the names were not reused")
+			}
+			requireNestedTree(t, want, f.tree(t))
+		})
+	}
 }
