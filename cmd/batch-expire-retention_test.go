@@ -1624,3 +1624,23 @@ func TestBatchExpireInvalidAndProtectedCopies(t *testing.T) {
 		t.Errorf("expected 4 versions left, got %v", left)
 	}
 }
+
+// TestBatchJobInfoDebugInfo verifies that debug logs have the progress of a job
+// but no object names or version IDs.
+func TestBatchJobInfoDebugInfo(t *testing.T) {
+	saved := UTCNow()
+	ri := &batchJobInfo{JobID: "job-id", LastUpdate: saved}
+	oi := ObjectInfo{Name: "secret-name", VersionID: "secret-version", Size: 10}
+	ri.startExpireBatch(1, []expireObjInfo{{ObjectInfo: oi}})
+	ri.trackProtectedObject("bucket", oi, true, 1)
+	ri.trackCurrentBucketObject("bucket", oi, true, 1)
+	got := ri.debugInfo()
+	for _, want := range []string{"job-id", saved.Format(time.RFC3339), " objects:1 ", " objectsProtected:1 "} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "secret") {
+		t.Errorf("expected no object names or version IDs in %q", got)
+	}
+}

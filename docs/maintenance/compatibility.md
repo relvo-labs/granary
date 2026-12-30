@@ -123,7 +123,15 @@ buckets with Object Lock enabled:
 
 - Scheduled jobs can leave protected versions behind, also more than
   `retainVersions`. They are not retried once the job has ended; a job started
-  after the protection has ended expires them.
+  after the protection has ended expires them if the object still matches its
+  rules. Rules look at the latest version, so a job that only has rules of
+  `type: deleted` does not select them again once the delete marker is gone.
+  Use a rule of `type: object` for them.
+- A version with incomplete or invalid lock metadata on any drive is kept and
+  reported as failed. Setting a valid value while all drives are online
+  replaces it.
+- An object version waiting for its deletion to be replicated is kept while it
+  is protected. Delete markers in that state are expired as before.
 - A version is kept as long as the copy on any drive that can be read shows
   protection. After a legal hold or governance retention has been removed, the
   version can therefore be kept longer if a drive missed that change, until its
@@ -136,7 +144,8 @@ buckets with Object Lock enabled:
 - `retainVersions: 0` deletes the listed versions one by one instead of the
   whole object at once. This is slower, and versions written after the listing
   are kept. The latest version is deleted last, and kept if another version of
-  the object could not be deleted.
+  the object could not be deleted. It has its own `retry` attempts, which start
+  after the other versions are done.
 - Several prefixes of a job are processed in sorted order, and prefixes
   covered by another one are ignored.
 

@@ -89,10 +89,11 @@ A job never deletes a version that is under `COMPLIANCE` or `GOVERNANCE` retenti
 
 - More versions than `retainVersions` can remain. Protected versions are not taken into account when choosing which latest versions to retain.
 - Delete markers and unprotected versions newer than a protected version are deleted as usual. The protected version then becomes the current version of the object, so an object hidden by a delete marker becomes visible again.
-- Run the job again after the retention has ended or the legal hold has been removed to expire the versions that were skipped.
+- To expire the versions that were skipped, start a job again after the retention has ended or the legal hold has been removed. The object must still match a rule then, and rules look at the latest version. A job that only has rules of `type: deleted` no longer selects an object once its delete marker is gone, because the version left behind is now the latest one. Use a rule of `type: object` that matches it instead.
 - A version also counts as protected if only the copy on one drive says so, for example because the drive was offline when a legal hold was removed. If such a version is still skipped, remove the legal hold again while all drives are online.
-- If the Object Lock configuration of the bucket or the lock settings of a version cannot be read, the version is not deleted. It is retried and then reported as failed.
-- With `retainVersions: 0`, the latest version of an object is deleted after all others. It is kept and reported as failed as long as another version of the object could not be deleted.
+- If the Object Lock configuration of the bucket or the lock settings of a version cannot be read, the version is not deleted. It is retried and then reported as failed. The same applies if the lock settings on any drive are incomplete or invalid, for example a retention mode without a date.
+- A version whose deletion is still being replicated is also kept while it is protected.
+- With `retainVersions: 0`, the latest version of an object is deleted after all others. It is kept and reported as failed if another version of the object could not be deleted. Waiting for the others does not count towards its `retry` attempts, so an object can take up to twice as many rounds.
 
 The result sent to the `notify` endpoint reports each outcome separately:
 

@@ -36,6 +36,7 @@ import (
 	"github.com/minio/pkg/v3/wildcard"
 	"github.com/minio/pkg/v3/workers"
 	"github.com/minio/pkg/v3/xtime"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
@@ -378,13 +379,55 @@ func (r *BatchJobExpire) walkPrefixes() []string {
 	return distinct
 }
 
+// errBatchExpireInvalidLock is returned for a version whose lock metadata is
+// incomplete or cannot be parsed.
+var errBatchExpireInvalidLock = errors.New("invalid retention or legal hold metadata")
+
+// checkBatchExpireLockMeta returns an error if meta has lock settings that
+// enforceRetentionForDeletion would ignore because they are not valid. Removing
+// the retention leaves both of its fields empty, which is valid.
+func checkBatchExpireLockMeta(meta map[string]string) error {
+	lookup := func(key string) (string, bool) { // same as the parsers
+		v, ok := meta[strings.ToLower(key)]
+		if !ok {
+			v, ok = meta[key]
+		}
+		return v, ok
+	}
+	if _, ok := lookup(objectlock.AmzObjectLockLegalHold); ok && !objectlock.GetObjectLegalHoldMeta(meta).Status.Valid() {
+		return errBatchExpireInvalidLock
+	}
+	mode, hasMode := lookup(objectlock.AmzObjectLockMode)
+	until, hasUntil := lookup(objectlock.AmzObjectLockRetainUntilDate)
+	if hasMode != hasUntil {
+		return errBatchExpireInvalidLock
+	}
+	if mode == "" && until == "" {
+		return nil
+	}
+	if ret := objectlock.GetObjectRetentionMeta(meta); !ret.Mode.Valid() || ret.RetainUntilDate.IsZero() {
+		return errBatchExpireInvalidLock
+	}
+	return nil
+}
+
 // evalBatchExpireRetention returns ObjectLocked for a version under retention
 // or legal hold, and any other error if that cannot be determined. A batch job
 // cannot bypass governance retention.
 func evalBatchExpireRetention(ctx context.Context) EvalRetentionBypassFn {
 	return func(oi ObjectInfo, gerr error) error {
-		if enforceRetentionForDeletion(ctx, oi) {
-			return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
+		// An object version waiting for its deletion to be replicated is
+		// presented as a delete marker, but has data and its protection.
+		// Only object versions are erasure coded.
+		if !oi.DeleteMarker || oi.DataBlocks > 0 {
+			version := oi
+			version.DeleteMarker = false
+			if enforceRetentionForDeletion(ctx, version) {
+				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
+			}
+			if err := checkBatchExpireLockMeta(oi.UserDefined); err != nil {
+				return err
+			}
 		}
 		if isErrMethodNotAllowed(gerr) && (oi.DeleteMarker || !oi.VersionPurgeStatus.Empty()) {
 			return nil
@@ -457,8 +500,11 @@ var errBatchExpireOtherVersions = errors.New("other versions of the object could
 // expireLatestLast calls Expire for the given latest versions after all others,
 // and only if no other version of the same object failed. The rules apply to the
 // latest version, without it nothing would match the versions left behind.
-// done is called with every result as soon as it is known.
-func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete, latest map[ObjectV]bool, done func(ObjectToDelete, error)) {
+// done is called with every result as soon as it is known, and returns whether
+// to try again after an error. These versions are returned in retry, and the
+// latest versions that were not tried because they wait for one in waiting.
+func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete, latest map[ObjectV]bool, done func(ObjectToDelete, error) bool) (retry, waiting []ObjectToDelete) {
+	// Objects with a failed version, true if all of them are tried again.
 	failed := make(map[string]bool)
 	for _, wantLatest := range []bool{false, true} {
 		var objs []ObjectToDelete
@@ -466,8 +512,12 @@ func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, 
 			if latest[obj.ObjectV] != wantLatest {
 				continue
 			}
-			if failed[obj.ObjectName] {
-				done(obj, errBatchExpireOtherVersions)
+			if again, ok := failed[obj.ObjectName]; ok {
+				if again {
+					waiting = append(waiting, obj)
+				} else {
+					done(obj, errBatchExpireOtherVersions)
+				}
 				continue
 			}
 			objs = append(objs, obj)
@@ -477,12 +527,20 @@ func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, 
 		}
 		// The names in the slice passed to Expire may be changed.
 		for i, err := range r.Expire(ctx, api, vc, slices.Clone(objs)) {
-			if err != nil && !errors.As(err, &ObjectLocked{}) {
-				failed[objs[i].ObjectName] = true
+			again := done(objs[i], err)
+			if err == nil || errors.As(err, &ObjectLocked{}) {
+				continue
 			}
-			done(objs[i], err)
+			if again {
+				retry = append(retry, objs[i])
+			}
+			if prev, ok := failed[objs[i].ObjectName]; ok {
+				again = again && prev
+			}
+			failed[objs[i].ObjectName] = again
 		}
 	}
+	return retry, waiting
 }
 
 const (
@@ -588,21 +646,27 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 				ri.trackMultipleObjectVersions(exp, success)
 			}
 
-			// DeleteMultiple objects
-			for attempts := 1; attempts <= retryAttempts; attempts++ {
+			// DeleteMultiple objects. Every version is tried up to
+			// retryAttempts times. A latest version first waits for
+			// the others, at most until their last attempt, in which
+			// it can be tried for the first time.
+			waited := make(map[ObjectV]int)
+			for round := 1; round < 2*retryAttempts; round++ {
 				select {
 				case <-ctx.Done():
 					return
 				default:
 				}
 
-				stopFn := globalBatchJobsMetrics.trace(batchJobMetricExpire, ri.JobID, attempts)
-				var (
-					failed int
-					retry  []ObjectToDelete // objects whose deletion failed
-				)
-				r.expireLatestLast(ctx, api, vc, toDel, latest, func(obj ObjectToDelete, err error) {
-					stopFn(obj, err)
+				stopFns := make(map[int]func(objTraceInfoer, error)) // by attempt
+				for _, obj := range toDel {
+					if n := round - waited[obj.ObjectV]; stopFns[n] == nil {
+						stopFns[n] = globalBatchJobsMetrics.trace(batchJobMetricExpire, ri.JobID, n)
+					}
+				}
+				retry, waiting := r.expireLatestLast(ctx, api, vc, toDel, latest, func(obj ObjectToDelete, err error) bool {
+					attempts := round - waited[obj.ObjectV]
+					stopFns[attempts](obj, err)
 					// Objects of this batch can still have
 					// their latest version pending.
 					handled := len(latest) == 0 || latest[obj.ObjectV]
@@ -611,7 +675,7 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 						if ok {
 							ri.trackProtectedObject(r.Bucket, *oi, handled, attempts)
 						}
-						return
+						return false
 					}
 					switch {
 					case ok && handled:
@@ -622,24 +686,22 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 					if err != nil {
 						batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s versionID=%s due to %v (attempts=%d)", r.Bucket, obj.ObjectName, obj.VersionID,
 							err, attempts))
-						failed++
-						if attempts != retryAttempts {
-							retry = append(retry, obj)
-						}
 					}
+					return err != nil && attempts < retryAttempts
 				})
-				toDel = retry
+				for _, obj := range waiting {
+					waited[obj.ObjectV] = round
+				}
+				toDel = slices.Concat(retry, waiting)
 
 				globalBatchJobsMetrics.save(ri.JobID, ri)
 
-				if failed == 0 {
+				if len(toDel) == 0 {
 					break
 				}
 
 				// Add a delay between retry attempts
-				if attempts < retryAttempts {
-					time.Sleep(delay)
-				}
+				time.Sleep(delay)
 			}
 			ri.finishExpireBatch(seq)
 		}(i, toExpire)

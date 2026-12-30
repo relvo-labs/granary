@@ -1839,7 +1839,8 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 //
 // It is called for the copy of every drive, because reading the version picks
 // one of them and that drive may have missed an update of the retention or
-// legal hold. The first error counts, so one protected copy is enough.
+// legal hold. One protected copy is enough, ObjectLocked is returned for it
+// before any other error.
 //
 // The version must not be deleted if there is an error, which includes a state
 // that cannot be determined reliably. Unlike getObjectInfo this never removes
@@ -1890,11 +1891,15 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
 			gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
 		}
-		if err := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr); err != nil {
-			return true, err
+		cerr := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
+		if errors.As(cerr, &ObjectLocked{}) {
+			return true, cerr
+		}
+		if err == nil {
+			err = cerr
 		}
 	}
-	return true, nil
+	return true, err
 }
 
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {

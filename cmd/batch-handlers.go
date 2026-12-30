@@ -952,6 +952,13 @@ func (ri *batchJobInfo) countItem(size int64, dmarker, success bool, attempt int
 	}
 }
 
+// debugInfo returns the job ID, counts and last save time. It leaves out the
+// names and version IDs of objects. The caller must hold ri.mu.
+func (ri *batchJobInfo) debugInfo() string {
+	return fmt.Sprintf("jobID:%s lastUpdate:%s complete:%t failed:%t attempts:%d objects:%d deleteMarkers:%d objectsFailed:%d deleteMarkersFailed:%d objectsProtected:%d bytesTransferred:%d bytesFailed:%d",
+		ri.JobID, ri.LastUpdate.Format(time.RFC3339), ri.Complete, ri.Failed, ri.Attempts, ri.Objects, ri.DeleteMarkers, ri.ObjectsFailed, ri.DeleteMarkersFailed, ri.ObjectsProtected, ri.BytesTransferred, ri.BytesFailed)
+}
+
 func (ri *batchJobInfo) updateAfter(ctx context.Context, api ObjectLayer, duration time.Duration, job BatchJobRequest) error {
 	if ri == nil {
 		return errInvalidArgument
@@ -984,7 +991,7 @@ func (ri *batchJobInfo) updateAfter(ctx context.Context, api ObjectLayer, durati
 			return errInvalidArgument
 		}
 		if serverDebugLog {
-			console.Debugf("%s: persisting info on drive: threshold:%s, %s:%#v\n", jobTyp, now.Sub(ri.LastUpdate), jobTyp, ri)
+			console.Debugf("%s: persisting info on drive: threshold:%s, %s\n", jobTyp, now.Sub(ri.LastUpdate), ri.debugInfo())
 		}
 		ri.LastUpdate = now
 
@@ -1121,9 +1128,15 @@ func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, han
 	}
 	ri.Attempts++
 	if attempt > 1 {
-		// The first attempt was counted as a failure.
-		ri.ObjectsFailed--
-		ri.BytesFailed -= info.Size
+		// The first attempt was counted as a failure. A version
+		// waiting for its deletion to be replicated is listed, and
+		// was counted, as a delete marker.
+		if info.DeleteMarker {
+			ri.DeleteMarkersFailed--
+		} else {
+			ri.ObjectsFailed--
+			ri.BytesFailed -= info.Size
+		}
 	}
 	if info.Name < ri.ProtectedBefore || ri.ProtectedSeen[info.Name][info.VersionID] {
 		return
