@@ -393,12 +393,19 @@ func (l *sftpUploadLimitReader) Read(b []byte) (int, error) {
 	if l.err != nil {
 		return 0, l.err
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
 	n, err := l.r.Read(b[:min(int64(len(b)), l.remaining)])
 	l.remaining -= int64(n)
 	if err == nil && l.remaining == 0 {
 		if _, err = io.ReadFull(l.r, make([]byte, 1)); err == nil {
 			err = errSFTPUploadTooLarge
 		}
+	}
+	if err == io.ErrUnexpectedEOF {
+		// The SDK treats this error as the end of the upload.
+		err = fmt.Errorf("SFTP upload source failed: %w", err)
 	}
 	l.err = err
 	if err != nil && err != io.EOF {
@@ -411,8 +418,8 @@ func (l *sftpUploadLimitReader) Read(b []byte) (int, error) {
 const sftpMultipartCleanupTimeout = 30 * time.Second
 
 // sftpMultipartTransport records the upload ID returned to this handle. The
-// SDK uses the canceled upload context for its deferred abort, so the driver
-// needs the ID to retry cleanup independently.
+// SDK aborts with the upload context, which may be canceled, and ignores
+// errors, so the driver needs the ID to clean up independently.
 type sftpMultipartTransport struct {
 	http.RoundTripper
 	uploadID string
@@ -466,6 +473,29 @@ func (t *sftpMultipartTransport) RoundTrip(r *http.Request) (*http.Response, err
 	return resp, nil
 }
 
+// abortMultipartUpload removes the upload that the server created for a failed
+// SFTP upload. The account may be allowed to upload but not to abort, so the
+// object layer is used if the S3 request fails. The S3 request comes first
+// because bucket federation can forward it to another cluster.
+func (f *sftpDriver) abortMultipartUpload(clnt *minio.Client, bucket, object, uploadID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.uploadCtx), sftpMultipartCleanupTimeout)
+	defer cancel()
+	core := minio.Core{Client: clnt}
+	err := core.AbortMultipartUpload(ctx, bucket, object, uploadID)
+	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchUpload" {
+		return nil
+	}
+	objAPI := newObjectLayerFn()
+	if objAPI == nil || isRemoteCallRequired(ctx, bucket, objAPI) {
+		return err
+	}
+	localErr := objAPI.AbortMultipartUpload(ctx, bucket, object, uploadID, ObjectOptions{NoAuditLog: true})
+	if _, ok := localErr.(InvalidUploadID); ok || localErr == nil {
+		return nil
+	}
+	return errors.Join(err, localErr)
+}
+
 func (f *sftpDriver) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	return f.filewrite(r, sftpUploadPartSize, sftpMaxUploadSize)
 }
@@ -511,11 +541,8 @@ func (f *sftpDriver) filewrite(r *sftp.Request, partSize uint64, maxSize int64) 
 			DisableContentSha256: true,
 			Checksum:             minio.ChecksumFullObjectCRC32C,
 		})
-		if err != nil && f.uploadCtx.Err() != nil && multipart.uploadID != "" {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(f.uploadCtx), sftpMultipartCleanupTimeout)
-			defer cancel()
-			core := minio.Core{Client: clnt}
-			if abortErr := core.AbortMultipartUpload(ctx, bucket, object, multipart.uploadID); abortErr != nil && minio.ToErrorResponse(abortErr).Code != "NoSuchUpload" {
+		if err != nil && multipart.uploadID != "" {
+			if abortErr := f.abortMultipartUpload(clnt, bucket, object, multipart.uploadID); abortErr != nil {
 				err = errors.Join(err, fmt.Errorf("abort SFTP multipart upload: %w", abortErr))
 			}
 		}

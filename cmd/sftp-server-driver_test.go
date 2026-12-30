@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"slices"
 	"strings"
@@ -36,9 +37,11 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/pkg/sftp"
+	"github.com/relvo-labs/granary/internal/config/dns"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -564,20 +567,33 @@ func TestSFTPUploadLimitReader(t *testing.T) {
 		{"above limit", strings.NewReader(data[:limit+1]), "", errSFTPUploadTooLarge},
 		{"far above limit", strings.NewReader(data), "", errSFTPUploadTooLarge},
 		{"error at limit", io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(backendErr)), "", backendErr},
+		{"unexpected EOF after a part", io.MultiReader(strings.NewReader(data[:partSize]), iotest.ErrReader(io.ErrUnexpectedEOF)), "", io.ErrUnexpectedEOF},
+		{"unexpected EOF with a part", iotest.DataErrReader(io.MultiReader(strings.NewReader(data[:partSize]), iotest.ErrReader(io.ErrUnexpectedEOF))), "", io.ErrUnexpectedEOF},
+		{"unexpected EOF within a part", iotest.DataErrReader(io.MultiReader(strings.NewReader(data[:partSize+1]), iotest.ErrReader(io.ErrUnexpectedEOF))), "", io.ErrUnexpectedEOF},
+		{"unexpected EOF at limit", io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(io.ErrUnexpectedEOF)), "", io.ErrUnexpectedEOF},
+		{"unexpected EOF with last bytes", iotest.DataErrReader(io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(io.ErrUnexpectedEOF))), "", io.ErrUnexpectedEOF},
 		{"error with last bytes", iotest.DataErrReader(io.MultiReader(strings.NewReader(data[:limit]), iotest.ErrReader(backendErr))), "", backendErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &sftpUploadLimitReader{r: tc.source, remaining: limit}
 			got, err := upload(r)
-			if got != tc.want || err != tc.err {
+			if got != tc.want || !errors.Is(err, tc.err) {
 				t.Fatalf("uploaded %q, %v, want %q, %v", got, err, tc.want, tc.err)
 			}
 			if tc.err != nil {
-				if n, err := r.Read(make([]byte, 1)); n != 0 || err != tc.err {
-					t.Fatalf("read after failure returned %d, %v", n, err)
+				for _, size := range []int{0, 1} {
+					if n, err := r.Read(make([]byte, size)); n != 0 || !errors.Is(err, tc.err) {
+						t.Fatalf("read of %d bytes after failure returned %d, %v", size, n, err)
+					}
 				}
 			}
 		})
+	}
+
+	// An empty read must not wait for the source.
+	r := &sftpUploadLimitReader{r: iotest.ErrReader(errors.New("source was read")), remaining: limit}
+	if n, err := r.Read(nil); n != 0 || err != nil {
+		t.Fatalf("empty read returned %d, %v", n, err)
 	}
 }
 
@@ -743,4 +759,227 @@ func TestSFTPUploadLimit(t *testing.T) {
 			check(t, objects[i], content[:size], results[i], size > limit, false)
 		}
 	})
+}
+
+// TestSFTPUploadCleanupWithoutAbortPermission uploads with an account that can
+// create multipart uploads but cannot abort them.
+func TestSFTPUploadCleanupWithoutAbortPermission(t *testing.T) {
+	const (
+		partSize = globalMinPartSize
+		limit    = 2 * partSize
+	)
+	c := &check{t, ErasureSDStr}
+	suite := newTestSuiteIAM(TestSuiteCommon{serverType: ErasureSDStr, signer: signerV4}, false)
+	suite.SetUpSuite(c)
+	t.Cleanup(func() { suite.TearDownSuite(c) })
+	ctx, cancel := context.WithTimeout(t.Context(), testDefaultTimeout)
+	t.Cleanup(cancel)
+
+	bucket := getRandomBucketName()
+	if err := suite.client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	accessKey, secretKey := mustGenerateCredentials(c)
+	if err := suite.adm.SetUser(ctx, accessKey, secretKey, madmin.AccountEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := suite.adm.AddCannedPolicy(ctx, "upload-only", fmt.Appendf(nil, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::%s"]},
+		{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::%s/*"]}
+	]}`, bucket, bucket)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := suite.adm.AttachPolicy(ctx, madmin.PolicyAssociationReq{
+		Policies: []string{"upload-only"}, User: accessKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	admin := minio.Core{Client: suite.client}
+	content := bytes.Repeat([]byte("x"), limit+1)
+	previous := []byte("previous content")
+	newDriver := func(ctx context.Context, endpoint string) *sftpDriver {
+		return &sftpDriver{
+			endpoint:    endpoint,
+			uploadCtx:   ctx,
+			writeBudget: &sftpWriteBudget{limit: sftpConnectionBufferLimit},
+			permissions: &ssh.Permissions{CriticalOptions: map[string]string{
+				"AccessKey": accessKey,
+				"SecretKey": secretKey,
+			}},
+		}
+	}
+	open := func(t *testing.T, driver *sftpDriver, object string) *sftp.File {
+		t.Helper()
+		client := newSFTPTestClient(t, sftpTestFileWriter(func(r *sftp.Request) (io.WriterAt, error) {
+			return driver.filewrite(r, partSize, limit)
+		}))
+		file, err := client.Create("/" + bucket + "/" + object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	// startOther puts an object and starts another user's upload to its name.
+	startOther := func(t *testing.T, object string) string {
+		t.Helper()
+		if _, err := suite.client.PutObject(ctx, bucket, object, bytes.NewReader(previous), int64(len(previous)), minio.PutObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		uploadID, err := admin.NewMultipartUpload(ctx, bucket, object, minio.PutObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uploadID
+	}
+	check := func(t *testing.T, object, otherUploadID string, want []byte) {
+		t.Helper()
+		reader, err := suite.client.GetObject(ctx, bucket, object, minio.GetObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		if got, err := io.ReadAll(reader); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("object has %d bytes, want %d matching bytes, error %v", len(got), len(want), err)
+		}
+		result, err := admin.ListMultipartUploads(ctx, bucket, object, "", "", "", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Uploads) != 1 || result.Uploads[0].UploadID != otherUploadID {
+			t.Errorf("pending uploads are %v, want only %q", result.Uploads, otherUploadID)
+		}
+	}
+
+	t.Run("permissions", func(t *testing.T) {
+		uploadID := startOther(t, "permissions")
+		user := minio.Core{Client: suite.getUserClient(c, accessKey, secretKey, "")}
+		if err := user.AbortMultipartUpload(ctx, bucket, "permissions", uploadID); minio.ToErrorResponse(err).Code != "AccessDenied" {
+			t.Fatalf("abort returned %v, want access denied", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		upload func(file *sftp.File, disconnect context.CancelFunc) error
+		want   string
+	}{
+		{"above limit", func(file *sftp.File, _ context.CancelFunc) error {
+			_, err := file.Write(content)
+			return err
+		}, errSFTPUploadTooLarge.Error()},
+		{"interrupted source", func(file *sftp.File, _ context.CancelFunc) error {
+			_, err := file.Write(content[:partSize+1])
+			if err == nil {
+				_, err = file.WriteAt([]byte("tail"), partSize+2)
+			}
+			return err
+		}, "missing file segments"},
+		{"disconnect", func(file *sftp.File, disconnect context.CancelFunc) error {
+			// The extra byte is accepted once the first part is uploaded.
+			_, err := file.Write(content[:partSize+1])
+			disconnect()
+			return err
+		}, context.Canceled.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			object := mustGetUUID()
+			otherUploadID := startOther(t, object)
+			uploadCtx, disconnect := context.WithCancel(ctx)
+			defer disconnect()
+			driver := newDriver(uploadCtx, suite.endpoint)
+			file := open(t, driver, object)
+			err := errors.Join(tc.upload(file, disconnect), file.Close())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("upload returned %v, want %q", err, tc.want)
+			}
+			check(t, object, otherUploadID, previous)
+			assertSFTPBudgetUsed(t, driver.writeBudget, 0)
+		})
+	}
+
+	t.Run("at limit", func(t *testing.T) {
+		object := mustGetUUID()
+		otherUploadID := startOther(t, object)
+		file := open(t, newDriver(ctx, suite.endpoint), object)
+		_, err := file.Write(content[:limit])
+		if err := errors.Join(err, file.Close()); err != nil {
+			t.Errorf("upload failed: %v", err)
+		}
+		check(t, object, otherUploadID, content[:limit])
+	})
+
+	t.Run("lost completion response", func(t *testing.T) {
+		object := mustGetUUID()
+		otherUploadID := startOther(t, object)
+		var completed atomic.Bool
+		proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme, r.Out.URL.Host = "http", suite.endpoint
+		}}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || !r.URL.Query().Has("uploadId") || completed.Load() {
+				proxy.ServeHTTP(w, r)
+				return
+			}
+			response := httptest.NewRecorder()
+			proxy.ServeHTTP(response, r)
+			if response.Code != http.StatusOK {
+				t.Errorf("completion returned %d", response.Code)
+			}
+			completed.Store(true)
+			panic(http.ErrAbortHandler)
+		}))
+		defer server.Close()
+		file := open(t, newDriver(ctx, server.Listener.Addr().String()), object)
+		_, err := file.Write(content[:partSize+1])
+		if err := errors.Join(err, file.Close()); err == nil {
+			t.Error("upload without a completion response succeeded")
+		}
+		if !completed.Load() {
+			t.Error("upload was not completed")
+		}
+		check(t, object, otherUploadID, content[:partSize+1])
+	})
+}
+
+type sftpTestDNSStore struct{ dns.Store }
+
+// TestSFTPUploadCleanupFailure uploads to a bucket that belongs to another
+// cluster, where the local object layer cannot remove the upload.
+func TestSFTPUploadCleanupFailure(t *testing.T) {
+	driver, _, _ := newSFTPTestBackend(t)
+	oldStore, oldFederation := globalDNSConfig, globalBucketFederation
+	globalDNSConfig, globalBucketFederation = sftpTestDNSStore{}, true
+	t.Cleanup(func() { globalDNSConfig, globalBucketFederation = oldStore, oldFederation })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Has("location"):
+			_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+		case r.Method == http.MethodHead:
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>remote-upload</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>abort denied</Message></Error>")
+		default:
+			t.Errorf("unexpected S3 request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	driver.endpoint = server.Listener.Addr().String()
+
+	req := sftp.NewRequest("Put", "/remote-bucket/object")
+	req.Flags = 2 // SSH_FXF_WRITE
+	w, err := driver.filewrite(req, globalMinPartSize, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteAt([]byte("xx"), 0)
+	err = w.(*writerAt).Close()
+	if !errors.Is(err, errSFTPUploadTooLarge) || !strings.Contains(err.Error(), "abort denied") {
+		t.Errorf("close returned %v, want the upload and cleanup errors", err)
+	}
+	assertSFTPBudgetUsed(t, driver.writeBudget, 0)
 }
