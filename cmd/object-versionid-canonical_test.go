@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/pkg/v3/policy/condition"
 	"github.com/relvo-labs/granary/internal/auth"
@@ -85,6 +86,13 @@ func TestVersionIDConditionValueCanonical(t *testing.T) {
 	for name, spelling := range versionIDTestSpellings(versionIDTestNil) {
 		cases["nil-"+name] = [2]string{spelling, "null"}
 	}
+	// Only multi-delete accepts these, because it does not trim.
+	for name, spelling := range versionIDTestUntrimmed(versionIDTestTarget) {
+		cases["untrimmed-"+name] = [2]string{spelling, versionIDTestTarget}
+	}
+	for name, spelling := range versionIDTestUntrimmed(versionIDTestNil) {
+		cases["untrimmed-nil-"+name] = [2]string{spelling, "null"}
+	}
 	// Operations reject these. The condition keeps the value as received.
 	for _, invalid := range []string{
 		"NULL", "not-a-uuid", " " + versionIDTestTarget[1:], versionIDTestTarget + "0",
@@ -141,6 +149,99 @@ func TestVersionIDConditionValueCanonical(t *testing.T) {
 			}
 		})
 	}
+}
+
+// versionIDTestUntrimmed returns strings that uuid.Parse accepts only with their
+// surrounding white space: it ignores the first and last of 38 bytes, and
+// trimming one of them leaves an invalid length.
+func versionIDTestUntrimmed(id string) map[string]string {
+	return map[string]string{
+		"space-brace":    " " + id + "}",
+		"brace-space":    "{" + id + " ",
+		"tab-letter":     "\t" + strings.ToUpper(id) + "x",
+		"letter-newline": "x" + id + "\n",
+		"return-digit":   "\r" + strings.ToUpper(id) + "0",
+	}
+}
+
+// The condition has to resolve every value that an operation accepts, with or
+// without trimming it first.
+func TestVersionIDConditionMatchesParser(t *testing.T) {
+	for _, tc := range []struct{ id, want string }{
+		{versionIDTestTarget, versionIDTestTarget},
+		{versionIDTestNil, nullVersionID},
+	} {
+		hex := strings.ReplaceAll(tc.id, "-", "")
+		for _, form := range []string{tc.id, strings.ToUpper(tc.id), "urn:uuid:" + tc.id, hex} {
+			for first := range 257 {
+				for last := range 257 {
+					// 256 stands for no byte.
+					var value []byte
+					if first < 256 {
+						value = append(value, byte(first))
+					}
+					value = append(value, form...)
+					if last < 256 {
+						value = append(value, byte(last))
+					}
+					_, rawErr := uuid.Parse(string(value))
+					_, trimmedErr := uuid.Parse(strings.TrimSpace(string(value)))
+					want := tc.want
+					if rawErr != nil && trimmedErr != nil {
+						want = string(value)
+					}
+					if got := versionIDConditionValue(string(value)); got != want {
+						t.Fatalf("versionIDConditionValue(%q) = %q, want %q", value, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Multi-delete does not trim version IDs, so it accepts values that other
+// operations reject. A Deny on the version must still match them.
+func TestAPIVersionIDConditionUntrimmedMultiDelete(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		writeVersionBucket(bucket)
+		user := newTaggingTestUser(t)
+		identities := versionIDTestIdentities(t, user)
+		op := versionIDTestOp{name: "bulk-delete", method: http.MethodPost, bulk: true, want: http.StatusOK}
+		for _, version := range []struct{ id, uuid string }{
+			{versionIDTestTarget, versionIDTestTarget},
+			{nullVersionID, versionIDTestNil},
+		} {
+			key := "untrimmed-" + version.id[:4]
+			versionIDTestFixture(t, obj, bucket, op, key, version.id)
+			for _, effect := range []string{"Allow", "Deny"} {
+				statements := fmt.Sprintf(`{"Effect":"%s","Action":"s3:DeleteObject*","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:versionid":"%s"}}}`, effect, bucket, version.id)
+				if effect == "Deny" {
+					statements += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:DeleteObject*","Resource":"arn:aws:s3:::%s/*"}`, bucket)
+				}
+				setTaggingTestPolicy(t, bucket, user, statements)
+				for _, id := range identities {
+					for name, spelling := range versionIDTestUntrimmed(version.uuid) {
+						t.Run(strings.Join([]string{instance, version.id[:4] + "-" + effect, id.name, name}, "/"), func(t *testing.T) {
+							if denied := op.do(t, obj, router, id, bucket, key, spelling); denied != (effect == "Deny") {
+								t.Errorf("%q: denied=%t, want %t", spelling, denied, !denied)
+							}
+							_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: version.id})
+							exists := err == nil
+							if exists != (effect == "Deny") {
+								t.Errorf("%q: version exists=%t after a delete with %s: %v", spelling, exists, effect, err)
+							}
+							if _, err = obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: versionIDTestOther}); err != nil {
+								t.Errorf("%q: delete changed another version: %v", spelling, err)
+							}
+							if !exists {
+								versionIDTestFixture(t, obj, bucket, op, key, version.id)
+							}
+						})
+					}
+				}
+			}
+		}
+	}})
 }
 
 type versionIDTestIdentity struct {
