@@ -83,12 +83,28 @@ func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object s
 			if errs[index] != nil {
 				return errs[index]
 			}
-			return moveObjectMetadata(states[index].entries, func(name string) error {
+			return forObjectMetadata(states[index].entries, func(name string) error {
 				return disks[index].RenameFile(ctx, bucket, pathJoin(object, name), minioMetaTmpBucket, pathJoin(tmpID, name))
 			})
 		}, index)
 	}
 	commitErrs := g.Wait()
+	// A full drive may have no space for the temporary directory. Remove its
+	// metadata directly, but only if this is going to commit the delete.
+	if full := countErrs(commitErrs, errDiskFull); full > 0 && countErrs(commitErrs, nil)+full >= writeQuorum {
+		g = errgroup.WithNErrs(len(disks))
+		for index := range disks {
+			g.Go(func() error {
+				if !errors.Is(commitErrs[index], errDiskFull) {
+					return commitErrs[index]
+				}
+				return forObjectMetadata(states[index].entries, func(name string) error {
+					return disks[index].Delete(ctx, bucket, pathJoin(object, name), DeleteOptions{})
+				})
+			}, index)
+		}
+		commitErrs = g.Wait()
+	}
 	if err := reduceWriteQuorumErrs(ctx, commitErrs, objectOpIgnoredErrs, writeQuorum); err != nil {
 		g = errgroup.WithNErrs(len(disks))
 		for index := range disks {
@@ -97,7 +113,7 @@ func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object s
 					return nil
 				}
 				// Includes failed drives, which may have moved some of it.
-				return moveObjectMetadata(states[index].entries, func(name string) error {
+				return forObjectMetadata(states[index].entries, func(name string) error {
 					err := disks[index].RenameFile(ctx, minioMetaTmpBucket, pathJoin(tmpID, name), bucket, pathJoin(object, name))
 					if errors.Is(err, errFileNotFound) {
 						return nil // wasn't moved
@@ -132,12 +148,12 @@ func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object s
 	return nil
 }
 
-// moveObjectMetadata calls move for all metadata files in entries, the listing
-// of an object directory. It returns the first error.
-func moveObjectMetadata(entries []string, move func(name string) error) (err error) {
+// forObjectMetadata calls fn for all metadata files in entries, the listing of
+// an object directory. It returns the first error.
+func forObjectMetadata(entries []string, fn func(name string) error) (err error) {
 	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
 		if slices.Contains(entries, name) {
-			if merr := move(name); merr != nil && err == nil {
+			if merr := fn(name); merr != nil && err == nil {
 				err = merr
 			}
 		}

@@ -1134,6 +1134,13 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return objInfo, err
 	}
 
+	if bucket == minioMetaBucket {
+		// Internal files such as IAM users are deleted from all drives that
+		// are online, even without write quorum. An error for a degraded pool
+		// would keep callers from telling other servers about the deletion.
+		opts.DeletePrefixObject = false
+	}
+
 	if !opts.DeletePrefix || opts.DeletePrefixObject { // DeletePrefix handles dir object encoding differently.
 		object = encodeDirObject(object)
 	}
