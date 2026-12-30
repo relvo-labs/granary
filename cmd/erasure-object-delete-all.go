@@ -8,6 +8,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -25,16 +26,21 @@ type objectDriveState struct {
 	entries  []string // as returned by ListDir
 	dataDirs []string // data directories its metadata refers to
 	legacy   bool     // has a version in the xl.json format
+	corrupt  bool     // has metadata that can't be parsed
 }
 
 // deleteAllVersions permanently deletes all versions of exactly one object.
 //
 // The directory of the object can't be removed as a whole, since it also holds
 // the objects whose names have this one as a path prefix. Only the metadata of
-// the object and its data directories are removed, using storage calls that all
-// nodes of a cluster support. DeleteVersions isn't used because it removes the
-// whole directory of an xl.json object, and adds free versions for transitioned
-// ones, while their remote object may still be used by another pool.
+// the object and its parts are removed, using storage calls that all nodes of a
+// cluster support. DeleteVersions isn't used because it removes the whole
+// directory of an xl.json object, and adds free versions for transitioned ones,
+// while their remote object may still be used by another pool.
+//
+// Moving the metadata away on a write quorum of drives commits the delete. If
+// that fails the metadata is moved back, and no data has been touched. Once it
+// is committed, data that can't be removed merely takes up space.
 func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object string) error {
 	disks := er.getDisks()
 	// Same write quorum as for any other delete, see deleteObjectVersion.
@@ -52,8 +58,7 @@ func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object s
 		}, index)
 	}
 	errs := g.Wait()
-	// Remove nothing unless enough drives can take part. Otherwise neither
-	// the object nor its absence might be left with a quorum.
+	// Modify nothing unless enough drives can take part.
 	if err := reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
 		return err
 	}
@@ -68,16 +73,76 @@ func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object s
 		}
 	}
 
+	// Don't stop halfway if the caller goes away.
+	ctx = context.WithoutCancel(ctx)
+	tmpID := mustGetUUID()
+
 	g = errgroup.WithNErrs(len(disks))
 	for index := range disks {
 		g.Go(func() error {
 			if errs[index] != nil {
 				return errs[index]
 			}
-			return deleteObjectFiles(ctx, disks[index], bucket, object, states[index].entries, dataDirs, legacy)
+			return moveObjectMetadata(states[index].entries, func(name string) error {
+				return disks[index].RenameFile(ctx, bucket, pathJoin(object, name), minioMetaTmpBucket, pathJoin(tmpID, name))
+			})
 		}, index)
 	}
-	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, writeQuorum)
+	commitErrs := g.Wait()
+	if err := reduceWriteQuorumErrs(ctx, commitErrs, objectOpIgnoredErrs, writeQuorum); err != nil {
+		g = errgroup.WithNErrs(len(disks))
+		for index := range disks {
+			g.Go(func() error {
+				if errs[index] != nil {
+					return nil
+				}
+				// Includes failed drives, which may have moved some of it.
+				return moveObjectMetadata(states[index].entries, func(name string) error {
+					err := disks[index].RenameFile(ctx, minioMetaTmpBucket, pathJoin(tmpID, name), bucket, pathJoin(object, name))
+					if errors.Is(err, errFileNotFound) {
+						return nil // wasn't moved
+					}
+					return err
+				})
+			}, index)
+		}
+		for index, uerr := range g.Wait() {
+			if uerr != nil {
+				storageLogIf(ctx, fmt.Errorf("unable to restore the metadata of %s/%s on %s, it needs healing: %w", bucket, object, disks[index], uerr))
+			}
+		}
+		return err
+	}
+
+	g = errgroup.WithNErrs(len(disks))
+	for index := range disks {
+		g.Go(func() error {
+			if commitErrs[index] != nil {
+				return nil // still has its metadata, to be healed
+			}
+			return deleteObjectData(ctx, disks[index], bucket, object, states[index].entries, dataDirs, legacy)
+		}, index)
+	}
+	for index, derr := range g.Wait() {
+		if derr != nil {
+			storageLogIf(ctx, fmt.Errorf("unable to remove all data of deleted object %s/%s on %s: %w", bucket, object, disks[index], derr))
+		}
+	}
+	er.deleteAll(ctx, minioMetaTmpBucket, tmpID)
+	return nil
+}
+
+// moveObjectMetadata calls move for all metadata files in entries, the listing
+// of an object directory. It returns the first error.
+func moveObjectMetadata(entries []string, move func(name string) error) (err error) {
+	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
+		if slices.Contains(entries, name) {
+			if merr := move(name); merr != nil && err == nil {
+				err = merr
+			}
+		}
+	}
+	return err
 }
 
 // readObjectDriveState returns what disk stores for object. Metadata that is
@@ -102,6 +167,7 @@ func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object s
 		raw, err = disk.ReadXL(ctx, bucket, object, true)
 	}
 	if errors.Is(err, errFileNotFound) || errors.Is(err, errFileCorrupt) {
+		state.corrupt = true
 		return state, nil
 	}
 	if err != nil {
@@ -110,11 +176,13 @@ func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object s
 
 	var xl xlMetaV2
 	if xl.LoadOrConvert(raw.Buf) != nil {
+		state.corrupt = true
 		return state, nil
 	}
 	for i := range xl.versions {
 		ver, err := xl.getIdx(i)
 		if err != nil {
+			state.corrupt = true
 			continue
 		}
 		state.legacy = state.legacy || ver.Type == LegacyType
@@ -127,81 +195,83 @@ func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object s
 	return state, nil
 }
 
-// deleteObjectFiles removes the files of object from disk. entries lists the
-// directory of the object, dataDirs has the names of its data directories.
-// Metadata goes last, an interrupted delete can then be repeated or healed and
-// doesn't leave data behind that nothing refers to.
-func deleteObjectFiles(ctx context.Context, disk StorageAPI, bucket, object string, entries []string, dataDirs map[string]struct{}, legacy bool) error {
-	remove := func(name string, recursive bool) error {
-		return disk.Delete(ctx, bucket, pathJoin(object, name), DeleteOptions{Recursive: recursive, Immediate: recursive})
+// deleteObjectData removes the parts of object from disk. entries lists the
+// directory of the object, dataDirs has the names of its data directories. It
+// carries on after an error and returns the first one.
+func deleteObjectData(ctx context.Context, disk StorageAPI, bucket, object string, entries []string, dataDirs map[string]struct{}, legacy bool) (err error) {
+	failed := func(derr error) {
+		if err == nil {
+			err = derr
+		}
+	}
+	if legacy {
+		// Parts of xl.json objects are stored next to it.
+		if derr := deleteParts(ctx, disk, bucket, object, entries); derr != nil {
+			failed(derr)
+		}
 	}
 
 	var checked int
 	for _, entry := range entries {
 		dir, isDir := strings.CutSuffix(entry, SlashSeparator)
 		if !isDir {
-			// Parts of xl.json objects are stored next to it.
-			if legacy && isPartFile(entry) {
-				if err := remove(entry, false); err != nil {
-					return err
-				}
-			}
 			continue
 		}
-
 		_, referenced := dataDirs[dir]
 		if !referenced {
 			// Possibly left behind by an interrupted upload, or unknown
 			// because the metadata is corrupted.
-			if _, err := uuid.Parse(dir); err != nil || len(dir) != 36 || checked >= maxUnreferencedDirChecks {
+			if _, perr := uuid.Parse(dir); perr != nil || len(dir) != 36 || checked >= maxUnreferencedDirChecks {
 				continue
 			}
 			checked++
 		}
 
-		files, err := disk.ListDir(ctx, "", bucket, pathJoin(object, dir), -1)
-		if errors.Is(err, errFileNotFound) {
+		// The directory may be the path of another object, too, which is
+		// likely for "legacy". Its parts are in the same place if that
+		// object is in the old format itself, so keep them all.
+		nested, derr := readObjectDriveState(ctx, disk, bucket, pathJoin(object, dir))
+		if derr != nil {
+			failed(derr)
 			continue
 		}
-		if err != nil {
+		if nested.legacy || nested.corrupt {
+			continue
+		}
+		if !referenced && slices.ContainsFunc(nested.entries, func(name string) bool {
+			return !isPartFile(name) && name != xlStorageFormatFileBackup
+		}) {
+			continue
+		}
+		if derr = deleteParts(ctx, disk, bucket, pathJoin(object, dir), nested.entries); derr != nil {
+			failed(derr)
+		}
+	}
+	return err
+}
+
+// deleteParts removes the parts listed in entries from dir, and dir itself if
+// it is empty then. It never removes a directory recursively, because another
+// object may be stored below it at the same time.
+func deleteParts(ctx context.Context, disk StorageAPI, bucket, dir string, entries []string) error {
+	var paths []string
+	for _, name := range entries {
+		if isPartFile(name) || name == xlStorageFormatFileBackup {
+			paths = append(paths, pathJoin(dir, name))
+		}
+	}
+	if len(paths) == 0 {
+		return disk.Delete(ctx, bucket, dir, DeleteOptions{})
+	}
+	last := len(paths) - 1
+	if last > 0 {
+		if err := disk.DeleteBulk(ctx, bucket, paths[:last]...); err != nil {
 			return err
 		}
-		dataOnly := !slices.ContainsFunc(files, func(name string) bool {
-			return !isPartFile(name) && name != xlStorageFormatFileBackup
-		})
-		switch {
-		case dataOnly && len(files) > 0 && dir != legacyDataDir:
-			if err = remove(dir, true); err != nil {
-				return err
-			}
-		case referenced && !slices.Contains(files, xlStorageFormatFileV1):
-			// The name isn't exclusive to the data directory, which is likely
-			// for "legacy": it may be the path of another object, too. Remove
-			// the parts one by one, the directory is removed with the last
-			// file in it. Parts next to an xl.json belong to that object.
-			for _, name := range files {
-				if isPartFile(name) || name == xlStorageFormatFileBackup {
-					if err = remove(pathJoin(dir, name), false); err != nil {
-						return err
-					}
-				}
-			}
-			if len(files) == 0 {
-				if err = remove(dir, false); err != nil {
-					return err
-				}
-			}
-		}
 	}
-
-	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
-		if slices.Contains(entries, name) {
-			if err := remove(name, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	// This also removes empty parent directories. Recursive just makes it
+	// move the file to the trash, instead of waiting for its removal.
+	return disk.Delete(ctx, bucket, paths[last], DeleteOptions{Recursive: true, Immediate: true})
 }
 
 // isPartFile reports whether name, an entry returned by ListDir, is a file with
