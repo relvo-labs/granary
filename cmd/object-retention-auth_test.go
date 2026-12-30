@@ -34,6 +34,7 @@ type retentionAuthTest struct {
 	bucket string
 
 	before, after objectlock.ObjectRetention
+	body          string // sent instead of after if set
 	tags          string
 	cred          auth.Credentials
 	header        http.Header
@@ -56,6 +57,9 @@ func (tc retentionAuthTest) run(t *testing.T) {
 	body, err := xml.Marshal(tc.after)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tc.body != "" {
+		body = []byte(tc.body)
 	}
 	query := url.Values{"retention": {""}, xhttp.VersionID: {info.VersionID}}
 	target := getGetObjectURL("", tc.bucket, object) + "?" + query.Encode() + tc.query
@@ -521,6 +525,132 @@ func TestAPIPutObjectRetentionLockConditionSources(t *testing.T) {
 					})
 				}
 			}
+		}
+	}})
+}
+
+// A request that removes the retention has no mode and no date. Conditions must
+// allow it both with these keys absent and with the empty mode and zero date
+// that earlier releases evaluated, so neither form of a Deny is lost.
+func TestAPIPutObjectRetentionRemovalConditions(t *testing.T) {
+	const (
+		statement = `{"Effect":%q,"Action":[%s],"Resource":"arn:aws:s3:::%s/*"%s}`
+		retain    = `"s3:PutObjectRetention"`
+		bypass    = `"s3:BypassGovernanceRetention"`
+		mode      = "object-lock-mode"
+		date      = "object-lock-retain-until-date"
+	)
+	var none objectlock.ObjectRetention
+	governance := testRetentionIn(objectlock.RetGovernance, 20)
+	policies := []struct {
+		name, effect, operator, key, value string
+		remove, set                        bool // whether the condition allows removing and setting GOVERNANCE
+	}{
+		{"deny-null-mode", "Deny", "Null", mode, "true", false, true},
+		{"deny-null-date", "Deny", "Null", date, "true", false, true},
+		{"deny-not-null-mode", "Deny", "Null", mode, "false", false, false},
+		{"deny-not-null-date", "Deny", "Null", date, "false", false, false},
+		{"allow-not-null-mode", "Allow", "Null", mode, "false", false, true},
+		{"allow-not-null-date", "Allow", "Null", date, "false", false, true},
+		{"allow-null-mode", "Allow", "Null", mode, "true", false, false},
+		{"allow-null-date", "Allow", "Null", date, "true", false, false},
+		{"deny-early-date", "Deny", "DateLessThan", date, "2020-01-01T00:00:00Z", false, true},
+		{"deny-late-date", "Deny", "DateGreaterThan", date, "2020-01-01T00:00:00Z", true, false},
+		{"allow-early-date", "Allow", "DateLessThan", date, "2020-01-01T00:00:00Z", false, false},
+		{"deny-empty-mode", "Deny", "StringEquals", mode, "", false, true},
+		{"deny-not-compliance", "Deny", "StringNotEquals", mode, "COMPLIANCE", false, false},
+		{"deny-compliance", "Deny", "StringEquals", mode, "COMPLIANCE", true, true},
+		{"allow-empty-mode", "Allow", "StringEquals", mode, "", false, false},
+		{"allow-not-compliance", "Allow", "StringNotEquals", mode, "COMPLIANCE", true, true},
+		{"allow-zero-days", "Allow", "NumericEquals", "object-lock-remaining-retention-days", "0", true, false},
+	}
+	changes := []struct {
+		name          string
+		before, after objectlock.ObjectRetention
+		weakens       bool
+	}{
+		{"remove-governance", governance, none, true},
+		{"remove-expired", testRetentionIn(objectlock.RetGovernance, -2), none, false},
+		{"remove-none", none, none, false},
+		{"set", none, governance, false},
+		{"shorten", governance, testRetentionIn(objectlock.RetGovernance, 10), true},
+		{"extend", governance, testRetentionIn(objectlock.RetGovernance, 40), false},
+	}
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		user := newTaggingTestUser(t)
+		// Claims with the names of the keys must not make them present.
+		claims := newRetentionTestSTS(t, user, map[string]any{mode: "GOVERNANCE", "ldap" + date: amztime.ISO8601Format(governance.RetainUntilDate.UTC())})
+		run := func(name string, cred auth.Credentials, denied func(removes, weakens bool) bool) {
+			for _, change := range changes {
+				want := ErrNone
+				if denied(!change.after.Mode.Valid(), change.weakens) {
+					want = ErrAccessDenied
+				}
+				header := bypassHeader("true")
+				if cred.IsTemp() {
+					header.Set(xhttp.AmzSecurityToken, cred.SessionToken)
+				} else {
+					// Neither must headers.
+					header.Set(xhttp.AmzObjectLockMode, "GOVERNANCE")
+					header.Set("Object-Lock-Mode", "GOVERNANCE")
+				}
+				t.Run(instance+"/"+name+"/"+change.name, func(t *testing.T) {
+					retentionAuthTest{
+						obj: obj, router: router, bucket: bucket,
+						before: change.before, after: change.after,
+						cred: cred, header: header, want: want,
+					}.run(t)
+				})
+			}
+		}
+		for _, p := range policies {
+			// Put the condition on one action and grant the other without it.
+			for _, action := range []string{retain, bypass} {
+				granted := bypass
+				if action == bypass {
+					granted = retain
+				}
+				if p.effect == "Deny" {
+					granted = retain + "," + bypass
+				}
+				condition := fmt.Sprintf(`,"Condition":{%q:{"s3:%s":%q}}`, p.operator, p.key, p.value)
+				setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(statement+","+statement, "Allow", granted, bucket, "", p.effect, action, bucket, condition))
+				denied := func(removes, weakens bool) bool {
+					allowed := p.set
+					if removes {
+						allowed = p.remove
+					}
+					return !allowed && (action == retain || weakens)
+				}
+				run(p.name+"/"+strings.Trim(action, `"`)+"/user", user, denied)
+				run(p.name+"/"+strings.Trim(action, `"`)+"/claims", claims, denied)
+			}
+		}
+		allowed := func(_, _ bool) bool { return false }
+		run("root", root, allowed)
+		for name, actions := range map[string]string{"unconditional": retain + "," + bypass, "all-actions": `"s3:*"`} {
+			setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(statement, "Allow", actions, bucket, ""))
+			run(name+"/user", user, allowed)
+			run(name+"/claims", claims, allowed)
+		}
+	}})
+}
+
+// A date without a mode must not count as a request to remove the retention,
+// even if nothing is left of the date in milliseconds.
+func TestAPIPutObjectRetentionDateWithoutMode(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		objectLockTestBucket(bucket, true)
+		for _, date := range []string{"0001-01-01T00:00:00Z", "0001-01-01T00:00:00.0009Z", "0001-01-01T00:00:00.001Z", "2099-01-01T00:00:00Z", ""} {
+			t.Run(instance+"/date="+date, func(t *testing.T) {
+				retentionAuthTest{
+					obj: obj, router: router, bucket: bucket,
+					before: testRetentionIn(objectlock.RetGovernance, 20),
+					body:   "<Retention><RetainUntilDate>" + date + "</RetainUntilDate></Retention>",
+					cred:   root, header: bypassHeader("true"), want: ErrMalformedXML,
+				}.run(t)
+			})
 		}
 	}})
 }

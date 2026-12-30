@@ -235,6 +235,48 @@ func TestParseObjectRetention(t *testing.T) {
 	}
 }
 
+// The mode and the date must be given together. A date counts as given even if
+// it is the zero time once it is cut to milliseconds.
+func TestParseObjectRetentionFields(t *testing.T) {
+	const (
+		mode   = "<Mode>GOVERNANCE</Mode>"
+		noMode = "<Mode></Mode>"
+	)
+	date := func(value string) string { return "<RetainUntilDate>" + value + "</RetainUntilDate>" }
+	for _, tc := range []struct {
+		name, fields string
+		want         error
+	}{
+		{"none", "", nil},
+		{"empty-mode", noMode, nil},
+		{"both", mode + date("2099-01-01T00:00:00Z"), nil},
+		{"mode-only", mode, ErrMalformedXML},
+		{"date-only", date("2099-01-01T00:00:00Z"), ErrMalformedXML},
+		{"empty-mode-date", noMode + date("2099-01-01T00:00:00Z"), ErrMalformedXML},
+		{"date-only-zero", date("0001-01-01T00:00:00Z"), ErrMalformedXML},
+		{"date-only-nanosecond", date("0001-01-01T00:00:00.000000001Z"), ErrMalformedXML},
+		{"date-only-below-millisecond", date("0001-01-01T00:00:00.000999999Z"), ErrMalformedXML},
+		{"date-only-below-millisecond-offset", date("0001-01-01T08:00:00.0009+08:00"), ErrMalformedXML},
+		{"empty-mode-below-millisecond", noMode + date("0001-01-01T00:00:00.0009Z"), ErrMalformedXML},
+		{"date-only-millisecond", date("0001-01-01T00:00:00.001Z"), ErrMalformedXML},
+		{"date-only-repeated", date("2099-01-01T00:00:00Z") + date("0001-01-01T00:00:00.0009Z"), ErrMalformedXML},
+		{"both-zero", mode + date("0001-01-01T00:00:00Z"), ErrPastObjectLockRetainDate},
+		{"both-below-millisecond", mode + date("0001-01-01T00:00:00.0009Z"), ErrPastObjectLockRetainDate},
+		{"both-millisecond", mode + date("0001-01-01T00:00:00.001Z"), ErrPastObjectLockRetainDate},
+		{"empty-date-only", date(""), ErrInvalidRetentionDate},
+		{"empty-date-self-closing", "<RetainUntilDate/>", ErrInvalidRetentionDate},
+		{"blank-date-only", date(" "), ErrInvalidRetentionDate},
+		{"mode-empty-date", mode + date(""), ErrInvalidRetentionDate},
+	} {
+		for _, start := range []string{"<Retention>", `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`} {
+			ret, err := ParseObjectRetention(strings.NewReader(start + tc.fields + "</Retention>"))
+			if !errors.Is(err, tc.want) {
+				t.Errorf("%s: retention %v, error %v, want %v", tc.name, ret, err, tc.want)
+			}
+		}
+	}
+}
+
 func TestIsObjectLockRequested(t *testing.T) {
 	tests := []struct {
 		header      http.Header
