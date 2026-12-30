@@ -83,11 +83,12 @@ request, so these forms did not match a condition for the same version.
 Without a version ID, the value is still empty. Identity claims named
 `versionid` no longer replace it.
 
-When upgrading, check that policies use the standard form. A condition with
-another form, such as an uppercase ID, no longer matches any request, so a Deny
-with it has no effect. Copy the ID from a `ListObjectVersions`, `PutObject` or
-`HeadObject` response. `DeleteObject` and `GetObjectTagging` responses can
-repeat the form used in the request.
+When upgrading, check that policies use the standard form. With another form,
+such as an uppercase ID, `StringEquals` no longer matches any request, so a Deny
+that uses it has no effect, and `StringNotEquals` always matches. Copy the ID
+from a `ListObjectVersions`, `PutObject` or `HeadObject` response.
+`DeleteObject` and `GetObjectTagging` responses can repeat the form used in the
+request.
 
 ## Root access off requires strong root credentials
 
