@@ -557,33 +557,6 @@ func GetObjectRetentionMeta(meta map[string]string) ObjectRetention {
 	return ObjectRetention{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/", Mode: mode, RetainUntilDate: retainTill}
 }
 
-// NormalizeRetentionMeta prepares the retention in metadata from another
-// cluster for writers that store it without the S3 handlers. It rewrites the
-// retain-until date in place as ParseRetentionDate returns it. It returns
-// ErrInvalidRetentionDate if the date could not be read back, or if a mode has
-// no date: the retention would count as expired. A date in the past is valid.
-func NormalizeRetentionMeta(metadata map[string]string) error {
-	for key, value := range metadata {
-		if value == "" || !strings.EqualFold(key, AmzObjectLockRetainUntilDate) {
-			continue
-		}
-		date, err := ParseRetentionDate(value)
-		if err != nil {
-			return err
-		}
-		metadata[key] = amztime.ISO8601Format(date.Time)
-	}
-	// Select the date like GetObjectRetentionMeta.
-	date, ok := metadata[strings.ToLower(AmzObjectLockRetainUntilDate)]
-	if !ok {
-		date = metadata[AmzObjectLockRetainUntilDate]
-	}
-	if date == "" && GetObjectRetentionMeta(metadata).Mode.Valid() {
-		return ErrInvalidRetentionDate
-	}
-	return nil
-}
-
 // GetObjectLegalHoldMeta constructs ObjectLegalHold from metadata
 func GetObjectLegalHoldMeta(meta map[string]string) ObjectLegalHold {
 	holdStr, ok := meta[strings.ToLower(AmzObjectLockLegalHold)]

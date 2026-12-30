@@ -47,7 +47,6 @@ import (
 	"github.com/minio/pkg/v3/env"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/minio/pkg/v3/workers"
-	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/config/batch"
 	"github.com/relvo-labs/granary/internal/crypto"
 	"github.com/relvo-labs/granary/internal/hash"
@@ -167,12 +166,6 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 			ReplicationRequest: true,
 		})
 		return err
-	}
-
-	// The object layer stores the source's metadata as is, for single and
-	// multipart objects. Fail the object if its retention would be lost (#193).
-	if err := objectlock.NormalizeRetentionMeta(srcObjInfo.UserDefined); err != nil {
-		return fmt.Errorf("object lock retention of %s/%s (%s): %w", srcBucket, srcObject, srcObjInfo.VersionID, err)
 	}
 
 	opts := ObjectOptions{
