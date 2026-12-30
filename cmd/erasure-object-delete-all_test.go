@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -495,17 +496,22 @@ func (f *delAllFixture) putLegacy(t *testing.T, name string) {
 	}
 }
 
+// setLegacyFormat makes the drives look for objects in the xl.json format.
+func (f *delAllFixture) setLegacyFormat() {
+	for _, disk := range f.set().getDisks() {
+		s := disk.(*xlStorageDiskIDCheck).storage
+		s.Lock()
+		s.formatLegacy = true
+		s.Unlock()
+	}
+}
+
 // TestDeleteAllVersionsLegacyFormat covers objects written before xl.meta,
 // untouched as well as converted by a later upload.
 func TestDeleteAllVersionsLegacyFormat(t *testing.T) {
 	setup := func(t *testing.T) (*delAllFixture, map[string]string) {
 		f := newDelAllFixture(t, 4)
-		for _, disk := range f.set().getDisks() {
-			s := disk.(*xlStorageDiskIDCheck).storage
-			s.Lock()
-			s.formatLegacy = true
-			s.Unlock()
-		}
+		f.setLegacyFormat()
 		f.putNested(t, nil)
 		return f, f.tree(t)
 	}
@@ -951,4 +957,404 @@ func TestDeleteAllVersionsStorageCalls(t *testing.T) {
 			}
 		})
 	})
+}
+
+// delAllStepDisk fails modifying storage calls, counted from one: just call
+// number from, or all calls starting with it if the drive doesn't recover.
+type delAllStepDisk struct {
+	StorageAPI
+	from     int32
+	recovers bool
+	calls    atomic.Int32
+}
+
+func (d *delAllStepDisk) step() error {
+	n := d.calls.Add(1)
+	if d.from > 0 && (n == d.from || n > d.from && !d.recovers) {
+		return errFileAccessDenied
+	}
+	return nil
+}
+
+func (d *delAllStepDisk) Delete(ctx context.Context, volume, path string, opts DeleteOptions) error {
+	if err := d.step(); err != nil {
+		return err
+	}
+	return d.StorageAPI.Delete(ctx, volume, path, opts)
+}
+
+func (d *delAllStepDisk) DeleteBulk(ctx context.Context, volume string, paths ...string) error {
+	if err := d.step(); err != nil {
+		return err
+	}
+	return d.StorageAPI.DeleteBulk(ctx, volume, paths...)
+}
+
+func (d *delAllStepDisk) RenameFile(ctx context.Context, srcVolume, srcPath, dstVolume, dstPath string) error {
+	if err := d.step(); err != nil {
+		return err
+	}
+	return d.StorageAPI.RenameFile(ctx, srcVolume, srcPath, dstVolume, dstPath)
+}
+
+// putVersions stores versions of delAllObject and returns their size by ID.
+func (f *delAllFixture) putVersions(t *testing.T) map[string]int {
+	t.Helper()
+	versions := make(map[string]int)
+	for _, size := range []int{delAllSmall, delAllLarge, delAllLarge + 1} {
+		versions[delAllPut(t, f.obj, delAllObject, size, ObjectOptions{Versioned: true}).VersionID] = size
+	}
+	return versions
+}
+
+func (f *delAllFixture) requireReadable(t *testing.T, name string, versions map[string]int) {
+	t.Helper()
+	for versionID, size := range versions {
+		gr, err := f.obj.GetObjectNInfo(t.Context(), delAllBucket, name, nil, http.Header{}, ObjectOptions{Versioned: true, VersionID: versionID})
+		if err != nil {
+			t.Errorf("get %s (%s): %v", name, versionID, err)
+			continue
+		}
+		b, err := io.ReadAll(gr)
+		gr.Close()
+		if err != nil || !bytes.Equal(b, delAllData(name, size)) {
+			t.Errorf("read %s (%s): %d bytes, err %v", name, versionID, len(b), err)
+		}
+	}
+}
+
+// requireHealed heals all versions of delAllObject and verifies that every
+// drive has them afterwards.
+func (f *delAllFixture) requireHealed(t *testing.T, versions map[string]int) {
+	t.Helper()
+	for _, dryRun := range []bool{false, true} {
+		for versionID := range versions {
+			res, err := f.obj.HealObject(t.Context(), delAllBucket, delAllObject, versionID,
+				madmin.HealOpts{Remove: true, DryRun: dryRun, ScanMode: madmin.HealDeepScan})
+			if err != nil {
+				t.Errorf("heal %s: %v", versionID, err)
+				continue
+			}
+			for _, d := range res.Before.Drives {
+				if dryRun && d.State != madmin.DriveStateOk {
+					t.Errorf("%s: %s is %s after heal", versionID, d.Endpoint, d.State)
+				}
+			}
+		}
+	}
+	f.requireReadable(t, delAllObject, versions)
+}
+
+// TestDeleteAllVersionsFailingSteps fails every modifying call on one drive, on
+// as many as write quorum allows, on half and on most of them. The delete has
+// to either succeed, or leave an object that can be read and healed.
+func TestDeleteAllVersionsFailingSteps(t *testing.T) {
+	const drives = 6 // write quorum is 4
+	var failed, succeeded int
+	for _, failing := range []int{1, 2, 3, 4, 6} {
+		for from := int32(1); from <= 5; from++ {
+			for _, recovers := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%d drives from call %d recovers %v", failing, from, recovers), func(t *testing.T) {
+					f := newDelAllFixture(t, drives)
+					nested := map[string]int{delAllPut(t, f.obj, "a/b", delAllLarge, ObjectOptions{Versioned: true}).VersionID: delAllLarge}
+					before := f.tree(t)
+					versions := f.putVersions(t)
+					stored := f.tree(t)
+
+					disks := slices.Clone(f.set().getDisks())
+					faulty := slices.Clone(disks)
+					for i := range failing {
+						faulty[i] = &delAllStepDisk{StorageAPI: disks[i], from: from, recovers: recovers}
+					}
+					f.setDisks(faulty)
+					_, err := f.obj.DeleteObject(t.Context(), delAllBucket, delAllObject, delAllOpts)
+					f.requireReadable(t, "a/b", nested)
+					if err != nil {
+						failed++
+						f.requireReadable(t, delAllObject, versions)
+						f.setDisks(disks)
+						f.requireHealed(t, versions)
+						requireSameTree(t, stored, f.tree(t))
+					} else {
+						succeeded++
+						f.requireGone(t, delAllObject)
+						f.setDisks(disks)
+					}
+					for range 2 { // repeating it has no side effects
+						f.deleteAll(t, delAllObject)
+						f.requireGone(t, delAllObject)
+						f.requireReadable(t, "a/b", nested)
+						requireSameTree(t, before, f.tree(t))
+					}
+				})
+			}
+		}
+	}
+	if failed == 0 || succeeded == 0 {
+		t.Errorf("expected both outcomes, got %d failed and %d successful deletes", failed, succeeded)
+	}
+}
+
+// TestDeleteAllVersionsUndoFails makes the delete miss write quorum while some
+// of the other drives fail right after their first modification.
+func TestDeleteAllVersionsUndoFails(t *testing.T) {
+	for _, failing := range []int{1, 3} {
+		t.Run(fmt.Sprintf("on %d drives", failing), func(t *testing.T) {
+			f := newDelAllFixture(t, 6)
+			versions := f.putVersions(t)
+			disks := slices.Clone(f.set().getDisks())
+			faulty := slices.Clone(disks)
+			for i := range 3 {
+				faulty[i] = &delAllStepDisk{StorageAPI: disks[i], from: 1}
+			}
+			for i := range failing {
+				faulty[3+i] = &delAllStepDisk{StorageAPI: disks[3+i], from: 2}
+			}
+			parts := func() (n int) {
+				for path := range f.tree(t) {
+					if HasSuffix(path, "/part.1") {
+						n++
+					}
+				}
+				return n
+			}
+			stored := parts()
+			f.setDisks(faulty)
+			if _, err := f.obj.DeleteObject(t.Context(), delAllBucket, delAllObject, delAllOpts); !isErrWriteQuorum(err) {
+				t.Errorf("expected a write quorum error, got %v", err)
+			}
+			if got := parts(); got != stored {
+				t.Errorf("expected all %d parts to remain, got %d", stored, got)
+			}
+			f.requireReadable(t, delAllObject, versions)
+			f.setDisks(disks)
+			f.requireHealed(t, versions)
+			f.deleteAll(t, delAllObject)
+			f.requireGone(t, delAllObject)
+		})
+	}
+}
+
+// putLegacyAt stores a readable object in the xl.json format, with its metadata
+// in the file metaFile.
+func (f *delAllFixture) putLegacyAt(t *testing.T, name, metaFile string) {
+	t.Helper()
+	const tmp = "tmp-legacy"
+	oi, err := f.obj.PutObject(t.Context(), delAllBucket, tmp,
+		mustGetPutObjReader(t, bytes.NewReader(delAllData(name, delAllLarge)), delAllLarge, "", ""), ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, disk := range f.set().getDisks() {
+		fi, err := disk.ReadVersion(t.Context(), "", delAllBucket, tmp, "", ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(&xlMetaV1Object{
+			Version: xlMetaVersion101, Format: xlMetaFormat, Stat: StatInfo{Size: fi.Size, ModTime: fi.ModTime},
+			Erasure: fi.Erasure, Meta: map[string]string{"etag": oi.ETag}, Parts: fi.Parts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := os.ReadFile(filepath.Join(f.dirs[i], delAllBucket, tmp, fi.DataDir, "part.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		derivedMustWrite(t, filepath.Join(f.dirs[i], delAllBucket, name, metaFile), b)
+		derivedMustWrite(t, filepath.Join(f.dirs[i], delAllBucket, name, "part.1"), part)
+	}
+	if _, err = f.obj.DeleteObject(t.Context(), delAllBucket, tmp, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeleteAllVersionsKeepsLegacyNestedObject deletes an object whose data is
+// in a/legacy, where the object a/legacy has its parts too, being in the old
+// format itself. Its metadata may have been renamed to xl.meta already.
+func TestDeleteAllVersionsKeepsLegacyNestedObject(t *testing.T) {
+	for _, metaFile := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
+		t.Run(metaFile, func(t *testing.T) {
+			f := newDelAllFixture(t, 4)
+			f.setLegacyFormat()
+			f.putLegacy(t, delAllObject)
+			for _, dir := range f.dirs {
+				if err := os.Remove(filepath.Join(dir, delAllBucket, delAllObject, xlStorageFormatFileV1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delAllPut(t, f.obj, delAllObject, delAllLarge, ObjectOptions{Versioned: true})
+			// Refer to the parts moved to a/legacy.
+			for _, dir := range f.dirs {
+				path := filepath.Join(dir, delAllBucket, delAllObject, xlStorageFormatFile)
+				buf, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var xl xlMetaV2
+				if err = xl.Load(buf); err != nil {
+					t.Fatal(err)
+				}
+				if err = xl.AddLegacy(derivedLegacyObject(legacyDataDir)); err != nil {
+					t.Fatal(err)
+				}
+				if buf, err = xl.AppendTo(nil); err != nil {
+					t.Fatal(err)
+				}
+				derivedMustWrite(t, path, buf)
+			}
+			const nested = delAllObject + "/" + legacyDataDir
+			f.putLegacyAt(t, nested, metaFile)
+			f.requireReadable(t, nested, map[string]int{"": delAllLarge})
+			f.deleteAll(t, delAllObject)
+			f.requireGone(t, delAllObject)
+			f.requireReadable(t, nested, map[string]int{"": delAllLarge})
+			for _, dir := range f.dirs {
+				if _, err := os.Stat(filepath.Join(dir, delAllBucket, nested, "part.1")); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+// delAllRacingDisk stores a nested object between two storage calls.
+type delAllRacingDisk struct {
+	StorageAPI
+	dir  string // directory whose listing is followed by race
+	race func()
+}
+
+func (d *delAllRacingDisk) ListDir(ctx context.Context, origvolume, volume, dirPath string, count int) ([]string, error) {
+	entries, err := d.StorageAPI.ListDir(ctx, origvolume, volume, dirPath, count)
+	if dirPath == d.dir {
+		d.race()
+	}
+	return entries, err
+}
+
+// TestDeleteAllVersionsConcurrentNestedWrite stores an object named like a data
+// directory after that directory was listed and before it is removed.
+func TestDeleteAllVersionsConcurrentNestedWrite(t *testing.T) {
+	f := newDelAllFixture(t, 1)
+	delAllPut(t, f.obj, delAllObject, delAllLarge, ObjectOptions{Versioned: true})
+	nested := delAllObject + "/" + f.dataDirs(t, delAllObject)[0]
+	var versionID string
+	f.setDisks([]StorageAPI{&delAllRacingDisk{
+		StorageAPI: f.set().getDisks()[0],
+		dir:        nested,
+		race: func() {
+			if versionID == "" {
+				versionID = delAllPut(t, f.obj, nested, delAllLarge, ObjectOptions{Versioned: true}).VersionID
+			}
+		},
+	}})
+	f.deleteAll(t, delAllObject)
+	f.requireGone(t, delAllObject)
+	if versionID == "" {
+		t.Fatal("the data directory wasn't listed")
+	}
+	f.requireReadable(t, nested, map[string]int{versionID: delAllLarge})
+}
+
+// TestRebalanceSourceCleanupFails verifies that a bucket isn't done, and its
+// objects aren't accounted for, until they are removed from the source pool.
+func TestRebalanceSourceCleanupFails(t *testing.T) {
+	f := newDelAllFixture(t, 4, 4)
+	source := f.z.serverPools[0]
+	var want rebalanceStats
+	for _, name := range []string{"x", "y"} {
+		for range 2 {
+			delAllPut(t, source, name, delAllLarge, ObjectOptions{Versioned: true})
+		}
+		want.NumObjects++
+		want.NumVersions += 2
+		want.Bytes += 2 * 2 * delAllLarge // two data and two parity drives
+	}
+	// run rebalances the pool the way it is started, returning its stats.
+	run := func() rebalanceStats {
+		f.z.rebalMu.Lock()
+		f.z.rebalMeta = &rebalanceMeta{
+			PercentFreeGoal: 10, // never reached
+			PoolStats: []*rebalanceStats{
+				{Participating: true, InitCapacity: 1 << 40, Buckets: []string{delAllBucket}, Info: rebalanceInfo{Status: rebalStarted}},
+				{InitCapacity: 1 << 40},
+			},
+		}
+		err := f.z.rebalMeta.save(t.Context(), f.z.serverPools[0])
+		f.z.rebalMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.z.rebalanceBuckets(t.Context(), 0)
+		deadline := time.Now().Add(time.Minute)
+		for {
+			f.z.rebalMu.RLock()
+			stats := *f.z.rebalMeta.PoolStats[0]
+			f.z.rebalMu.RUnlock()
+			if stats.Info.Status != rebalStarted {
+				if (err != nil) != (stats.Info.Status == rebalFailed) {
+					t.Errorf("unexpected status %v with error %v", stats.Info.Status, err)
+				}
+				return stats
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("rebalance doesn't end")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	requireReadable := func() {
+		t.Helper()
+		for _, name := range []string{"x", "y"} {
+			f.requireReadable(t, name, map[string]int{"": delAllLarge})
+		}
+	}
+
+	disks := slices.Clone(f.set().getDisks())
+	faulty := slices.Clone(disks)
+	for i := range 2 {
+		faulty[i] = &delAllSourceDisk{StorageAPI: disks[i]}
+	}
+	f.setDisks(faulty)
+	stats := run()
+	if stats.Info.Status != rebalFailed || !slices.Contains(stats.Buckets, delAllBucket) || len(stats.RebalancedBuckets) != 0 {
+		t.Errorf("expected a failed rebalance with a pending bucket, got %v, pending %v, done %v", stats.Info.Status, stats.Buckets, stats.RebalancedBuckets)
+	}
+	if stats.NumObjects != 0 || stats.NumVersions != 0 || stats.Bytes != 0 {
+		t.Errorf("objects remaining in the source pool are accounted for: %d objects, %d versions, %d bytes", stats.NumObjects, stats.NumVersions, stats.Bytes)
+	}
+	requireReadable()
+
+	f.setDisks(disks)
+	stats = run()
+	if stats.Info.Status != rebalCompleted || len(stats.Buckets) != 0 || !slices.Contains(stats.RebalancedBuckets, delAllBucket) {
+		t.Errorf("expected a completed rebalance, got %v, pending %v, done %v", stats.Info.Status, stats.Buckets, stats.RebalancedBuckets)
+	}
+	if stats.NumObjects != want.NumObjects || stats.NumVersions != want.NumVersions || stats.Bytes != want.Bytes {
+		t.Errorf("expected %d objects, %d versions, %d bytes, got %d, %d, %d", want.NumObjects, want.NumVersions, want.Bytes, stats.NumObjects, stats.NumVersions, stats.Bytes)
+	}
+	requireReadable()
+	for _, name := range []string{"x", "y"} {
+		if _, err := source.GetObjectInfo(t.Context(), delAllBucket, name, ObjectOptions{}); !isErrObjectNotFound(err) {
+			t.Errorf("%s remains in the source pool: %v", name, err)
+		}
+	}
+}
+
+// delAllSourceDisk fails to remove anything of the test bucket.
+type delAllSourceDisk struct{ StorageAPI }
+
+func (d *delAllSourceDisk) Delete(ctx context.Context, volume, path string, opts DeleteOptions) error {
+	if volume == delAllBucket {
+		return errFileAccessDenied
+	}
+	return d.StorageAPI.Delete(ctx, volume, path, opts)
+}
+
+func (d *delAllSourceDisk) RenameFile(ctx context.Context, srcVolume, srcPath, dstVolume, dstPath string) error {
+	if srcVolume == delAllBucket {
+		return errFileAccessDenied
+	}
+	return d.StorageAPI.RenameFile(ctx, srcVolume, srcPath, dstVolume, dstPath)
 }
