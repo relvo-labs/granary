@@ -1464,6 +1464,13 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	currentSc := srcInfo.StorageClass
 	if metadataReplication {
 		currentSc = replicaStorageClass(srcInfo)
+		// Compare with the class that is going to be stored, which can also
+		// be set by a query parameter.
+		dstSc = strings.Join(copyObjectStorageClassCondition(r), "")
+		if dstSc != "" && !storageclass.IsValid(dstSc) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+			return
+		}
 	}
 
 	var chStorageClass bool
@@ -1740,10 +1747,24 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 	}
 
+	storedMetadata := srcInfo.UserDefined
 	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, srcInfo.UserDefined)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
+	}
+	if metadataReplication && srcInfo.metadataOnly {
+		// REPLACE also drops the restore state and, if the request has none,
+		// the storage class. Both describe the content, which does not change.
+		keep := []string{xhttp.AmzRestore, xhttp.AmzRestoreExpiryDays, xhttp.AmzRestoreRequestDate}
+		if dstSc == "" {
+			keep = append(keep, xhttp.AmzStorageClass)
+		}
+		for _, key := range keep {
+			if value, ok := storedMetadata[key]; ok {
+				srcInfo.UserDefined[key] = value
+			}
+		}
 	}
 
 	objTags := srcInfo.UserTags
@@ -3957,7 +3978,7 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 	}
 	// set or upgrade restore expiry
 	restoreExpiry := lifecycle.ExpectedExpiryTime(time.Now().UTC(), rreq.Days)
-	metadata := cloneMSS(objInfo.UserDefined)
+	metadata := restoreMetadata(objInfo)
 
 	// update self with restore metadata
 	if rreq.Type != SelectRestoreRequest {

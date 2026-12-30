@@ -1024,6 +1024,16 @@ func postRestoreOpts(ctx context.Context, r *http.Request, bucket, object string
 	}, nil
 }
 
+// restoreMetadata returns the metadata to write back when the restore state of
+// a version changes. ObjectInfo has Expires apart from the other metadata.
+func restoreMetadata(objInfo ObjectInfo) map[string]string {
+	meta := cloneMSS(objInfo.UserDefined)
+	if !objInfo.Expires.IsZero() {
+		meta["expires"] = objInfo.Expires.UTC().Format(http.TimeFormat)
+	}
+	return meta
+}
+
 // set ObjectOptions for PUT call to restore temporary copy of transitioned data
 func putRestoreOpts(bucket, object string, rreq *RestoreObjectRequest, objInfo ObjectInfo) (putOpts ObjectOptions) {
 	meta := make(map[string]string)
@@ -1053,7 +1063,7 @@ func putRestoreOpts(bucket, object string, rreq *RestoreObjectRequest, objInfo O
 			UserDefined:      meta,
 		}
 	}
-	maps.Copy(meta, objInfo.UserDefined)
+	maps.Copy(meta, restoreMetadata(objInfo))
 	if len(objInfo.UserTags) != 0 {
 		meta[xhttp.AmzObjectTagging] = objInfo.UserTags
 	}
@@ -1067,6 +1077,9 @@ func putRestoreOpts(bucket, object string, rreq *RestoreObjectRequest, objInfo O
 		VersionID:        objInfo.VersionID,
 		MTime:            objInfo.ModTime,
 		Expires:          objInfo.Expires,
+		// The restored bytes are as stored, i.e. possibly compressed and
+		// encrypted. Their MD5 is not the ETag of the version.
+		PreserveETag: objInfo.ETag,
 	}
 }
 
