@@ -153,8 +153,10 @@ allow the request:
 - A Deny that matches either form denies removing a retention, for example
   `Null` true or `DateLessThan` a past date.
 - Each form must be matched by an Allow. `Null` false, `StringEquals` with an empty
-  mode, or `DateLessThan` alone no longer allows it. To allow only removals,
-  use `NumericEquals` 0 on `s3:object-lock-remaining-retention-days`.
+  mode, or `DateLessThan` alone no longer allows it. An Allow with
+  `NumericEquals` 0 on `s3:object-lock-remaining-retention-days` matches
+  removals. It also matches a new date that expires while the request is
+  processed, so it is not limited to removals.
 
 The number of days is calculated from the retain-until date in milliseconds,
 as it is stored, and has no upper limit. Earlier releases never evaluated more
