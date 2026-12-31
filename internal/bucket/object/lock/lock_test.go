@@ -573,6 +573,30 @@ func TestFilterObjectLockMetadata(t *testing.T) {
 		},
 		{
 			metadata: map[string]string{
+				"X-Amz-Object-Lock-Mode":              "governance",
+				"X-Amz-Object-Lock-Retain-Until-Date": "2020-02-01",
+				"X-Amz-Object-Lock-Legal-Hold":        "on",
+			},
+			expected: map[string]string{
+				"X-Amz-Object-Lock-Legal-Hold": "on",
+			},
+			filterRetention: true,
+		},
+		{
+			metadata: map[string]string{
+				"X-Amz-Object-Lock-Mode":              "governance",
+				"X-Amz-Object-Lock-Retain-Until-Date": "2020-02-01",
+				"X-Amz-Object-Lock-Legal-Hold":        "on",
+				"x-amz-object-lock-legal-hold":        "off",
+			},
+			expected: map[string]string{
+				"X-Amz-Object-Lock-Mode":              "governance",
+				"X-Amz-Object-Lock-Retain-Until-Date": "2020-02-01",
+			},
+			filterLegalHold: true,
+		},
+		{
+			metadata: map[string]string{
 				"x-amz-object-lock-legal-hold": "on",
 			},
 			expected:        map[string]string{"x-amz-object-lock-legal-hold": "on"},

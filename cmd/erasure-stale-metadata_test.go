@@ -32,6 +32,7 @@ import (
 	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/config/storageclass"
 	xhttp "github.com/relvo-labs/granary/internal/http"
@@ -53,7 +54,7 @@ func staleTime(minutes int) string {
 }
 
 func staleRetention(mode string, until time.Duration, updated string) map[string]string {
-	m := map[string]string{staleModeKey: mode, staleUntilKey: amztime.ISO8601Format(UTCNow().Add(until))}
+	m := map[string]string{staleModeKey: mode, staleUntilKey: amztime.ISO8601Format(UTCNow().Add(until).Truncate(time.Second))}
 	if updated != "" {
 		m[staleRetentionKey] = updated
 	}
@@ -1377,6 +1378,377 @@ func BenchmarkFindFileInfoInQuorum(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// rotate rewrites the metadata of a version like a key rotation, which changes
+// its modification time.
+func (f *staleMetaFixture) rotate(t *testing.T, object, versionID string) {
+	t.Helper()
+	oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, ObjectOptions{VersionID: versionID, Versioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleUpdateOps(t, f)["key rotation"](oi)
+}
+
+// A drive that missed a key rotation has a copy with another modification time.
+// It is not used to read the version, but protects it like any other copy.
+func TestObjectLockCopyMissedRotation(t *testing.T) {
+	bypass := map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"}
+	for _, kind := range []string{"legal-hold", "retention"} {
+		set, remove, key, want := staleHoldXML("ON"), staleHoldXML("OFF"), staleHoldKey, "ON"
+		if kind == "retention" {
+			set, remove, key, want = staleRetentionXML("GOVERNANCE", UTCNow().Add(24*time.Hour)), "<Retention></Retention>", staleModeKey, "GOVERNANCE"
+		}
+		for _, size := range []int{4, 300 << 10} {
+			for drive := range 4 {
+				t.Run(fmt.Sprintf("%s/size-%d/drive-%d", kind, size, drive), func(t *testing.T) {
+					f := newStaleMetaFixture(t)
+					data := strings.Repeat("data", size/4)
+					// outdated returns a version whose drive misses the rotation,
+					// and before it an update.
+					outdated := func(object, initial, missed string) (versionID, query string) {
+						versionID = f.put(t, object, data, nil)
+						query = "?versionId=" + versionID
+						if initial != "" {
+							f.must(t, http.MethodPut, object, query+"&"+kind, initial, nil)
+						}
+						f.offline(func() {
+							if missed != "" {
+								f.must(t, http.MethodPut, object, query+"&"+kind, missed, bypass)
+							}
+							f.rotate(t, object, versionID)
+						}, drive)
+						return versionID, query
+					}
+					protected := func(when, object, query string) {
+						t.Helper()
+						for _, q := range []string{query, ""} {
+							rec := f.must(t, http.MethodGet, object, q, "", nil)
+							if got := rec.Header().Get(http.CanonicalHeaderKey(key)); got != want || rec.Body.String() != data {
+								t.Errorf("%s: GET %q: %s = %q, want %q, %d bytes", when, q, key, got, want, rec.Body.Len())
+							}
+						}
+						if rec := f.do(t, http.MethodDelete, object, query, "", nil); rec.Code != http.StatusBadRequest {
+							t.Errorf("%s: DeleteObject: HTTP %d, want 400", when, rec.Code)
+						}
+					}
+
+					versionID, query := outdated("healed", set, remove)
+					protected("before heal", "healed", query)
+					f.heal(t, "healed", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+					protected("after heal", "healed", query)
+
+					// An explicit change is written to all copies, but nothing
+					// else to the outdated one.
+					versionID, query = outdated("removed", set, remove)
+					modTime := f.modTimes(t, "removed", versionID)
+					f.must(t, http.MethodPut, "removed", query+"&"+kind, remove, bypass)
+					for i, c := range f.copies(t, "removed", versionID) {
+						if c[key] == want {
+							t.Errorf("drive %d still has %v", i, c)
+						}
+					}
+					if got := f.modTimes(t, "removed", versionID); !slices.Equal(got, modTime) || got[drive].Equal(got[(drive+1)%4]) {
+						t.Errorf("modification times %v, had %v", got, modTime)
+					}
+					f.must(t, http.MethodDelete, "removed", query, "", nil)
+
+					versionID, query = outdated("set", "", "")
+					f.must(t, http.MethodPut, "set", query+"&"+kind, set, nil)
+					for i, c := range f.copies(t, "set", versionID) {
+						if c[key] != want {
+							t.Errorf("drive %d has %v", i, c)
+						}
+					}
+					protected("set", "set", query)
+				})
+			}
+		}
+	}
+}
+
+// modTimes returns the modification time of a version on each drive.
+func (f *staleMetaFixture) modTimes(t *testing.T, object, versionID string) (times []time.Time) {
+	t.Helper()
+	for _, disk := range f.obj.(*erasureServerPools).serverPools[0].GetDisks(0)() {
+		fi, err := disk.ReadVersion(t.Context(), "", f.bucket, object, versionID, ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		times = append(times, fi.ModTime)
+	}
+	return times
+}
+
+// The null version can be replaced. Only copies of the same upload tell how it
+// is protected.
+func TestObjectLockNullVersion(t *testing.T) {
+	f := newStaleMetaFixture(t)
+	opts := ObjectOptions{VersionSuspended: true}
+	put := func(object, data string, metadata map[string]string) {
+		t.Helper()
+		opts := opts
+		opts.UserDefined = maps.Clone(metadata)
+		if _, err := f.obj.PutObject(t.Context(), f.bucket, object, mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const query = "?versionId=null"
+	hold := func(object string) string {
+		t.Helper()
+		return f.must(t, http.MethodGet, object, query, "", nil).Header().Get(xhttp.AmzObjectLockLegalHold)
+	}
+	old := staleHold("ON", staleTime(1))
+	for drive := range 4 {
+		object := fmt.Sprintf("replaced-%d", drive)
+		put(object, "old", old)
+		f.offline(func() { put(object, "new", nil) }, drive)
+		if got := hold(object); got != "" {
+			t.Errorf("%s: legal hold %q of the replaced upload", object, got)
+		}
+		f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil)
+		if c := f.copies(t, object, nullVersionID)[drive]; !maps.Equal(c, old) {
+			t.Errorf("%s: copy of the replaced upload was changed to %v", object, c)
+		}
+		f.must(t, http.MethodDelete, object, query, "", nil)
+
+		object = fmt.Sprintf("rotated-%d", drive)
+		put(object, "data", old)
+		f.offline(func() {
+			f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil)
+			f.rotate(t, object, nullVersionID)
+		}, drive)
+		if got := hold(object); got != "ON" {
+			t.Errorf("%s: legal hold %q, want ON", object, got)
+		}
+		if rec := f.do(t, http.MethodDelete, object, query, "", nil); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: DeleteObject: HTTP %d, want 400", object, rec.Code)
+		}
+		f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil)
+		f.must(t, http.MethodDelete, object, query, "", nil)
+
+		// A delete marker has no lock state, whatever it replaced.
+		object = fmt.Sprintf("marker-%d", drive)
+		put(object, "data", old)
+		f.offline(func() {
+			if _, err := f.obj.DeleteObject(t.Context(), f.bucket, object, opts); err != nil {
+				t.Fatal(err)
+			}
+		}, drive)
+		opts := opts
+		opts.VersionID = nullVersionID
+		oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, opts)
+		if !isErrMethodNotAllowed(err) || !oi.DeleteMarker || oi.UserDefined[staleHoldKey] != "" {
+			t.Errorf("%s: got %+v, %v", object, oi, err)
+		}
+		f.heal(t, object, nullVersionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+		if _, err = f.obj.GetObjectInfo(t.Context(), f.bucket, object, opts); !isErrMethodNotAllowed(err) {
+			t.Errorf("%s: after heal: %v", object, err)
+		}
+	}
+}
+
+// Replicating the metadata of a version changes the lock state of its copies
+// only as far as the source sends a newer one.
+func TestAPIReplicaMetadataKeepsLockOfCopies(t *testing.T) {
+	comp := staleRetention("COMPLIANCE", 48*time.Hour, staleTime(2))
+	for name, tc := range map[string]struct {
+		all, most map[string]string // state of all copies, and update that a drive missed
+		source    map[string]string
+		changed   lockKeys // what the source changes
+	}{
+		"same extension":   {staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1)), comp, comp, nil},
+		"older retention":  {staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1)), comp, staleRetention("COMPLIANCE", 72*time.Hour, staleTime(1)), nil},
+		"both modes":       {staleRetention("GOVERNANCE", 72*time.Hour, staleTime(3)), comp, comp, nil},
+		"same hold":        {staleHold("ON", staleTime(1)), staleHold("OFF", staleTime(2)), staleHold("OFF", staleTime(1)), nil},
+		"only tags":        {staleMerge(comp, staleHold("ON", staleTime(1))), staleHold("OFF", staleTime(2)), nil, nil},
+		"hold changed":     {staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1)), comp, staleMerge(comp, staleHold("ON", staleTime(3))), legalHoldKeys},
+		"hold removed":     {staleMerge(comp, staleHold("ON", staleTime(1))), staleHold("OFF", staleTime(2)), staleMerge(comp, staleHold("OFF", staleTime(3))), legalHoldKeys},
+		"retention longer": {staleMerge(comp, staleHold("ON", staleTime(1))), staleHold("OFF", staleTime(2)), staleRetention("COMPLIANCE", 96*time.Hour, staleTime(3)), retentionKeys},
+	} {
+		for _, rotated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/rotated=%t", name, rotated), func(t *testing.T) {
+				f := newStaleMetaFixture(t)
+				replicator := newSSEReplTestUser(t, f.bucket, replicaLockActions...)
+				for drive := range 4 {
+					object := fmt.Sprintf("object-%d", drive)
+					versionID := f.put(t, object, "data", nil)
+					f.update(t, object, versionID, tc.all, 0, 1, 2, 3)
+					f.update(t, object, versionID, tc.most, (drive+1)%4, (drive+2)%4, (drive+3)%4)
+					if rotated {
+						f.offline(func() { f.rotate(t, object, versionID) }, drive)
+					}
+					want := f.copies(t, object, versionID)
+					for i := range want {
+						tc.changed.replace(want[i], tc.source)
+						if !rotated || i != drive {
+							want[i] = staleMerge(want[i], staleTags("a=b", staleTime(5)))
+						}
+					}
+					oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, ObjectOptions{VersionID: versionID, Versioned: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					oi.UserTags = "a=b"
+					oi.UserDefined = staleMerge(tc.source, staleTags("a=b", staleTime(5)))
+					replicaLockOK(t, replicaLockCopy(t, f.router, oi, replicaLockSync(oi), replicator))
+					for i, c := range f.copies(t, object, versionID) {
+						if !maps.Equal(c, want[i]) {
+							t.Errorf("missed by %d: drive %d has %v, want %v", drive, i, c, want[i])
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// Each mode must allow an update of the retention, also if COMPLIANCE lasts as
+// long as GOVERNANCE, or longer. An update that extends COMPLIANCE changes the
+// mode of the GOVERNANCE retention, which needs a bypass.
+func TestAPIObjectLockComplianceNotShorter(t *testing.T) {
+	bypass := map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"}
+	gov := staleRetention("GOVERNANCE", 24*time.Hour, staleTime(1))
+	for name, tc := range map[string]struct {
+		comp, gov map[string]string
+		denied    bool
+	}{
+		"later":              {staleRetention("COMPLIANCE", 48*time.Hour, staleTime(1)), gov, true},
+		"same date":          {staleMerge(gov, map[string]string{staleModeKey: "COMPLIANCE"}), gov, true},
+		"governance expired": {staleRetention("COMPLIANCE", 48*time.Hour, staleTime(1)), staleRetention("GOVERNANCE", -time.Hour, staleTime(1)), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStaleMetaFixture(t)
+			replicator := newSSEReplTestUser(t, f.bucket, replicaLockActions...)
+			longer := UTCNow().Add(96 * time.Hour)
+			for drive := range 4 {
+				object := fmt.Sprintf("object-%d", drive)
+				versionID := f.put(t, object, "data", nil)
+				query := "?versionId=" + versionID
+				f.update(t, object, versionID, tc.gov, drive)
+				f.update(t, object, versionID, tc.comp, (drive+1)%4, (drive+2)%4, (drive+3)%4)
+				if got := f.must(t, http.MethodHead, object, query, "", nil).Header().Get(xhttp.AmzObjectLockMode); got != "COMPLIANCE" {
+					t.Errorf("mode %q, want COMPLIANCE", got)
+				}
+				want := http.StatusOK
+				if tc.denied {
+					want = http.StatusBadRequest
+				}
+				before := f.copies(t, object, versionID)
+				oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, ObjectOptions{VersionID: versionID, Versioned: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				oi.UserDefined = staleRetention("COMPLIANCE", 72*time.Hour, staleTime(4))
+				if rec := replicaLockCopy(t, f.router, oi, replicaLockSync(oi), replicator); rec.Code != want {
+					t.Errorf("replication: HTTP %d, want %d", rec.Code, want)
+				}
+				rec := f.do(t, http.MethodPut, object, query+"&retention", staleRetentionXML("COMPLIANCE", longer), nil)
+				if rec.Code != want {
+					t.Errorf("PutObjectRetention: HTTP %d, want %d", rec.Code, want)
+				}
+				if tc.denied {
+					if got := f.copies(t, object, versionID); !slices.EqualFunc(got, before, maps.Equal[map[string]string]) {
+						t.Errorf("denied updates changed %v to %v", before, got)
+					}
+				}
+				f.must(t, http.MethodPut, object, query+"&retention", staleRetentionXML("COMPLIANCE", longer), bypass)
+				f.must(t, http.MethodPut, object, query+"&retention", staleRetentionXML("COMPLIANCE", longer.Add(time.Hour)), nil)
+				if rec = f.do(t, http.MethodDelete, object, query, "", bypass); rec.Code != http.StatusBadRequest {
+					t.Errorf("DeleteObject with bypass: HTTP %d, want 400", rec.Code)
+				}
+			}
+		})
+	}
+}
+
+// A replica has one retention. It gets the COMPLIANCE one as long as that is in
+// force, however it is created, and later updates are still replicated.
+func TestReplicateBothRetentionModes(t *testing.T) {
+	f := newStaleMetaFixture(t)
+	w := newReplicaWorker(t, f.obj, f.bucket, f.router, f.cred)
+	gov := staleRetention("GOVERNANCE", 48*time.Hour, staleTime(2))
+	for name, tc := range map[string]struct{ comp, want map[string]string }{
+		"in-force": {comp: staleRetention("COMPLIANCE", time.Hour, staleTime(1))},
+		"expired":  {comp: staleRetention("COMPLIANCE", -time.Hour, staleTime(1)), want: gov},
+	} {
+		if tc.want == nil {
+			tc.want = tc.comp
+		}
+		for drive := range 4 {
+			for _, worker := range []string{"replicateObject", "replicateAll"} {
+				t.Run(fmt.Sprintf("%s/drive-%d/%s", name, drive, worker), func(t *testing.T) {
+					oi := w.put(t, fmt.Sprintf("%s-%d-%s", name, drive, worker), []byte("data"), nil)
+					f.update(t, oi.Name, oi.VersionID, tc.comp, drive, (drive+1)%4)
+					f.update(t, oi.Name, oi.VersionID, gov, (drive+2)%4, (drive+3)%4)
+					replicated := func(res replicatedTargetInfo) {
+						t.Helper()
+						if res.ReplicationStatus != replication.Completed || res.Err != nil {
+							t.Fatalf("action %s, status %s, %v", res.ReplicationAction, res.ReplicationStatus, res.Err)
+						}
+						got := w.info(t, w.dst, oi).UserDefined
+						for _, key := range []string{staleModeKey, staleUntilKey, staleRetentionKey} {
+							if got[key] != tc.want[key] {
+								t.Errorf("replica has %s = %q, want %q", key, got[key], tc.want[key])
+							}
+						}
+					}
+					if worker == "replicateAll" {
+						replicated(w.replicate(t, oi, ""))
+					} else {
+						ri := ReplicateObjectInfo{Bucket: w.src, Name: oi.Name, VersionID: oi.VersionID, OpType: replication.ObjectReplicationType}
+						replicated(ri.replicateObject(t.Context(), w.obj, &TargetClient{Client: w.client, Bucket: w.dst, ARN: "arn:minio:replication::test:" + w.dst}))
+					}
+					w.change(t, oi, "tagging", staleTaggingXML)
+					replicated(w.replicate(t, oi, ""))
+					if got := w.info(t, w.dst, oi).UserTags; got != "a=b" {
+						t.Errorf("replica has tags %q", got)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Protection that is stored with canonical keys is returned only to readers
+// that may see it, like any other.
+func TestAPIObjectLockCanonicalKeysPermission(t *testing.T) {
+	f := newStaleMetaFixture(t)
+	until := amztime.ISO8601Format(UTCNow().Add(24 * time.Hour))
+	read := []string{"s3:GetObject", "s3:GetObjectVersion"}
+	users := map[string]auth.Credentials{
+		"none":       newSSEReplTestUser(t, f.bucket, read...),
+		"retention":  newSSEReplTestUser(t, f.bucket, append(read, "s3:GetObjectRetention")...),
+		"legal hold": newSSEReplTestUser(t, f.bucket, append(read, "s3:GetObjectLegalHold")...),
+	}
+	for drive := range 4 {
+		object := fmt.Sprintf("object-%d", drive)
+		versionID := f.put(t, object, "data", nil)
+		f.update(t, object, versionID, map[string]string{
+			xhttp.AmzObjectLockMode: "COMPLIANCE", xhttp.AmzObjectLockRetainUntilDate: until, xhttp.AmzObjectLockLegalHold: "ON",
+		}, drive)
+		for user, cred := range users {
+			want := map[string]string{xhttp.AmzObjectLockMode: "", xhttp.AmzObjectLockRetainUntilDate: "", xhttp.AmzObjectLockLegalHold: ""}
+			switch user {
+			case "retention":
+				want[xhttp.AmzObjectLockMode], want[xhttp.AmzObjectLockRetainUntilDate] = "COMPLIANCE", until
+			case "legal hold":
+				want[xhttp.AmzObjectLockLegalHold] = "ON"
+			}
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				rec := mpReplicaDo(t, f.router, method, "http://127.0.0.1:9000/"+f.bucket+"/"+object+"?versionId="+versionID, nil, nil, cred)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s: HTTP %d %s", method, rec.Code, rec.Body)
+				}
+				for name, value := range want {
+					if got := staleHeader(rec, name); got != value {
+						t.Errorf("drive %d, permission %s: %s %s = %q, want %q", drive, user, method, name, got, value)
+					}
+				}
+			}
 		}
 	}
 }
