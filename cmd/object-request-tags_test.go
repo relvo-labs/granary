@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -626,6 +627,66 @@ func TestAPIRequestObjectTagReplication(t *testing.T) {
 					t.Errorf("replicated tags %q (%v), want %q", mi.UserDefined[xhttp.AmzObjectTagging], err, parsed)
 				}
 			})
+		}
+	}})
+}
+
+// An ordinary POST stores and evaluates only the tagging field of its form.
+func TestAPIRequestObjectTagPostSources(t *testing.T) {
+	const document = "<Tagging><TagSet><Tag><Key>class</Key><Value>%s</Value></Tag></TagSet></Tagging>"
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		for _, pol := range requestTagPolicies {
+			cred := requestTagIdentities(t, bucket, pol.statements)["user"]
+			for name, tc := range map[string]struct {
+				fields      map[string]string
+				header      string
+				query       string
+				tags, class string
+			}{
+				"none":         {},
+				"form-public":  {fields: map[string]string{"tagging": fmt.Sprintf(document, "public")}, tags: "class=public", class: "public"},
+				"form-secret":  {fields: map[string]string{"tagging": fmt.Sprintf(document, "secret")}, tags: "class=secret", class: "secret"},
+				"other-field":  {fields: map[string]string{"X-Amz-Tagging": "class=secret"}},
+				"header":       {header: "class=secret"},
+				"query":        {query: "x-amz-tagging=class%3Dsecret"},
+				"form-over":    {fields: map[string]string{"tagging": fmt.Sprintf(document, "secret"), "X-Amz-Tagging": "class=public"}, header: "class=public", tags: "class=secret", class: "secret"},
+				"other-public": {fields: map[string]string{"X-Amz-Tagging": "class=public"}, header: "class=public", query: "x-amz-tagging=class%3Dpublic"},
+			} {
+				t.Run(instance+"/"+pol.name+"/"+name, func(t *testing.T) {
+					prefix := pol.name + "-" + name
+					now := UTCNow()
+					var postPolicy map[string]any
+					if err := json.Unmarshal(buildGenericPolicy(now, cred.AccessKey, "us-east-1", bucket, prefix, false), &postPolicy); err != nil {
+						t.Fatal(err)
+					}
+					for field, value := range tc.fields {
+						postPolicy["conditions"] = append(postPolicy["conditions"].([]any), map[string]string{field: value})
+					}
+					signed, err := json.Marshal(postPolicy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("data"), cred.AccessKey, cred.SecretKey, "us-east-1", now, signed, tc.fields, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.header != "" {
+						req.Header.Set(xhttp.AmzObjectTagging, tc.header)
+					}
+					req.URL.RawQuery = tc.query
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					allowed := pol.allowed(tc.class)
+					if denied := rec.Code == http.StatusForbidden; denied == allowed || allowed && rec.Code >= http.StatusMultipleChoices {
+						t.Errorf("HTTP %d: %s, allowed = %t", rec.Code, rec.Body, allowed)
+					}
+					stored, written := requestTagStored(t, obj, bucket, prefix+"/upload.txt")
+					if written != allowed || stored != tc.tags && allowed {
+						t.Errorf("written = %t with tags %q, want %q", written, stored, tc.tags)
+					}
+				})
+			}
 		}
 	}})
 }
