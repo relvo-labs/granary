@@ -611,3 +611,34 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Deletes lock the nodes that uploads use
+
+Since [issue #263](https://github.com/relvo-labs/granary/issues/263), deletes and
+other changes of an object exclude uploads, healing and metadata updates of the
+same object in all deployments. They used to lock different nodes, or different
+lock tables on a single node, if there are
+
+- several pools, or
+- one pool with erasure sets on different nodes, such as 32 nodes with 16 drives
+  per set.
+
+There, a delete could remove a version whose retention or legal hold had just
+been stored. Other deployments are not affected and take the same locks as
+before.
+
+- The previous locks are still taken, so servers of both versions can run during
+  a rolling upgrade. The protection is complete once all servers are upgraded.
+- Deletes, copies, and with several pools also tag, retention, transition and
+  restore requests, take one more lock for every other group of nodes that stores
+  the object. That adds a network round trip each. A bulk delete takes one lock
+  for each group of nodes, one after the other if there are several pools.
+- With one pool, deletes now also wait for downloads and conditional uploads of
+  the object that are in progress, as they always did with a single erasure set.
+  A bulk delete processes the objects of each group of nodes separately, so some
+  can be deleted while others fail with a timeout.
+- With several pools, these requests fail with a timeout if more than half of the
+  nodes that store the object in any pool are down, even if it is in another pool.
+- With one pool whose erasure sets are on different nodes, copying to another
+  object locks the destination when it is stored, like an upload, and no longer
+  while the source is read.

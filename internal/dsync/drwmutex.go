@@ -605,6 +605,19 @@ func releaseAll(ctx context.Context, ds *Dsync, tolerance int, owner string, loc
 	return !checkFailedUnlocks(*locks, tolerance)
 }
 
+// WriteLocked returns for every locker, in the order of GetLockers, whether it
+// granted the write lock that dm holds.
+func (dm *DRWMutex) WriteLocked() []bool {
+	dm.m.Lock()
+	defer dm.m.Unlock()
+
+	granted := make([]bool, len(dm.writeLocks))
+	for i, uid := range dm.writeLocks {
+		granted[i] = isLocked(uid)
+	}
+	return granted
+}
+
 // Unlock unlocks the write lock.
 //
 // It is a run-time error if dm is not locked on entry to Unlock.

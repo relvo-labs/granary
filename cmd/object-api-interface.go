@@ -122,6 +122,14 @@ type ObjectOptions struct {
 
 	PrefixEnabledFn func(prefix string) bool // function which returns true if versioning is enabled on prefix
 
+	// CloseSourceFn closes the source of a CopyObject, whose reader may hold a
+	// lock. CopyObject may call it once the source has been read.
+	CloseSourceFn func()
+
+	// commitLock is taken by PutObject to store the object, instead of the
+	// lock of its erasure set. Only set to copy objects.
+	commitLock objectWriteLocker
+
 	// IndexCB will return any index created but the compression.
 	// Object must have been read at this point.
 	IndexCB func() []byte

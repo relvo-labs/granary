@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/crypto"
@@ -341,6 +344,192 @@ func TestDeleteKeepsProtectedUpload(t *testing.T) {
 	})
 }
 
+// openSource opens an object for reading, which holds a read lock on it until
+// it is closed. The object must be too large to be inlined.
+func (f *objectLockFixture) openSource(t *testing.T, object string) *GetObjectReader {
+	t.Helper()
+	gr, err := f.z.GetObjectNInfo(t.Context(), lockNodesTestBucket, object, nil, nil, ObjectOptions{Versioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { gr.Close() })
+	return gr
+}
+
+// awaitDenied returns a channel that is closed when a write lock on the object
+// is denied on the nodes of set.
+func (f *objectLockFixture) awaitDenied(set *erasureObjects, object string) <-chan struct{} {
+	denied := make(chan struct{})
+	var once sync.Once
+	lockers, _ := set.getLockers()
+	for _, locker := range lockers {
+		node := locker.(*lockTestNode)
+		node.mu.Lock()
+		node.denied = func(args dsync.LockArgs) {
+			if slices.Contains(args.Resources, pathJoin(lockNodesTestBucket, object)) {
+				once.Do(func() { close(denied) })
+			}
+		}
+		node.mu.Unlock()
+	}
+	return denied
+}
+
+const lockNodesLargeObject = 2 << 20 // not inlined
+
+// TestDeleteDuringCopyBetweenSets verifies that deleting the source and the
+// destination of a copy together doesn't deadlock with the copy.
+func TestDeleteDuringCopyBetweenSets(t *testing.T) {
+	copies := []struct {
+		name string
+		copy func(ctx context.Context, t *testing.T, f *objectLockFixture, src, dst, uploadID string, gr *GetObjectReader) error
+	}{
+		{"part", func(ctx context.Context, t *testing.T, f *objectLockFixture, src, dst, uploadID string, gr *GetObjectReader) error {
+			info := gr.ObjInfo
+			info.PutObjReader = mustGetPutObjReader(t, gr, info.Size, "", "")
+			_, err := f.z.CopyObjectPart(ctx, lockNodesTestBucket, src, lockNodesTestBucket, dst, uploadID, 1, 0, info.Size, info, ObjectOptions{}, ObjectOptions{})
+			return err
+		}},
+		{"object", func(ctx context.Context, t *testing.T, f *objectLockFixture, src, dst, _ string, gr *GetObjectReader) error {
+			info := gr.ObjInfo
+			info.PutObjReader = mustGetPutObjReader(t, gr, info.Size, "", "")
+			_, err := f.z.CopyObject(ctx, lockNodesTestBucket, src, lockNodesTestBucket, dst, info, ObjectOptions{Versioned: true},
+				ObjectOptions{Versioned: true, CloseSourceFn: func() { gr.Close() }})
+			return err
+		}},
+	}
+	for _, tt := range copies {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newObjectLockFixture(t, objectLockDeployments[0].nodes)
+			sets := f.z.serverPools[0].sets
+			for srcSet := range sets {
+				t.Run(fmt.Sprintf("from set %d", srcSet), func(t *testing.T) {
+					src, dst := f.objectIn("src", 0, srcSet), f.objectIn("dst", 0, 1-srcSet)
+					for i, object := range []string{src, dst} {
+						if err := f.put(t.Context(), t, sets[(srcSet+i)%2], object, "", strings.Repeat("x", lockNodesLargeObject), nil); err != nil {
+							t.Fatal(err)
+						}
+					}
+					upload, err := f.z.NewMultipartUpload(t.Context(), lockNodesTestBucket, dst, ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					gr := f.openSource(t, src)
+
+					waiting := f.awaitDenied(sets[srcSet], src)
+					deleted := make(chan []error, 1)
+					go func() {
+						_, errs := f.z.DeleteObjects(t.Context(), lockNodesTestBucket, []ObjectToDelete{
+							{ObjectV: ObjectV{ObjectName: src}}, {ObjectV: ObjectV{ObjectName: dst}},
+						}, ObjectOptions{Versioned: true})
+						deleted <- errs
+					}()
+					<-waiting // for the source, which is still being read
+
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					if err := tt.copy(ctx, t, f, src, dst, upload.UploadID, gr); err != nil {
+						t.Errorf("the copy failed while the delete waits for it: %v", err)
+					}
+					gr.Close()
+					for _, err := range <-deleted {
+						if err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestCopyInBothDirections verifies that copying an object to another one
+// doesn't deadlock with a copy in the other direction, or with deleting both.
+func TestCopyInBothDirections(t *testing.T) {
+	for _, sameSet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same set %t", sameSet), func(t *testing.T) {
+			f := newObjectLockFixture(t, objectLockDeployments[0].nodes)
+			bucket, router, err := initAPIHandlerTest(t.Context(), f.z, []string{"CopyObject"}, MakeBucketOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setObjectLayer(f.z)
+			setBatchExpireStorageClass(t, f.z.serverPools[0].setDriveCount, "")
+			names := [2]string{f.objectIn("a", 0, 0), f.objectIn("b", 0, 1)}
+			if sameSet {
+				names[0] = f.objectIn("a", 0, 1)
+			}
+			for _, name := range names {
+				if _, err := f.z.PutObject(t.Context(), bucket, name,
+					mustGetPutObjReader(t, strings.NewReader(strings.Repeat(name[:1], lockNodesLargeObject)), lockNodesLargeObject, "", ""), ObjectOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Both copies open their source before either continues.
+			var opened sync.WaitGroup
+			opened.Add(len(names))
+			setObjectLayer(&openBarrierLayer{ObjectLayer: f.z, opened: &opened})
+			codes := make(chan int, len(names))
+			for i, src := range names {
+				req, err := newTestSignedRequestV4(http.MethodPut, getPutObjectURL("", bucket, names[1-i]), 0, nil,
+					globalActiveCred.AccessKey, globalActiveCred.SecretKey, map[string]string{"X-Amz-Copy-Source": pathJoin(bucket, src)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					codes <- rec.Code
+				}()
+			}
+			opened.Wait()
+			deleted := make(chan []error, 1)
+			go func() {
+				_, errs := f.z.DeleteObjects(t.Context(), bucket, []ObjectToDelete{
+					{ObjectV: ObjectV{ObjectName: names[0]}}, {ObjectV: ObjectV{ObjectName: names[1]}},
+				}, ObjectOptions{})
+				deleted <- errs
+			}()
+			timeout := time.After(time.Minute)
+			for range names {
+				select {
+				case code := <-codes:
+					if code != http.StatusOK {
+						t.Errorf("copy returned HTTP status %d", code)
+					}
+				case <-timeout:
+					t.Fatal("deadlock")
+				}
+			}
+			select {
+			case errs := <-deleted:
+				if err := errors.Join(errs...); err != nil {
+					t.Error(err)
+				}
+			case <-timeout:
+				t.Fatal("deadlock")
+			}
+		})
+	}
+}
+
+// openBarrierLayer returns no reader before all expected ones are open.
+type openBarrierLayer struct {
+	ObjectLayer
+	opened *sync.WaitGroup
+}
+
+func (l *openBarrierLayer) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
+	gr, err := l.ObjectLayer.GetObjectNInfo(ctx, bucket, object, rs, h, opts)
+	if strings.HasPrefix(bucket, minioMetaBucket) {
+		return gr, err
+	}
+	l.opened.Done()
+	l.opened.Wait()
+	return gr, err
+}
+
 // lockNodesWrite is an operation that changes an existing version.
 type lockNodesWrite struct {
 	name      string
@@ -595,4 +784,265 @@ func (f *objectLockFixture) putMultipart(t *testing.T, set *erasureObjects, obje
 		[]CompletePart{{PartNumber: 1, ETag: part.ETag}}, ObjectOptions{Versioned: true}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestObjectWriteLockFailure verifies that no lock is left if one of them
+// can't be taken.
+func TestObjectWriteLockFailure(t *testing.T) {
+	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
+		last := f.z.serverPools[len(f.z.serverPools)-1]
+		set := last.sets[len(last.sets)-1]
+		objects := []string{f.objectIn("a", last.poolIndex, set.setIndex), f.objectIn("b", last.poolIndex, set.setIndex), f.objectIn("c", 0, 0)}
+		for _, cancelled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("canceled %t", cancelled), func(t *testing.T) {
+				upload := set.NewNSLock(lockNodesTestBucket, objects[1])
+				uploadCtx, err := upload.GetLock(t.Context(), globalOperationTimeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				timeout := newDynamicTimeout(500*time.Millisecond, 500*time.Millisecond)
+				if cancelled {
+					timeout = newDynamicTimeout(time.Minute, time.Minute)
+					time.AfterFunc(300*time.Millisecond, cancel)
+				}
+				lk := f.z.newObjectWriteLock(lockNodesTestBucket, objects...)
+				_, err = lk.GetLock(ctx, timeout)
+				if cancelled && !errors.Is(err, context.Canceled) || !cancelled && !errors.As(err, &OperationTimedOut{}) {
+					t.Errorf("unexpected error %v", err)
+				}
+				upload.Unlock(uploadCtx)
+				f.awaitUnlocked(t)
+
+				lkctx, err := lk.GetLock(t.Context(), globalOperationTimeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lk.Unlock(lkctx)
+				if lkctx.Context().Err() == nil && f.nodes != nil {
+					t.Error("the context is still valid after releasing the lock")
+				}
+				f.awaitUnlocked(t)
+			})
+		}
+	})
+}
+
+// TestObjectWriteLockSameNodes verifies that an object is locked once if all
+// sets use the same nodes.
+func TestObjectWriteLockSameNodes(t *testing.T) {
+	for _, nodes := range [][][][]int{
+		{{{0, 1, 2, 3}}},
+		{{{0, 1, 2, 3}, {3, 2, 1, 0}}},
+		{{{0, 1, 2, 3}}, {{1, 0, 3, 2}, {0, 1, 2, 3}}},
+	} {
+		t.Run(fmt.Sprint(nodes), func(t *testing.T) {
+			f := newObjectLockFixture(t, nodes)
+			var objects []ObjectToDelete
+			for i := range 20 {
+				objects = append(objects, ObjectToDelete{ObjectV: ObjectV{ObjectName: fmt.Sprint(i)}})
+			}
+			for name, del := range map[string]func(){
+				"delete": func() { f.z.DeleteObject(t.Context(), lockNodesTestBucket, "object", ObjectOptions{}) },
+				"bulk":   func() { f.z.DeleteObjects(t.Context(), lockNodesTestBucket, objects, ObjectOptions{}) },
+			} {
+				for _, node := range f.nodes {
+					node.locks.Store(0)
+				}
+				del()
+				for i, node := range f.nodes {
+					if got := node.locks.Load(); got != 1 {
+						t.Errorf("%s: %d write locks requested from node %d, want 1", name, got, i)
+					}
+				}
+			}
+		})
+	}
+	t.Run("single node", func(t *testing.T) {
+		f := newLocalLockFixture(t, 2)
+		if lk, ok := f.z.newObjectWriteLock(lockNodesTestBucket, f.objectIn("a", 0, 0), f.objectIn("b", 0, 1)).(*localLockInstance); !ok || len(lk.paths) != 2 {
+			t.Errorf("got %T, want the lock used so far", lk)
+		}
+		if parts := f.z.splitByLockNodes([]ObjectToDelete{{ObjectV: ObjectV{ObjectName: f.objectIn("a", 0, 0)}}, {ObjectV: ObjectV{ObjectName: f.objectIn("b", 0, 1)}}}); parts != nil {
+			t.Errorf("a bulk delete is split into %v", parts)
+		}
+	})
+}
+
+// TestObjectWriteLockSharedNodes verifies that sets may have some nodes in
+// common. A node doesn't grant a second lock on the same object.
+func TestObjectWriteLockSharedNodes(t *testing.T) {
+	for _, nodes := range [][][][]int{
+		{{{0, 1, 2, 3}, {2, 3, 4, 5}}},
+		{{{0, 1, 2, 3}, {1, 2, 3, 4}}},
+		{{{0, 1, 2, 3}, {0, 1}}},
+		{{{0, 1}}, {{0, 1, 2, 3}}},
+		{{{0, 1, 2, 3}}, {{4, 5, 6, 7}, {8, 9, 10, 11}}, {{6, 7, 8, 9}}},
+		{{{0, 1, 2, 3}}, {{2, 3, 4, 5}, {6, 7, 8, 9}}, {{0, 1, 4, 6}}},
+	} {
+		for _, down := range []bool{false, true} {
+			if down && len(nodes[0][0]) < 3 || down && len(nodes[len(nodes)-1][len(nodes[len(nodes)-1])-1]) < 3 {
+				continue // no quorum without the node
+			}
+			t.Run(fmt.Sprintf("%v down %t", nodes, down), func(t *testing.T) {
+				f := newObjectLockFixture(t, nodes)
+				if down {
+					f.nodes[3].down.Store(true)
+				}
+				var objects []string
+				for i := range 50 {
+					objects = append(objects, fmt.Sprintf("object-%d", i))
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				lk := f.z.newObjectWriteLock(lockNodesTestBucket, objects...)
+				lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, object := range objects {
+					for _, pool := range f.z.serverPools {
+						upload := pool.getHashedSet(object).NewNSLock(lockNodesTestBucket, object)
+						// Try once.
+						uploadCtx, err := upload.GetLock(t.Context(), newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: time.Minute, minimum: time.Minute, retryInterval: -1}))
+						if err == nil {
+							upload.Unlock(uploadCtx)
+							t.Errorf("%s can be uploaded to pool %d", object, pool.poolIndex)
+						}
+					}
+				}
+				if l, ok := lk.(*objectWriteLock); ok {
+					for i, held := range l.held {
+						di := held.RWLocker.(*distLockInstance)
+						lockers := l.lockersOf(i)
+						for n, granted := range di.rwMutex.WriteLocked() {
+							if !granted {
+								continue
+							}
+							if ok, err := lockers[n].Refresh(t.Context(), dsync.LockArgs{UID: di.opsID}); !ok || err != nil {
+								t.Errorf("node %d of group %d doesn't refresh the lock: %v", n, i, err)
+							}
+						}
+					}
+				}
+				lk.Unlock(lkctx)
+				f.awaitUnlocked(t)
+			})
+		}
+	}
+}
+
+// TestObjectWritesConcurrently runs all kinds of operations on a few objects.
+// Every one has to finish, and no lock may be left.
+func TestObjectWritesConcurrently(t *testing.T) {
+	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
+		useMemTier(t, newMemTier(&opRecorder{}))
+		size := lockNodesLargeObject
+		if !f.z.SinglePool() {
+			// With several pools, copies of large objects in both directions
+			// may already deadlock on the nodes of the first set.
+			size = 1 << 10
+		}
+		data := strings.Repeat("x", size)
+		type target struct {
+			set    *erasureObjects
+			object string
+		}
+		var targets []target
+		var forward []string
+		for poolIdx, pool := range f.z.serverPools {
+			for setIdx, set := range pool.sets {
+				for _, prefix := range []string{"a", "b"} {
+					object := f.objectIn(prefix, poolIdx, setIdx)
+					targets = append(targets, target{set, object})
+					forward = append(forward, object)
+				}
+			}
+		}
+		backward := slices.Clone(forward)
+		slices.Reverse(backward)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		put := func(tg target, opts ObjectOptions) error {
+			_, err := f.z.serverPools[tg.set.poolIndex].PutObject(ctx, lockNodesTestBucket, tg.object,
+				mustGetPutObjReader(t, strings.NewReader(data), int64(size), "", ""), opts)
+			return err
+		}
+		var ops []func(i int) error
+		for _, order := range [][]string{forward, backward} {
+			ops = append(ops, func(int) error {
+				var objects []ObjectToDelete
+				for _, object := range order {
+					objects = append(objects, ObjectToDelete{ObjectV: ObjectV{ObjectName: object}})
+				}
+				_, errs := f.z.DeleteObjects(ctx, lockNodesTestBucket, objects, ObjectOptions{})
+				return errors.Join(errs...)
+			})
+		}
+		cp := func(src, dst string) error {
+			gr, err := f.z.GetObjectNInfo(ctx, lockNodesTestBucket, src, nil, nil, ObjectOptions{})
+			if err != nil {
+				return err
+			}
+			defer gr.Close()
+			info := gr.ObjInfo
+			hr, err := hash.NewReader(ctx, gr, info.Size, "", "", info.Size)
+			if err != nil {
+				return err
+			}
+			info.PutObjReader = NewPutObjReader(hr)
+			_, err = f.z.CopyObject(ctx, lockNodesTestBucket, src, lockNodesTestBucket, dst, info, ObjectOptions{}, ObjectOptions{CloseSourceFn: func() { gr.Close() }})
+			return err
+		}
+		ops = append(
+			ops,
+			func(i int) error { return put(targets[i%len(targets)], ObjectOptions{}) },
+			func(i int) error { return put(targets[(i*3+1)%len(targets)], ObjectOptions{}) },
+			func(i int) error {
+				_, err := f.z.DeleteObject(ctx, lockNodesTestBucket, forward[i%len(forward)], ObjectOptions{})
+				return err
+			},
+			func(i int) error { return cp(forward[i%len(forward)], backward[i%len(forward)]) },
+			func(i int) error { return cp(backward[i%len(forward)], forward[i%len(forward)]) },
+			func(i int) error {
+				_, err := f.z.HealObject(ctx, lockNodesTestBucket, forward[i%len(forward)], "", madmin.HealOpts{})
+				return err
+			},
+			func(i int) error {
+				_, err := f.z.PutObjectTags(ctx, lockNodesTestBucket, forward[i%len(forward)], "a=b", ObjectOptions{})
+				return err
+			},
+			func(i int) error {
+				object := forward[i%len(forward)]
+				oi, err := f.z.GetObjectInfo(ctx, lockNodesTestBucket, object, ObjectOptions{})
+				if err != nil {
+					return err
+				}
+				if err = f.z.TransitionObject(ctx, lockNodesTestBucket, object, ObjectOptions{
+					MTime: oi.ModTime, Transition: TransitionOptions{Tier: tierExpiryTestTier, ETag: oi.ETag},
+				}); err != nil {
+					return err
+				}
+				return f.z.RestoreTransitionedObject(ctx, lockNodesTestBucket, object, ObjectOptions{
+					Transition: TransitionOptions{RestoreRequest: &RestoreObjectRequest{Days: 1}},
+				})
+			},
+		)
+		var wg sync.WaitGroup
+		for n, op := range ops {
+			wg.Go(func() {
+				for i := range 8 {
+					// Others may have deleted or replaced the object meanwhile.
+					if err := op(i); errors.As(err, &OperationTimedOut{}) || errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("operation %d: %v", n, err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		f.awaitUnlocked(t)
+	})
 }

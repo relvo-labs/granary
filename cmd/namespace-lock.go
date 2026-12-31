@@ -161,7 +161,10 @@ type distLockInstance struct {
 
 // Lock - block until write lock is taken or timeout has occurred.
 func (di *distLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
-	lockSource := getSource(2)
+	return di.getLock(ctx, timeout, getSource(2))
+}
+
+func (di *distLockInstance) getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (LockContext, error) {
 	start := UTCNow()
 
 	newCtx, cancel := context.WithCancel(ctx)
@@ -243,7 +246,10 @@ func (n *nsLockMap) NewNSLock(lockers func() ([]dsync.NetLocker, string), volume
 
 // Lock - block until write lock is taken or timeout has occurred.
 func (li *localLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout) (_ LockContext, timedOutErr error) {
-	lockSource := getSource(2)
+	return li.getLock(ctx, timeout, getSource(2))
+}
+
+func (li *localLockInstance) getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (_ LockContext, timedOutErr error) {
 	start := UTCNow()
 	const readLock = false
 	success := make([]int, len(li.paths))

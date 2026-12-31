@@ -1958,6 +1958,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 
 		copyObjectFn := objectAPI.CopyObject
+		dstOpts.CloseSourceFn = func() { gr.Close() }
 
 		// Copy source object to destination, if source and destination
 		// object is same then only metadata is updated.
