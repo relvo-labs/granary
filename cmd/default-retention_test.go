@@ -346,6 +346,43 @@ func TestAPIDefaultRetentionReplica(t *testing.T) {
 	}})
 }
 
+// Batch replication to a remote target sets the replication flag, but does not
+// mark what it writes as replicas. The target's default retention applies to
+// its uploads without a lock, and now also to those with a legal hold.
+func TestAPIDefaultRetentionBatchPush(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		setDefaultRetention(t, bucket, "COMPLIANCE")
+		cred := newSSEReplTestUser(t, bucket, "s3:PutObject", "s3:ReplicateObject", "s3:PutObjectLegalHold", "s3:PutObjectRetention")
+		date := replicaLockTime(time.Hour)
+		for _, operation := range []string{"put", "multipart"} {
+			for _, hold := range []string{"", "ON", "OFF"} {
+				for _, mode := range []string{"", "GOVERNANCE"} {
+					object := fmt.Sprintf("batch-%s-%s-%s", operation, mode, hold)
+					t.Run(instance+"/"+object, func(t *testing.T) {
+						metadata := map[string]string{}
+						if hold != "" {
+							metadata[lockHoldKey] = hold
+						}
+						if mode != "" {
+							metadata[lockModeKey], metadata[lockDateKey] = mode, date
+						}
+						opts, _, err := batchReplicationOpts(t.Context(), "", ObjectInfo{Bucket: bucket, Name: object, VersionID: mustGetUUID(), ModTime: UTCNow(), UserDefined: metadata})
+						if err != nil {
+							t.Fatal(err)
+						}
+						replicaLockOK(t, defaultRetentionWrite(t, router, operation, bucket, object, opts.Header(), cred))
+						if mode != "" {
+							defaultRetentionAssert(t, obj, bucket, object, mode, date, hold)
+						} else {
+							defaultRetentionAssert(t, obj, bucket, object, "COMPLIANCE", "", hold)
+						}
+					})
+				}
+			}
+		}
+	}})
+}
+
 // Without Object Lock, nothing is added, and asking for a lock fails as before.
 func TestAPIDefaultRetentionNoObjectLock(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {

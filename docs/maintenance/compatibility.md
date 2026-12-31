@@ -659,7 +659,8 @@ as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
   (`InvalidRequest`), so repeat them later.
 
 No additional permission is required. An explicit retention still takes
-precedence, and replicas only have the lock of their source. Buckets without a
+precedence, and bucket and site replication only keep the lock of the source.
+Buckets without a
 default retention behave as before. Batch replication that pulls from a remote
 source is not covered; see
 [issue #208](https://github.com/relvo-labs/granary/issues/208).
@@ -677,3 +678,6 @@ Consider this when upgrading:
   `X-Amz-Bypass-Governance-Retention: true` header also allows it.
 - Folder markers created by `POST` are now protected, too. See
   [above](#protected-folder-markers-are-kept).
+- Batch replication to a remote target does not mark its uploads as replicas. As
+  before, an object without a lock gets the default retention of the target
+  bucket. This now also applies to objects that only have a legal hold.
