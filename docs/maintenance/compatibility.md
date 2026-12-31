@@ -334,17 +334,27 @@ copies agree.
   protection, so the version is protected again as soon as it can be read.
   The same goes for a removal that returned an error. An update that
   returned an error may have set protection.
+- This includes copies that also missed a key rotation, although these aren't
+  used to read the version. Setting or removing protection updates it in them as
+  well, and leaves the rest to healing.
+- The null version can be replaced. Its copies count only if they are from the
+  same upload, which is known by the modification time or the data directory. If
+  a drive missed both a restore and a later key rotation of a null version, both
+  differ, and its copy is ignored. The same goes for a key rotation of a null
+  version in the old `xl.json` format.
 - Healing does not change the lock state of intact copies, and doesn't report
   that copies differ.
 - If copies have retentions in both modes, a change must be allowed by both, at
-  the same time of the NTP server, if configured. Responses show the retention
-  that ends last, or COMPLIANCE if both end at the same time.
+  the same time of the NTP server, if configured. So extending COMPLIANCE needs
+  a governance bypass while another copy has GOVERNANCE. Responses show the
+  retention that ends last, or COMPLIANCE if both end at the same time.
 - Updates that are not about the lock state, such as tags, replication status, a
-  restore request or key rotation, leave each copy its own.
+  restore request or key rotation, leave each copy its own. So does replicated
+  metadata, for a retention or legal hold that isn't newer than the stored one.
 - Whole copies can have only one state: when healing a lost, damaged or older
-  copy, storing the data of a restored version, or moving a version to another
-  pool. They get the legal hold if any copy has it, and the retention that ends
-  last, or COMPLIANCE as long as it is in force.
+  copy, storing the data of a restored version, moving a version to another pool,
+  or replicating it to another cluster. They get the legal hold if any copy has
+  it, and the retention that ends last, or COMPLIANCE as long as it is in force.
 - GET and HEAD in buckets with Object Lock wait for all available drives. For
   small objects they didn't before.
 - Tags of a version are read from the first matching copy, as before.

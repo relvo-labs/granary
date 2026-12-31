@@ -58,8 +58,8 @@ func (sys *BucketObjectLockSys) Get(bucketName string) (r objectlock.Retention, 
 // applyLockState. The first one is what the version is said to have, if any.
 func (o ObjectInfo) retentions() []objectlock.ObjectRetention {
 	rets := []objectlock.ObjectRetention{objectlock.GetObjectRetentionMeta(o.UserDefined)}
-	if o.compliance != nil {
-		rets = append(rets, objectlock.GetObjectRetentionMeta(o.compliance))
+	if o.otherRetention != nil {
+		rets = append(rets, objectlock.GetObjectRetentionMeta(o.otherRetention))
 	}
 	return rets
 }

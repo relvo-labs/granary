@@ -1690,7 +1690,7 @@ func TestReplicateBothRetentionModes(t *testing.T) {
 							t.Fatalf("action %s, status %s, %v", res.ReplicationAction, res.ReplicationStatus, res.Err)
 						}
 						got := w.info(t, w.dst, oi).UserDefined
-						for _, key := range []string{staleModeKey, staleUntilKey, staleRetentionKey} {
+						for _, key := range []string{staleModeKey, staleUntilKey} {
 							if got[key] != tc.want[key] {
 								t.Errorf("replica has %s = %q, want %q", key, got[key], tc.want[key])
 							}

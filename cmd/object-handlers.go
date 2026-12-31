@@ -1831,11 +1831,13 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			legalHoldTime: dstOpts.ReplicationSourceLegalholdTimestamp,
 		}
 		if sameVersion {
-			oi := ObjectInfo{Bucket: dstBucket, Name: dstObject, VersionID: dstOpts.VersionID}
+			oi := ObjectInfo{Bucket: dstBucket, Name: dstObject, VersionID: dstOpts.VersionID, otherRetention: srcInfo.otherRetention}
 			if err = lock.applyToStoredVersion(ctx, r, oi, storedLock, srcInfo.UserDefined); err != nil {
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}
+			srcInfo.setsRetention = !retentionKeys.equal(srcInfo.UserDefined, storedLock)
+			srcInfo.setsLegalHold = !legalHoldKeys.equal(srcInfo.UserDefined, storedLock)
 		} else {
 			lock.applyToNewVersion(srcInfo.UserDefined)
 		}
@@ -1845,6 +1847,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			delete(encMetadata, key)
 		}
 	} else {
+		srcInfo.setsRetention, srcInfo.setsLegalHold = retentionMode.Valid(), legalHold.Status.Valid()
 		if retentionMode.Valid() {
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())

@@ -135,6 +135,20 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 
 	filterOnlineDisksInplace(fi, metaArr, onlineDisks)
 
+	// Updates of an existing version leave the lock state of each copy alone,
+	// except for what the request sets.
+	var keep lockKeys
+	var outdated []StorageAPI
+	if !srcInfo.versionOnly {
+		if !srcInfo.setsRetention {
+			keep = append(keep, retentionKeys...)
+		}
+		if !srcInfo.setsLegalHold {
+			keep = append(keep, legalHoldKeys...)
+		}
+		outdated = outdatedCopies(fi, metaArr, storageDisks, onlineDisks)
+	}
+
 	versionID := srcInfo.VersionID
 	if srcInfo.versionOnly {
 		versionID = dstOpts.VersionID
@@ -176,14 +190,8 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 				// that xl.meta is written as expected.
 				metaArr[index].Data = nil
 			}
-			metadata := srcInfo.UserDefined
-			if !srcInfo.versionOnly && !dstOpts.ReplicationRequest {
-				// Only replication sets the lock state of an existing version
-				// here, others don't change it.
-				metadata = cloneMSS(metadata)
-				retentionKeys.replace(metadata, metaArr[index].Metadata)
-				legalHoldKeys.replace(metadata, metaArr[index].Metadata)
-			}
+			metadata := cloneMSS(srcInfo.UserDefined)
+			keep.replace(metadata, metaArr[index].Metadata)
 			metaArr[index].Metadata = metadata
 			// Preserve existing values
 			if inlineData {
@@ -201,6 +209,11 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	// Write unique `xl.meta` for each disk.
 	if _, err = writeUniqueFileInfo(ctx, onlineDisks, "", srcBucket, srcObject, metaArr, writeQuorum); err != nil {
 		return oi, toObjectErr(err, srcBucket, srcObject)
+	}
+	if srcInfo.setsRetention || srcInfo.setsLegalHold {
+		lock := cloneMSS(srcInfo.UserDefined)
+		keep.replace(lock, nil)
+		er.updateOutdatedLockState(ctx, srcBucket, srcObject, versionID, lock, outdated)
 	}
 
 	return fi.ToObjectInfo(srcBucket, srcObject, srcOpts.Versioned || srcOpts.VersionSuspended), nil
@@ -2236,6 +2249,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 			return ObjectInfo{}, err
 		}
 	}
+	outdated := outdatedCopies(fi, metaArr, disks, onlineDisks)
 	previous := fi.Metadata
 	fi.Metadata = cloneMSS(previous)
 	maps.Copy(fi.Metadata, objInfo.UserDefined)
@@ -2247,6 +2261,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 	if err = er.updateObjectMeta(ctx, bucket, object, update, onlineDisks); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
+	er.updateOutdatedLockState(ctx, bucket, object, fi.VersionID, update.Metadata, outdated)
 
 	return fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended), nil
 }
@@ -2347,6 +2362,14 @@ func (er erasureObjects) updateObjectMetaWithOpts(ctx context.Context, bucket, o
 // updateObjectMeta will update the metadata of a file.
 func (er erasureObjects) updateObjectMeta(ctx context.Context, bucket, object string, fi FileInfo, onlineDisks []StorageAPI) error {
 	return er.updateObjectMetaWithOpts(ctx, bucket, object, fi, onlineDisks, UpdateMetadataOpts{})
+}
+
+// updateOutdatedLockState writes the retention and legal hold in metadata, if
+// any, to outdated copies of a version after it was updated on enough others.
+// It leaves everything else to healing. Failing is like missing the update.
+func (er erasureObjects) updateOutdatedLockState(ctx context.Context, bucket, object, versionID string, metadata map[string]string, disks []StorageAPI) {
+	fi := FileInfo{VersionID: versionID, Metadata: storedObjectLockMetadata(metadata)}
+	_ = er.updateObjectMeta(ctx, bucket, object, fi, disks)
 }
 
 // DeleteObjectTags - delete object tags from an existing object
@@ -2532,7 +2555,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	// Always name the null version. Without a version ID, the restored copy
 	// becomes a new version if the bucket is versioned.
 	oi = actualfi.ToObjectInfo(bucket, object, true)
-	oi.UserDefined = strictestMetadata(oi.UserDefined, oi.compliance)
+	oi.UserDefined = strictestMetadata(oi.UserDefined, oi.otherRetention)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
 	if canRestoreWithPutObject(oi.Parts) {
 		part := oi.Parts[0]
