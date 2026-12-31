@@ -217,6 +217,13 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 			MTime:              srcObjInfo.ModTime,
 			DeleteMarker:       srcObjInfo.DeleteMarker,
 			ReplicationRequest: true,
+			// The delete marker must not replace a protected version (#195). There is no
+			// request that could ask to bypass governance. The error only says that the
+			// version is a delete marker, or waits for its deletion to be replicated.
+			EvalRetentionAllPools: true,
+			EvalRetentionBypassFn: func(oi ObjectInfo, _ error) error {
+				return enforceRetentionBypassForDelete(ctx, &http.Request{}, tgtBucket, ObjectToDelete{}, oi, nil)
+			},
 		})
 		return err
 	}

@@ -122,7 +122,7 @@ func newReplicaWorker(t *testing.T, obj ObjectLayer, bucket string, router http.
 	if err != nil {
 		t.Fatal(err)
 	}
-	cred := newSSEReplTestUser(t, w.dst, append([]string{"s3:GetObjectTagging", "s3:GetObjectVersionTagging", "s3:GetObjectRetention", "s3:GetObjectLegalHold"}, replicaLockActions...)...)
+	cred := newSSEReplTestUser(t, w.dst, append([]string{"s3:DeleteObject", "s3:ReplicateDelete", "s3:GetObjectTagging", "s3:GetObjectVersionTagging", "s3:GetObjectRetention", "s3:GetObjectLegalHold"}, replicaLockActions...)...)
 	w.client, err = minio.New(endpoint.Host, &minio.Options{
 		Creds: credentials.NewStaticV4(cred.AccessKey, cred.SecretKey, ""), Secure: true,
 		Transport: server.Client().Transport, Region: globalMinioDefaultRegion,

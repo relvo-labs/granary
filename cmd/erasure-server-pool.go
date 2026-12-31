@@ -1227,6 +1227,26 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
 
+	if opts.EvalRetentionAllPools {
+		// This must come first: reading the object below can remove dangling versions.
+		if rcfg, err := globalBucketObjectLockSys.Get(bucket); err != nil || rcfg.LockEnabled {
+			foundIn, err := z.evalRetentionForDelete(ctx, bucket, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: opts.VersionID}}, opts)
+			if err != nil {
+				return ObjectInfo{}, err
+			}
+			opts.EvalRetentionBypassFn = nil // done for all copies
+			if opts.VersionID != "" {
+				for _, poolIdx := range foundIn {
+					// If the version is dangling, this removes what is left of it. It would
+					// not be found below, and stay there although it is reported as deleted.
+					z.serverPools[poolIdx].GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true})
+				}
+			}
+			// The reads below include other versions, which were not checked.
+			opts.KeepDangling = true
+		}
+	}
+
 	gopts := opts
 	gopts.NoLock = true
 
@@ -1397,6 +1417,24 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	return dobjects, derrs
 }
 
+// evalRetentionForDelete calls opts.EvalRetentionBypassFn for the version that
+// deleting object would remove, in all pools, and returns the pools that have
+// something to delete. The version must not be deleted in any pool if there is an
+// error. The object must be locked by the caller, and its name be encoded.
+func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (foundIn []int, err error) {
+	for poolIdx, pool := range z.serverPools {
+		found, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+		// A protected version stays that way, whatever other pools have.
+		if perr != nil && (err == nil || errors.As(perr, &ObjectLocked{})) {
+			err = perr
+		}
+		if found {
+			foundIn = append(foundIn, poolIdx)
+		}
+	}
+	return foundIn, err
+}
+
 // deleteEvaluatedObjects deletes the objects without an error in derrs for which
 // opts.EvalRetentionBypassFn returns no error in any pool, and sets the results
 // in dobjects and derrs. The objects must be locked by the caller. Object names
@@ -1411,17 +1449,7 @@ func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket 
 			continue
 		}
 		var foundIn []int
-		for poolIdx, pool := range z.serverPools {
-			found, err := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
-			// A protected version stays that way, whatever other pools have.
-			if err != nil && (derrs[i] == nil || errors.As(err, &ObjectLocked{})) {
-				derrs[i] = err
-			}
-			if found {
-				foundIn = append(foundIn, poolIdx)
-			}
-		}
-		if derrs[i] != nil {
+		if foundIn, derrs[i] = z.evalRetentionForDelete(ctx, bucket, object, opts); derrs[i] != nil {
 			continue
 		}
 		for _, poolIdx := range foundIn {

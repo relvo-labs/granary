@@ -3031,7 +3031,14 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			return
 		}
 	}
-	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
+	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	authOpts := opts
+	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok || replica {
+		// Replication must not remove anything before Object Lock is checked (#195).
+		lcfg, lerr := globalBucketObjectLockSys.Get(bucket)
+		authOpts.KeepDangling = lerr != nil || lcfg.LockEnabled
+	}
+	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, authOpts)
 	// Keep the authenticated headers available for retention-bypass checks.
 	authReq := r.Clone(r.Context())
 	if err == nil {
@@ -3044,7 +3051,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
 	if replica {
 		if s3Error := authorizeRequest(ctx, authReq, policy.ReplicateDeleteAction); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -3105,14 +3111,21 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	vID := opts.VersionID
 	if replica {
 		opts.SetReplicaStatus(replication.Replica)
-		if opts.VersionPurgeStatus().Empty() {
-			// opts.VersionID holds delete marker version ID to replicate and not yet present on disk
-			vID = ""
-		}
 	}
+	// What a replicated delete says about itself does not matter: a delete marker may be
+	// sent for a version ID that does not exist yet, but not for that of a protected
+	// version (#195).
+	opts.EvalRetentionAllPools = replica || opts.ReplicationRequest
 	opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) (err error) {
 		err = nil
-		if vID != "" {
+		check := vID != ""
+		if opts.EvalRetentionAllPools && (gerr == nil || isErrMethodNotAllowed(gerr)) {
+			// The version was read. The error only says that it is a delete marker, which
+			// has no lock, or that its deletion waits to be replicated. In that case it
+			// looks like a delete marker too, but still has its content and its lock.
+			check, gerr = true, nil
+		}
+		if check {
 			authReq := r.Clone(r.Context())
 			setExistingObjectTags(authReq, goi.UserTags)
 			err := enforceRetentionBypassForDelete(ctx, authReq, bucket, ObjectToDelete{
@@ -3130,8 +3143,16 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	deleteObject := objectAPI.DeleteObject
 
+	deleteOpts := opts
+	if opts.VersionID != "" && !opts.DeleteMarker {
+		// A replication request only goes to the pool with the latest version. That is
+		// needed to choose a pool for a delete marker, but the version to delete can be in
+		// another pool. It would be kept there, protected or not, and reported as deleted.
+		deleteOpts.ReplicationRequest = false
+	}
+
 	// http://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectDELETE.html
-	objInfo, err := deleteObject(ctx, bucket, object, opts)
+	objInfo, err := deleteObject(ctx, bucket, object, deleteOpts)
 	if err != nil {
 		if _, ok := err.(BucketNotFound); ok {
 			// When bucket doesn't exist specially handle it.

@@ -249,6 +249,65 @@ time. Such versions are read as they are and corrected by the next
 synchronization. This change adds no configuration or storage-format
 migration.
 
+### Replicated deletes
+
+Since issue #195, a replicated delete no longer removes or replaces a
+destination version that is still protected by COMPLIANCE, GOVERNANCE or a legal
+hold. Earlier releases skipped the check for every delete marked `REPLICA`. The
+check looks at the stored version while the object is locked, not at what the
+request says about it. It reads the copies on all drives of all server pools
+before anything is deleted: if one copy is protected, or the state of the version
+cannot be determined, all copies are kept. Other versions of the object are kept
+too, even if too few drives have them. It covers the null version, directory
+objects, versions whose own deletion still waits to be replicated, and delete
+markers that a batch job pulls from a remote bucket. Buckets without Object Lock
+skip this check.
+
+A GOVERNANCE version that was deleted on the source with a bypass is rejected as
+well, because replication does not send the bypass. A request that sends
+`X-Amz-Bypass-Governance-Retention: true` itself still needs
+`s3:BypassGovernanceRetention`.
+
+Replicating new delete markers, and deleting delete markers and missing,
+unprotected or expired versions, works as before. So do deletes that are not
+replicated. With several server pools, a replicated delete of a version now looks
+for it in the other pools too, not only in that of the latest version. Earlier
+releases reported success and kept the version there. This also applies to buckets
+without Object Lock and can read more metadata there.
+
+What to expect on the source after a rejection:
+
+- The destination returns the WORM error (`400`). The source keeps the version
+  with its content. It is no longer readable, and a `HEAD` request for the
+  version returns `405` with `X-Minio-Replication-Delete-Status: FAILED`. The
+  server log and the `s3:Replication:OperationFailedReplication` event report
+  the failure too.
+- There is no immediate retry. The deletion is sent once more each time the
+  scanner visits the version, and when a client lists the object or requests that
+  version. It succeeds once the destination version is not
+  protected anymore, and then removes the source version as well.
+
+To resolve a failure, decide which side is right. If the version should be
+deleted, wait until its retention expires, turn off its legal hold on the
+destination, or delete a GOVERNANCE version there with a bypass; the next attempt
+then completes. There is no way to undo the deletion on the source: to keep the
+object, copy the version from the destination to a new one.
+
+Known limitations:
+
+- The destination also keeps a protected version when a batch replication job
+  sends the delete, but the job can still end as complete. Check the versions
+  that must be deleted at the destination separately. See
+  [issue #268](https://github.com/relvo-labs/granary/issues/268).
+- With Object Lock, a replicated delete can fail with `503` for an unprotected
+  version that some drives miss, if the others are too few to read it. Earlier
+  releases removed what was left of it. The delete succeeds once the version has
+  been healed or cleaned up.
+
+The destination decides, so upgrade it first. While its servers run different
+releases, those that are not upgraded yet still delete protected versions. The
+release of the source does not matter. No configuration or storage format changes.
+
 ## Root access off requires strong root credentials
 
 Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
