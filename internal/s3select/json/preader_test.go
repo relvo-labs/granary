@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/relvo-labs/granary/internal/s3select/sql"
 )
@@ -103,4 +104,35 @@ func BenchmarkPReader(b *testing.B) {
 			}
 		})
 	}
+}
+
+type panicInput struct{}
+
+func (panicInput) Read([]byte) (int, error) { panic("synthetic read failure") }
+
+func TestJSONReaderPanic(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		open func(io.ReadCloser, *ReaderArgs) recordReadCloser
+		want string
+	}{
+		{"lines", func(r io.ReadCloser, args *ReaderArgs) recordReadCloser { return NewPReader(r, args) }, "panic while splitting JSON input"},
+		{"document", func(r io.ReadCloser, args *ReaderArgs) recordReadCloser { return NewReader(r, args) }, "JSONParsingError"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := tt.open(io.NopCloser(panicInput{}), &ReaderArgs{})
+				defer r.Close()
+				_, err := r.Read(nil)
+				if err == nil || (err.Error() != tt.want && errorCode(err) != tt.want) {
+					t.Fatalf("Read() = %v, want %s", err, tt.want)
+				}
+			})
+		})
+	}
+}
+
+type recordReadCloser interface {
+	Read(sql.Record) (sql.Record, error)
+	Close() error
 }

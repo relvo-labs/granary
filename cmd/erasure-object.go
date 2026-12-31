@@ -2486,6 +2486,7 @@ func (er erasureObjects) RestoreTransitionedObject(ctx context.Context, bucket, 
 func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, object string, objInfo ObjectInfo, opts ObjectOptions) error {
 	oi := objInfo.Clone()
 	oi.metadataOnly = true // Perform only metadata updates.
+	oi.UserDefined = restoreMetadata(objInfo)
 
 	// allow retry in the case of failure to restore
 	delete(oi.UserDefined, xhttp.AmzRestore)
@@ -2494,11 +2495,20 @@ func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, obje
 		VersionID: oi.VersionID,
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
+		MTime:     oi.ModTime,
 	}); err != nil {
 		storageLogIf(ctx, fmt.Errorf("Unable to update transition restore metadata for %s/%s(%s): %s", bucket, object, oi.VersionID, err))
 		return err
 	}
 	return nil
+}
+
+// canRestoreWithPutObject returns true if PutObject stores the given parts
+// without changes: it always writes one part with number 1 and no ETag, and
+// uses the actual size to decide on inlining the content.
+func canRestoreWithPutObject(parts []ObjectPartInfo) bool {
+	return len(parts) == 1 && parts[0].Number == 1 && parts[0].ETag == "" &&
+		(parts[0].ActualSize > 0 || parts[0].Size == 0)
 }
 
 // restoreTransitionedObject for multipart object chunks the file stream from remote tier into the same number of parts
@@ -2515,23 +2525,28 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	// get the file info on disk for transitioned object
 	actualfi, _, _, err := er.getObjectFileInfo(ctx, bucket, object, opts, false)
 	if err != nil {
-		return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
+		// There is no version whose restore status could be updated.
+		return toObjectErr(err, bucket, object)
 	}
 
-	oi = actualfi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+	// Always name the null version. Without a version ID, the restored copy
+	// becomes a new version if the bucket is versioned.
+	oi = actualfi.ToObjectInfo(bucket, object, true)
 	oi.UserDefined = strictestMetadata(oi.UserDefined, oi.compliance)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
-	if len(oi.Parts) == 1 {
+	if canRestoreWithPutObject(oi.Parts) {
+		part := oi.Parts[0]
 		var rs *HTTPRangeSpec
 		gr, err := getTransitionedObjectReader(ctx, bucket, object, rs, http.Header{}, oi, opts)
 		if err != nil {
 			return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
 		}
 		defer gr.Close()
-		hashReader, err := hash.NewReader(ctx, gr, gr.ObjInfo.Size, "", "", gr.ObjInfo.Size)
+		hashReader, err := hash.NewReader(ctx, gr, gr.ObjInfo.Size, "", "", part.ActualSize)
 		if err != nil {
 			return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
 		}
+		ropts.IndexCB = func() []byte { return part.Index }
 		pReader := NewPutObjReader(hashReader)
 		_, err = er.PutObject(ctx, bucket, object, pReader, ropts)
 		return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
@@ -2553,7 +2568,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 
 	// rehydrate the parts back on disk as per the original xl.meta prior to transition
 	for _, partInfo := range oi.Parts {
-		hr, err := hash.NewReader(ctx, io.LimitReader(gr, partInfo.Size), partInfo.Size, "", "", partInfo.Size)
+		hr, err := hash.NewReader(ctx, io.LimitReader(gr, partInfo.Size), partInfo.Size, "", "", partInfo.ActualSize)
 		if err != nil {
 			return setRestoreHeaderFn(oi, err)
 		}
@@ -2569,9 +2584,9 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 			ETag:       pInfo.ETag,
 		})
 	}
-	_, err = er.CompleteMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
+	_, err = er.completeMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
 		MTime: oi.ModTime,
-	})
+	}, oi.Parts)
 	return setRestoreHeaderFn(oi, err)
 }
 

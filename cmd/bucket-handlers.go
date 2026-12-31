@@ -1165,6 +1165,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	logger.GetReqInfo(ctx).Owner = globalActiveCred.AccessKey == cred.AccessKey
 	r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if _, err := validatedStorageClass(r.Header, r.URL.Query(), formValues); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
 	// Bound decoded entries across all list parts, including repeated names.
@@ -1179,8 +1185,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				writeErrorResponse(ctx, w, apiErr, r.URL)
 				return
 			}
-			var entry minio.PutObjectFanOutEntry
-			if err := dec.Decode(&entry); err != nil {
+			entry, err := decodeStorageClassFanOutEntry(dec)
+			if errors.Is(err, errInvalidStorageClass) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+				return
+			}
+			if err != nil {
 				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
 				writeErrorResponse(ctx, w, apiErr, r.URL)
@@ -1249,6 +1259,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// s3:ReplicateObject, as for PutObject (CVE-2026-55800, #138).
 		actions = append(actions, policy.ReplicateObjectAction)
 	}
+	postGovernanceBypass := ErrAccessDenied
 	for i, target := range authTargets {
 		authReq := r.Clone(r.Context())
 		var entryMetadata map[string]string
@@ -1325,6 +1336,14 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 			return
+		}
+		if len(fanOutEntries) == 0 && objectlock.IsObjectLockGovernanceBypassSet(r.Header) {
+			// Use the authenticated POST principal and the same effective
+			// destination conditions as PutObject authorization above.
+			args.Action = policy.BypassGovernanceRetentionAction
+			if globalIAMSys.IsAllowed(args) {
+				postGovernanceBypass = ErrNone
+			}
 		}
 		if len(fanOutEntries) > 0 {
 			retPerms, holdPerms := ErrNone, ErrNone
@@ -1445,6 +1464,24 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if err != nil {
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
+	}
+	if len(fanOutEntries) == 0 {
+		// Ordinary POST is a content write to opts.VersionID. Outer lock
+		// metadata headers are not stored by POST; only its bypass header
+		// participates in checking the existing destination version.
+		lockReq := r.Clone(r.Context())
+		lockReq.Header = make(http.Header)
+		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
+			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
+		}
+		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+			opts:             &opts,
+			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
+		}); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 	opts.WantChecksum = checksum
 

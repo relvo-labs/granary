@@ -167,6 +167,7 @@ func TestAPIPolicyConditionStorageClassSources(t *testing.T) {
 			header           http.Header
 			pax              string // PutObjectExtract entry storage class (PAX record)
 			effective        string // storage class the handler applies ("" = not set)
+			multiple         bool   // several values: 400 whatever the policy says (#147)
 		}
 		variants := []variant{
 			// PutObject: legitimate inputs, then query aliases extractMetadataFromReq stores.
@@ -175,7 +176,7 @@ func TestAPIPolicyConditionStorageClassSources(t *testing.T) {
 			{name: "unset", api: "put"},
 			{name: "query-canonical", api: "put", query: "X-Amz-Storage-Class=" + rrs, effective: rrs},
 			{name: "query-lower", api: "put", query: "x-amz-storage-class=" + rrs, effective: rrs},
-			{name: "header-over-query", api: "put", query: "X-Amz-Storage-Class=" + rrs, header: http.Header{"X-Amz-Storage-Class": {"STANDARD"}}, effective: "STANDARD"},
+			{name: "header-over-query", api: "put", query: "X-Amz-Storage-Class=" + rrs, header: http.Header{"X-Amz-Storage-Class": {"STANDARD"}}, multiple: true},
 			// NewMultipartUpload uses the same metadata extraction.
 			{name: "header-rrs", api: "multipart", header: http.Header{"X-Amz-Storage-Class": {rrs}}, effective: rrs},
 			{name: "unset", api: "multipart"},
@@ -187,12 +188,12 @@ func TestAPIPolicyConditionStorageClassSources(t *testing.T) {
 			{name: "query-lower", api: "copy", query: "x-amz-storage-class=" + rrs, effective: rrs},
 			{name: "query-canonical-copy-directive", api: "copy", query: "X-Amz-Storage-Class=" + rrs},
 			{name: "query-canonical-replace-directive", api: "copy", query: "X-Amz-Storage-Class=" + rrs, header: http.Header{xhttp.AmzMetadataDirective: {"REPLACE"}}, effective: rrs},
-			{name: "header-duplicate", api: "copy", header: http.Header{"X-Amz-Storage-Class": {rrs, "STANDARD"}}, effective: rrs},
-			// PutObjectExtract: first header value; PAX metadata per entry; no query.
+			{name: "header-duplicate", api: "copy", header: http.Header{"X-Amz-Storage-Class": {rrs, "STANDARD"}}, multiple: true},
+			// PutObjectExtract: header value; PAX metadata per entry; no query.
 			{name: "header-rrs", api: "extract", header: http.Header{"X-Amz-Storage-Class": {rrs}}, effective: rrs},
 			{name: "unset", api: "extract"},
 			{name: "query-lower-ignored", api: "extract", query: "x-amz-storage-class=" + rrs},
-			{name: "header-duplicate", api: "extract", header: http.Header{"X-Amz-Storage-Class": {"STANDARD", rrs}}, effective: "STANDARD"},
+			{name: "header-duplicate", api: "extract", header: http.Header{"X-Amz-Storage-Class": {"STANDARD", rrs}}, multiple: true},
 			{name: "pax-rrs", api: "extract", pax: rrs, effective: rrs},
 		}
 
@@ -230,6 +231,13 @@ func TestAPIPolicyConditionStorageClassSources(t *testing.T) {
 							target += separator + v.query
 						}
 						rec := existingTagsTestRequest(t, router, method, target, body, header, identity.cred)
+						if v.multiple {
+							assertStorageClassResponse(t, rec, http.StatusBadRequest)
+							if _, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+								t.Errorf("rejected request wrote %s: %v", object, err)
+							}
+							return
+						}
 						allowed := pol.allowed(v.effective)
 						if v.api == "extract" {
 							// The archive request itself is authorized first with the
@@ -360,23 +368,24 @@ func TestPostPolicyStorageClassCondition(t *testing.T) {
 				fanOut     bool
 				fanOutMeta map[string]string // fan-out entry metadata
 				effective  string
+				multiple   bool // several values: 400 whatever the policy says (#147)
 			}{
 				{name: "form-rrs", form: rrs, effective: rrs},
 				{name: "form-standard", form: "STANDARD", effective: "STANDARD"},
 				{name: "unset"},
 				{name: "header-only", header: rrs},
 				{name: "query-only", query: "x-amz-storage-class=" + rrs},
-				{name: "header-standard-form-rrs", header: "STANDARD", form: rrs, effective: rrs},
-				{name: "header-rrs-form-standard", header: rrs, form: "STANDARD", effective: "STANDARD"},
+				{name: "header-standard-form-rrs", header: "STANDARD", form: rrs, multiple: true},
+				{name: "header-rrs-form-standard", header: rrs, form: "STANDARD", multiple: true},
 				{name: "fanout-entry-rrs", fanOut: true, fanOutMeta: map[string]string{xhttp.AmzStorageClass: rrs}, effective: rrs},
 				{name: "fanout-entry-standard", fanOut: true, fanOutMeta: map[string]string{xhttp.AmzStorageClass: "STANDARD"}, effective: "STANDARD"},
 				// fanOutEntryMetadata stores any case of the key under the
 				// metadata key x-amz-storage-class, so these are written too.
 				{name: "fanout-entry-canonical-key-rrs", fanOut: true, fanOutMeta: map[string]string{"X-Amz-Storage-Class": rrs}, effective: rrs},
 				{name: "fanout-entry-upper-key-rrs", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": rrs}, effective: rrs},
-				{name: "fanout-entry-case-variants", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": "STANDARD", "X-Amz-Storage-Class": rrs}, effective: rrs},
-				{name: "fanout-entry-case-variants-reversed", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": rrs, "X-Amz-Storage-Class": "STANDARD"}, effective: "STANDARD"},
-				{name: "fanout-entry-case-variants-lower", fanOut: true, fanOutMeta: map[string]string{"X-Amz-Storage-Class": "STANDARD", "x-amz-storage-class": rrs}, effective: rrs},
+				{name: "fanout-entry-case-variants", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": "STANDARD", "X-Amz-Storage-Class": rrs}, multiple: true},
+				{name: "fanout-entry-case-variants-reversed", fanOut: true, fanOutMeta: map[string]string{"X-AMZ-STORAGE-CLASS": rrs, "X-Amz-Storage-Class": "STANDARD"}, multiple: true},
+				{name: "fanout-entry-case-variants-lower", fanOut: true, fanOutMeta: map[string]string{"X-Amz-Storage-Class": "STANDARD", "x-amz-storage-class": rrs}, multiple: true},
 				{name: "fanout-entry-unset-header-rrs", fanOut: true, header: rrs},
 				{name: "fanout-form-ignored", fanOut: true, form: rrs},
 			} {
@@ -406,6 +415,13 @@ func TestPostPolicyStorageClassCondition(t *testing.T) {
 					req.URL.RawQuery = tc.query
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
+					if tc.multiple {
+						assertStorageClassResponse(t, rec, http.StatusBadRequest)
+						if _, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+							t.Errorf("rejected request wrote %s: %v", object, err)
+						}
+						return
+					}
 					allowed := pol.allowed(tc.effective)
 					if got := rec.Code == http.StatusNoContent || rec.Code == http.StatusOK; got != allowed || (!allowed && rec.Code != http.StatusForbidden) {
 						t.Fatalf("HTTP %d %q, want allowed=%t (effective storage class %q)", rec.Code, rec.Body.String(), allowed, tc.effective)

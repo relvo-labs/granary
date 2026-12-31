@@ -148,6 +148,107 @@ Also:
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
 
+## Replication into Object Lock protected versions
+
+Since issue #178, `s3:ReplicateObject` and `X-Amz-Replication-Status: REPLICA`
+do not permit replacing the content of an existing version protected by active
+COMPLIANCE retention or legal hold. Active GOVERNANCE retention requires both
+`X-Amz-Bypass-Governance-Retention: true` and
+`s3:BypassGovernanceRetention`; replication sends no bypass. The GOVERNANCE
+check covers every request that writes to an existing version, not only those
+marked `REPLICA`: replication requests without that status, such as batch
+replication, and multipart completion are checked too. The check uses the
+version actually written, including the null version of a directory object
+(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
+
+Only metadata-only CopyObject replication within the same bucket, object and
+version may synchronize tags, retention, legal hold and other metadata.
+Copies that rewrite data (including storage class or checksum changes) are
+content writes and are subject to the lock. Missing destination versions and
+unprotected versions continue to accept replica content.
+
+Synchronizing the metadata of a destination version that a lifecycle rule has
+moved to a remote tier leaves its content in that tier. If the version was
+restored, the temporary copy and its expiry date are kept as well. The requested
+storage class, from the header or the query, is compared with the class stored
+for the version. A tier name, which a restore stores in its place, counts as the
+default class. Asking for another class is a content write.
+
+Restoring a version from a remote tier no longer changes what identifies it: the
+ETag, size, parts, `Expires` and modification time stay the same, also after the
+restored copy expired. Earlier releases changed the ETag of encrypted and
+compressed versions, and the reported size of some multipart ones, so that
+replication sent their content again. They also lost `Expires`, could fail to
+restore compressed multipart versions, and restored a null version as a new
+version if the bucket was versioned. A restore still removes the tags of the
+version.
+
+Metadata replication treats the lock of the destination version as follows
+(issues #178 and #194):
+
+- A lock that the request does not mention, or that has no newer source
+  timestamp, is kept. Earlier releases dropped the retention when the same
+  version was synchronized again.
+- A retention with a newer source timestamp follows the rules of
+  PutObjectRetention. Extending it is replicated. Shortening or removing
+  COMPLIANCE, or changing its mode, is rejected. Shortening, removing or
+  changing the mode of GOVERNANCE (including to COMPLIANCE) needs a bypass,
+  which replication does not send. After such a change on the source, the
+  replication of that version fails until the destination is changed by hand.
+- A legal hold follows the newer explicit `ON` or `OFF`, and still requires
+  `s3:PutObjectLegalHold`.
+
+When upgrading:
+
+- **Compare the retention of replicated versions on both sides.** A replica
+  that already lost its retention does not get it back by itself; set the
+  retention again, on the source with a new timestamp or on the destination.
+- **Check encrypted and compressed versions that an earlier release restored from
+  a tier, on either side.** They keep the changed ETag, also after the restored
+  copy expired, and cannot be repaired automatically. Replication still takes
+  them for new content, which a protected destination version rejects: tag
+  changes, retention extensions and legal holds do not reach it, and the
+  replication status is `FAILED`. Such versions have a different ETag or size on
+  each side. Set the retention and the legal hold on the destination by hand,
+  and repeat that for every later change. Unprotected destination versions are
+  replaced by the next synchronization, which moves their content out of the
+  tier.
+- Review replication failures and resync or repair workflows that previously
+  replaced protected destination content. Such conflicts now fail with the
+  existing WORM error and require manual resolution; periodic retries do not
+  override the lock.
+
+Known limitations for protected destination versions:
+
+- **Servers started with `--no-compat`.** SSE-S3 objects uploaded in a single
+  request can have different ETags on both sites: always if the destination
+  runs in this mode, and if the source does, when the client sent no
+  `Content-MD5`. Replication then sends the whole object for every metadata
+  change. This is rejected for a protected version, so tag changes, retention
+  extensions and legal holds do not reach it. Apply them on the destination as
+  well. This one concerns only that mode and SSE-S3; the limitations below apply
+  in the default mode too.
+- **Restored source versions.** After a source version of the default storage
+  class was restored from a remote tier, replication sends the name of the tier
+  as its storage class, also when the restored copy has expired (issue #229). The
+  destination rejects such metadata updates with `InvalidStorageClass`, whether
+  or not the version is protected. Setting a storage class for the replication
+  target avoids this; otherwise apply the changes on the destination as well.
+  Earlier releases also rejected them for unencrypted versions, but accepted them
+  for some encrypted and compressed ones by writing the content again.
+- **Identical content.** Sending the content of an existing protected version
+  again as a replica returns the WORM error (`400`) instead of `412
+  PreconditionFailed`. The stored version is unchanged in both cases.
+- **Directory objects (`prefix/`).** Replication always sends them as a whole,
+  so metadata changes of an existing directory object do not reach the
+  destination. For a protected one the status is now `FAILED`; earlier releases
+  reported `COMPLETED` without applying the change.
+
+Earlier releases stored the time of a replicated legal hold as the retention
+time. Such versions are read as they are and corrected by the next
+synchronization. This change adds no configuration or storage-format
+migration.
+
 ## Root access off requires strong root credentials
 
 Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
@@ -187,6 +288,37 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Remote credentials in admin API responses
+
+Since [issue #212](https://github.com/relvo-labs/granary/issues/212), these
+admin API responses no longer contain credentials of remote systems:
+
+- `DescribeBatchJob` (`mc batch describe`) returns `**REDACTED**` for the
+  secret keys and session tokens of both source and target and for
+  notification tokens. Earlier releases redacted only the target credentials
+  of `replicate` jobs and the token of `expire` jobs.
+- `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
+  key and session token of replication targets empty, as listing the remote
+  targets does. Import has always ignored the targets file.
+- In both, and in the list of remote targets, `user:password@` in an endpoint
+  becomes `**REDACTED**@`. The user name is hidden too, as it may be an API
+  token. An endpoint that contains `@` but is not a valid URL is replaced
+  completely. Endpoints without credentials are returned unchanged.
+- Setting or updating a remote target that cannot be reached returns the same
+  error code and HTTP status as before, but the message now names only the
+  redacted endpoint and the kind of failure, such as `connection refused` or
+  `AccessDenied (HTTP 403)`. The original error text quotes the endpoint URL
+  with the user name. Do not parse this message.
+
+Access keys are still returned. Secrets in the path or query of a notification
+URL are also still returned; use the `token` field instead.
+
+Stored jobs, running or resumed jobs and bucket replication are unaffected.
+To resubmit a job from describe output, put the credentials back first. Do not
+rely on an export as a backup of replication target secrets; keep them
+separately. Do not copy a redacted endpoint from a response into a new
+configuration.
 
 ## Object Lock state after a drive missed an update
 
