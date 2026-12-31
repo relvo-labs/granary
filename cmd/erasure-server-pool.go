@@ -856,25 +856,53 @@ var errBucketSettingsUnreadable = errors.New("unable to read the existing bucket
 // is read once, as other nodes may store settings at any time.
 func (z *erasureServerPools) loadExistingBucketMetadata(ctx context.Context, bucket string) (meta BucketMetadata, found bool, err error) {
 	meta, err = readBucketMetadata(ctx, z, bucket)
-	if errors.Is(err, errConfigNotFound) {
+	found = err == nil
+	if found {
+		meta.defaultTimestamps()
+	}
+	// Like a regular load, look for legacy files if there is no creation time.
+	if meta.Created.IsZero() && (found || errors.Is(err, errConfigNotFound)) {
 		var legacy map[string][]byte
-		if legacy, err = meta.getAllLegacyConfigs(ctx, z); err == nil {
-			if len(legacy) == 0 {
-				return meta, false, nil
-			}
+		if legacy, err = meta.getAllLegacyConfigs(ctx, z); err == nil && len(legacy) > 0 {
+			found = true
 			err = meta.convertLegacyConfigs(ctx, z, legacy)
 		}
-	} else if err == nil {
-		meta.defaultTimestamps()
-		err = meta.parseAllConfigs(ctx, z)
 	}
-	if err == nil {
-		err = meta.migrateTargetConfig(ctx, z)
+	if err == nil && found {
+		if err = meta.parseAllConfigs(ctx, z); err == nil {
+			err = meta.migrateTargetConfig(ctx, z)
+		}
 	}
 	if err != nil {
 		return meta, false, errBucketSettingsUnreadable
 	}
-	return meta, true, nil
+	return meta, found, nil
+}
+
+// recreateBucket creates the missing volumes of a bucket that has settings and
+// loads the settings if there are none in memory. It does nothing and returns
+// false if there are definitely no stored settings.
+func (z *erasureServerPools) recreateBucket(ctx context.Context, bucket string, opts MakeBucketOptions) (found bool, err error) {
+	meta, found, err := z.loadExistingBucketMetadata(ctx, bucket)
+	if err != nil || !found {
+		return false, err
+	}
+	if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+		return true, err
+	}
+	// Settings in memory may be newer than what was read above.
+	sys := globalBucketMetadataSys
+	sys.Lock()
+	_, cached := sys.metadataMap[bucket]
+	if !cached {
+		sys.metadataMap[bucket] = meta
+	}
+	sys.Unlock()
+	if !cached {
+		globalEventNotifier.set(bucket, meta)   // set notification targets
+		globalBucketTargetSys.set(bucket, meta) // set remote replication targets
+	}
+	return true, nil
 }
 
 // MakeBucket - creates a new bucket across all serverPools simultaneously
@@ -903,23 +931,8 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 
 	saveOpts := ObjectOptions{MaxParity: true}
 	if opts.ForceCreate && !isMinioMetaBucketName(bucket) {
-		meta, found, err := z.loadExistingBucketMetadata(ctx, bucket)
-		if err != nil {
+		if found, err := z.recreateBucket(ctx, bucket, opts); found || err != nil {
 			return err
-		}
-		if found {
-			if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-				return err
-			}
-			// Settings in memory may be newer than what was read above. Without
-			// a creation time a regular load still has to look for legacy ones.
-			sys := globalBucketMetadataSys
-			sys.Lock()
-			if _, ok := sys.metadataMap[bucket]; !ok && !meta.Created.IsZero() {
-				sys.metadataMap[bucket] = meta
-			}
-			sys.Unlock()
-			return nil
 		}
 		// Do not replace settings that another node stores from now on.
 		saveOpts.CheckPrecondFn = func(oi ObjectInfo) bool { return oi.Size > 0 }
@@ -952,8 +965,12 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 
 	if err := meta.saveWithOpts(context.Background(), z, saveOpts); err != nil {
 		if isErrPreconditionFailed(err) {
-			opts.NoLock = true // still held
-			return z.MakeBucket(ctx, bucket, opts)
+			// Try once more with the settings that are there now. Pools can
+			// disagree about them, then the client has to repeat the request.
+			if found, err := z.recreateBucket(ctx, bucket, opts); !found || err != nil {
+				return InsufficientWriteQuorum{Bucket: bucket}
+			}
+			return nil
 		}
 		return toObjectErr(err, bucket)
 	}

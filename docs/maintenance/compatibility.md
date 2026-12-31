@@ -199,7 +199,12 @@ get default settings, delete and recreate the bucket.
 - Only a bucket without any stored settings, such as one from a very old
   release that was never configured, is initialized as requested.
 - If the stored settings cannot be read before the creation, the request fails
-  with HTTP 500 and changes nothing.
+  with HTTP 500. No volumes have been created then and the settings keep their
+  values, but settings in legacy files may already have been migrated to the
+  current format.
+- If the drives of several pools disagree about whether there are settings, the
+  request can fail with HTTP 503 instead of replacing any. Volumes may have been
+  created by then. Repeat the request.
 - With site replication, creating a bucket again sends the peers its stored
   object lock state, not the requested one. An existing default retention and
   excluded versioning prefixes are kept. As before, peers take over the
