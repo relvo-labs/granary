@@ -621,6 +621,8 @@ longer use such names. They fail with HTTP 400 `XMinioInvalidObjectName`,
 whether the object exists or not, and also for users that no policy restricts.
 Deleting multiple objects reports the error for the key and deletes the others.
 A force delete is also rejected if any path element of the name ends that way.
+Batch replication from another S3 server counts objects with such names as
+failed, instead of writing them to the directory object.
 
 Existing data stays available, use `foo/` instead of `foo__XLDIR__`. Content
 that was uploaded under the stored name with server-side encryption is an

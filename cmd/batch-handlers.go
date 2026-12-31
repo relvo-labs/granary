@@ -202,6 +202,11 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 	if r.Target.Prefix != "" {
 		tgtObject = pathJoin(r.Target.Prefix, srcObjInfo.Name)
 	}
+	// For the source this can be an ordinary object, but here it would replace
+	// or delete the directory object (#269).
+	if isEncodedDirObject(tgtObject) {
+		return ObjectNameInvalid{Bucket: tgtBucket, Object: tgtObject}
+	}
 
 	versionID := srcObjInfo.VersionID
 	if r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3 {
