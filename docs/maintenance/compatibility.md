@@ -288,3 +288,34 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Remote credentials in admin API responses
+
+Since [issue #212](https://github.com/relvo-labs/granary/issues/212), these
+admin API responses no longer contain credentials of remote systems:
+
+- `DescribeBatchJob` (`mc batch describe`) returns `**REDACTED**` for the
+  secret keys and session tokens of both source and target and for
+  notification tokens. Earlier releases redacted only the target credentials
+  of `replicate` jobs and the token of `expire` jobs.
+- `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
+  key and session token of replication targets empty, as listing the remote
+  targets does. Import has always ignored the targets file.
+- In both, and in the list of remote targets, `user:password@` in an endpoint
+  becomes `**REDACTED**@`. The user name is hidden too, as it may be an API
+  token. An endpoint that contains `@` but is not a valid URL is replaced
+  completely. Endpoints without credentials are returned unchanged.
+- Setting or updating a remote target that cannot be reached returns the same
+  error code and HTTP status as before, but the message now names only the
+  redacted endpoint and the kind of failure, such as `connection refused` or
+  `AccessDenied (HTTP 403)`. The original error text quotes the endpoint URL
+  with the user name. Do not parse this message.
+
+Access keys are still returned. Secrets in the path or query of a notification
+URL are also still returned; use the `token` field instead.
+
+Stored jobs, running or resumed jobs and bucket replication are unaffected.
+To resubmit a job from describe output, put the credentials back first. Do not
+rely on an export as a backup of replication target secrets; keep them
+separately. Do not copy a redacted endpoint from a response into a new
+configuration.

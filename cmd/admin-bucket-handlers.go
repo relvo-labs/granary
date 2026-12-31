@@ -19,20 +19,25 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/zip"
 	"github.com/minio/kms-go/kes"
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/policy"
@@ -136,6 +141,53 @@ func (a adminAPIHandlers) GetBucketQuotaConfigHandler(w http.ResponseWriter, r *
 
 	// Write success response.
 	writeSuccessResponseJSON(w, configData)
+}
+
+// redactBucketTarget returns a copy of t without credentials, except for the
+// access key, for use in responses.
+func redactBucketTarget(t madmin.BucketTarget) madmin.BucketTarget {
+	if t.Credentials != nil {
+		t = t.Clone()
+	}
+	t.Endpoint = redactEndpoint(t.Endpoint)
+	return t
+}
+
+// publicRemoteTargetErr returns an error for responses that names the kind of
+// failure. The text of err is not used: it quotes the URL of the endpoint with
+// the user name, and an update connects to a stored endpoint that the caller
+// may not know.
+func publicRemoteTargetErr(endpoint string, err error) error {
+	// SetTarget reports an unhealthy remote with this fixed text.
+	const unhealthy = "Health check timed out after 3 seconds"
+	if err.Error() == unhealthy {
+		return errors.New(unhealthy)
+	}
+
+	kind := "connection failed"
+	var (
+		respErr minio.ErrorResponse
+		dnsErr  *net.DNSError
+		certErr *tls.CertificateVerificationError
+		netErr  net.Error
+	)
+	switch {
+	case errors.As(err, &respErr):
+		kind = fmt.Sprintf("HTTP %d", respErr.StatusCode)
+		switch respErr.Code { // chosen by the remote, so return known ones only
+		case "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "RequestTimeTooSkewed":
+			kind = fmt.Sprintf("%s (%s)", respErr.Code, kind)
+		}
+	case errors.As(err, &dnsErr):
+		kind = "host lookup failed"
+	case errors.As(err, &certErr):
+		kind = "certificate verification failed"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		kind = "connection refused"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		kind = "connection timed out"
+	}
+	return fmt.Errorf("%s: %s", redactEndpoint(endpoint), kind)
 }
 
 // SetRemoteTargetHandler - sets a remote target for bucket
@@ -248,12 +300,16 @@ func (a adminAPIHandlers) SetRemoteTargetHandler(w http.ResponseWriter, r *http.
 		return
 	}
 	if err = globalBucketTargetSys.SetTarget(ctx, bucket, &target, update); err != nil {
-		switch err.(type) {
+		var apiErr APIError
+		switch e := err.(type) {
 		case RemoteTargetConnectionErr:
-			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, err), r.URL)
+			e.Err = publicRemoteTargetErr(target.Endpoint, e.Err)
+			apiErr = errorCodes.ToAPIErrWithErr(ErrReplicationRemoteConnectionError, e)
 		default:
-			writeErrorResponseJSON(ctx, w, toAPIError(ctx, err), r.URL)
+			// The descriptions of all other errors are fixed.
+			apiErr = toAPIError(ctx, err)
 		}
+		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
 		return
 	}
 	targets, err := globalBucketTargetSys.ListBucketTargets(ctx, bucket)
@@ -306,6 +362,9 @@ func (a adminAPIHandlers) ListRemoteTargetsHandler(w http.ResponseWriter, r *htt
 		}
 	}
 	targets := globalBucketTargetSys.ListTargets(ctx, bucket, arnType)
+	for i := range targets {
+		targets[i] = redactBucketTarget(targets[i])
+	}
 	data, err := json.Marshal(targets)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -574,7 +633,12 @@ func (a adminAPIHandlers) ExportBucketMetadataHandler(w http.ResponseWriter, r *
 					writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 					return
 				}
-				configData, err := xml.Marshal(config)
+				// config is shared with replication, so export a copy.
+				targets := &madmin.BucketTargets{}
+				for _, t := range config.Targets {
+					targets.Targets = append(targets.Targets, redactBucketTarget(t))
+				}
+				configData, err := xml.Marshal(targets)
 				if err != nil {
 					writeErrorResponse(ctx, w, exportError(ctx, err, cfgFile, bucket), r.URL)
 					return
