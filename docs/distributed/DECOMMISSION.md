@@ -19,25 +19,26 @@ The content of the pool is removed as it is moved. After a loss, the drives of t
 
 | What can be lost | When | Issue |
 |---|---|---|
-| Versions that a lifecycle rule considers expired but that should be kept, including versions protected by Object Lock. For example, expiring the current version in a versioned bucket should only add a delete marker, but the version isn't copied and is removed with the pool. | The bucket has lifecycle expiration rules | [#204](https://github.com/relvo-labs/granary/issues/204) |
-| An object uploaded while the pool is being decommissioned. The older content can be moved over it. | The bucket is unversioned, or its versioning is suspended | [#230](https://github.com/relvo-labs/granary/issues/230) |
-| Objects below the name of another object, such as `a/b` next to `a`, that have not been moved yet when `a` is removed from the pool | Both names exist in the same erasure set | [#209](https://github.com/relvo-labs/granary/issues/209) |
-| The versions of an object that have not been moved yet, if the scanner sees an older delete marker as the latest version and expires the whole object | The bucket has rules that expire delete markers or all versions, and no Object Lock | [#227](https://github.com/relvo-labs/granary/issues/227) |
-| Objects with unreadable metadata. The final check skips them, so the pool can be reported as complete. | Drives are damaged or missing | [#222](https://github.com/relvo-labs/granary/issues/222) |
+| The current version of an object that has reached its lifecycle expiration. Expiration should only add a delete marker and keep the version, but it isn't copied and is removed with the pool. This includes versions protected by Object Lock. | A lifecycle rule expires current versions, and versioning is enabled for the object | [#204](https://github.com/relvo-labs/granary/issues/204) |
+| The new content of an object that is uploaded again while the pool is being decommissioned. The older content can be moved over it. | The upload has no version ID (`null` version): the bucket is unversioned, its versioning is suspended, or the object's prefix or folder is excluded from versioning | [#230](https://github.com/relvo-labs/granary/issues/230) |
+| Objects below the name of another object, such as `a/b` next to `a`, that have not been moved yet when `a` is removed from the pool. This includes versions protected by Object Lock. | Both objects are in the same erasure set | [#209](https://github.com/relvo-labs/granary/issues/209) |
+| All versions of an object, if the scanner expires it while only some versions have been moved. An older version or delete marker is then temporarily the latest one. | A rule uses `DelMarkerExpiration` (older delete marker) or `ExpiredObjectAllVersions` (older version). Such rules don't apply to buckets with Object Lock. Plain `ExpiredObjectDeleteMarker` rules are not affected. | [#227](https://github.com/relvo-labs/granary/issues/227) |
+| Objects whose version metadata can't be decoded. The final check skips them, so the pool can be reported as complete while they are still in it. | Damaged metadata, even if all drives are online | [#222](https://github.com/relvo-labs/granary/issues/222) |
 
 #204, #209 and #230 were reproduced in local tests. #222 and #227 were found by reading the code.
 
-`mc admin rebalance` moves objects in a similar way. #209 applies to it as well, and so does #230 according to the code.
+`mc admin rebalance` moves objects in a similar way. The loss described in #209 was reproduced with it as well, and #230 applies to it according to the code.
 
-If you can't wait for the fix:
+If you can't wait for the fix, lower the risk in this order:
 
-1. Make an independent copy of the data on another deployment, and check that it can be read. Include all versions you need.
-2. Heal the pool first, and don't start while drives are offline or damaged.
-3. Remove or disable the lifecycle expiration rules of all buckets. Only enable them again after the pool is complete.
-4. Stop all writes, at least to buckets without versioning or with suspended versioning.
-5. Record a recursive listing with all versions before you start, for example with `mc ls --recursive --versions`, and compare it when the pool is complete. Keep the independent copy until then.
+1. Heal the pool. Don't start while drives are offline or damaged. Healing can't repair all damaged metadata.
+2. Remove or disable the lifecycle expiration rules of all buckets, and wait for running expirations to end. Expirations that are already queued can still run.
+3. Stop all writes, including replication, batch jobs and unfinished multipart uploads.
+4. Make an independent copy on another deployment, with all versions you need, and check that it can be read.
+5. Decommission the pool. Afterwards, compare all objects and versions with the copy, and restore what is missing.
+6. Only then remove the old pool, allow writes, enable the lifecycle rules, and delete the copy.
 
-These steps lower the risk. They don't prevent the loss of objects below the name of another object; only the independent copy helps with that.
+Take the list of objects for steps 4 and 5 from a source outside of the server, such as the database of your application. A recursive listing, for example `mc ls --recursive --versions`, can leave out `a/b` if `a` exists in the same erasure set. A copy made from such a listing lacks the same objects, and comparing two listings doesn't show it. If you have no complete list, postpone the decommission.
 
 ## How to decommission a pool
 
@@ -123,7 +124,7 @@ If the decommission process fails for any reason, the status indicates failed.
 
 ## When decommission is 'Complete'
 
-Once decommission is complete, it will be indicated with *Complete* status.  *Complete* means that now you can now safely remove the first pool argument from the MinIO command line.
+Once decommission is complete, it will be indicated with *Complete* status.  *Complete* doesn't prove that all data was moved; see [Known data loss risks](#known-data-loss-risks). Compare the data with your independent copy and restore what is missing first. Then remove the first pool argument from the MinIO command line.
 
 ```
 λ mc admin decommission status alias/
