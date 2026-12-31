@@ -675,3 +675,32 @@ are back.
 
 Deletes of files that Granary stores for itself, such as those of IAM users, take
 the same locks as before.
+
+## Moving objects between pools keeps tags, Expires and ETag
+
+Before [issue #281](https://github.com/relvo-labs/granary/issues/281), a rebalance
+or a decommission removed the tags and the `Expires` header of every object
+version it moved, unless its content was in a remote tier. Policies that deny access by
+`s3:ExistingObjectTag` no longer applied to these objects, and lifecycle rules
+with a tag filter didn't select them. Multipart objects that are encrypted or
+compressed also got another ETag. Versions are now stored in the other pool as
+they were.
+
+- An upgrade doesn't bring back what was lost. A version doesn't show whether it
+  had tags. If a pool was rebalanced or decommissioned before the upgrade, compare
+  the tags of all versions with a replica, a backup or the records of the
+  application. `mc tag list --version-id` and `mc stat --version-id` show the
+  current state.
+- Set missing tags again with `mc tag set --version-id`. `Expires` can only be set
+  by copying the object to itself with new metadata, which creates a new version
+  if versioning is enabled. The previous ETag can't be restored.
+- If the bucket is replicated, restore the tags before a resync. The replica could
+  lose its tags otherwise.
+- An `Expires` value that isn't a valid HTTP date, such as `0`, is still removed.
+  It was never returned to clients.
+
+**Stop changing objects while a pool is rebalanced or decommissioned.** Uploads,
+deletes, and changes of tags, retention or legal hold that are made meanwhile can
+still be lost or undone, although the request was successful. This is tracked in
+[issue #277](https://github.com/relvo-labs/granary/issues/277) and
+[issue #230](https://github.com/relvo-labs/granary/issues/230).
