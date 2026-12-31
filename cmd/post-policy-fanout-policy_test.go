@@ -137,6 +137,9 @@ func TestPostPolicyFanOutListCondition(t *testing.T) {
 				{name: "env-on/repeated", env: "on", fields: func(list string) []fanOutAuthField {
 					return []fanOutAuthField{{fanOutListField, list}, {"X-Minio-Fanout-List", list}}
 				}, want: 200},
+				{name: "env-on/condition-not-evaluated", env: "on", conditions: func(string) []any {
+					return []any{[]string{"eq", "$" + fanOutListField, "other"}}
+				}, want: 200},
 				{name: "env-off", env: "off", want: 403},
 				{name: "env-invalid", env: "yes", want: 403},
 			} {
