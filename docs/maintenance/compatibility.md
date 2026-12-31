@@ -226,15 +226,8 @@ Known limitations for protected destination versions:
   `Content-MD5`. Replication then sends the whole object for every metadata
   change. This is rejected for a protected version, so tag changes, retention
   extensions and legal holds do not reach it. Apply them on the destination as
-  well. Unprotected versions, other encryption types, unencrypted objects and
-  the default mode are not affected.
-- **Compressed and encrypted versions.** Objects that were uploaded in a single
-  request and are both compressed and encrypted with SSE-S3 or SSE-KMS are always
-  replicated as a whole, whether or not they were in a tier. A protected
-  destination version rejects that, so tag changes, retention extensions and
-  legal holds do not reach it. Earlier releases replaced the protected content
-  instead. Apply the changes on the destination as well. Compression of encrypted
-  objects is off by default (`MINIO_COMPRESSION_ALLOW_ENCRYPTION`).
+  well. This one concerns only that mode and SSE-S3; the limitations below apply
+  in the default mode too.
 - **Restored source versions.** After a source version of the default storage
   class was restored from a remote tier, replication sends the name of the tier
   as its storage class, also when the restored copy has expired (issue #229). The
