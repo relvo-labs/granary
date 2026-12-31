@@ -1748,8 +1748,18 @@ func (c *SiteReplicationSys) PeerBucketObjectLockConfigHandler(ctx context.Conte
 		if len(configData) == 0 {
 			return nil // Object Lock cannot be removed
 		}
-		_, err = globalBucketMetadataSys.Update(ctx, bucket, objectLockConfig, configData)
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 		if err != nil {
+			return wrapSRErr(err)
+		}
+		// Keep the time of the change. With the current time, settings that a
+		// site got from another one could replace a later change on a third site.
+		if updatedAt.IsZero() {
+			updatedAt = UTCNow()
+		}
+		meta.ObjectLockConfigXML = configData
+		meta.ObjectLockConfigUpdatedAt = updatedAt
+		if err = globalBucketMetadataSys.save(ctx, meta); err != nil {
 			return wrapSRErr(err)
 		}
 		return nil
@@ -1963,10 +1973,10 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 		if len(objLockCfgData) > 0 {
 			objLockStr := base64.StdEncoding.EncodeToString(objLockCfgData)
 			err = c.BucketMetaHook(ctx, madmin.SRBucketMeta{
-				Type:      madmin.SRBucketMetaTypeObjectLockConfig,
-				Bucket:    bucket,
-				Tags:      &objLockStr,
-				UpdatedAt: tm,
+				Type:             madmin.SRBucketMetaTypeObjectLockConfig,
+				Bucket:           bucket,
+				ObjectLockConfig: &objLockStr,
+				UpdatedAt:        tm,
 			})
 			if err != nil {
 				return errSRBucketMetaError(err)
@@ -4542,11 +4552,14 @@ func (c *SiteReplicationSys) healBuckets(ctx context.Context, objAPI ObjectLayer
 //
 // All sites have to come to the same result, regardless of the map order. With
 // equal times a site that has the setting is preferred, then the lowest ID.
+//
+// A site that is not available has no ID, and its entry may have the settings of
+// another one.
 func latestBucketSetting(bs map[string]srBucketStatsSummary, setting func(srBucketMetaInfo) (isSet bool, updatedAt time.Time)) (latestID string, lastUpdate time.Time) {
 	var latestIsSet bool
 	for dID, ss := range bs {
 		isSet, updatedAt := setting(ss.meta)
-		if updatedAt.IsZero() || updatedAt.Equal(ss.meta.CreatedAt) {
+		if dID == "" || updatedAt.IsZero() || updatedAt.Equal(ss.meta.CreatedAt) {
 			continue
 		}
 		if latestID != "" {
@@ -4560,6 +4573,63 @@ func latestBucketSetting(bs map[string]srBucketStatsSummary, setting func(srBuck
 		latestID, lastUpdate, latestIsSet = dID, updatedAt, isSet
 	}
 	return latestID, lastUpdate
+}
+
+// addInitialBucketSetting adds versioning or Object Lock to the bucket on this
+// site if it has none and no site changed the setting since the bucket was
+// created. For example, this site may have stopped while creating it. Existing
+// settings are never replaced. Other sites do the same for themselves.
+//
+// The source is the site with the lowest ID that has the setting. The time does
+// not count as a change, so that a site that is not available now can still win.
+func addInitialBucketSetting(ctx context.Context, bucket string, bs map[string]srBucketStatsSummary, configFile string, setting func(srBucketMetaInfo) *string) error {
+	isSet := func(ss srBucketStatsSummary) bool {
+		value := setting(ss.meta)
+		return value != nil && *value != ""
+	}
+	local, ok := bs[globalDeploymentID()]
+	if !ok || !local.HasBucket || isSet(local) {
+		return nil
+	}
+	var sourceID string
+	for dID, ss := range bs {
+		if dID != "" && isSet(ss) && (sourceID == "" || dID < sourceID) {
+			sourceID = dID
+		}
+	}
+	if sourceID == "" {
+		return nil
+	}
+	data, err := base64.StdEncoding.DecodeString(*setting(bs[sourceID].meta))
+	if err != nil {
+		return err
+	}
+
+	// The settings may have changed since the status was requested.
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	switch configFile {
+	case bucketVersioningConfig:
+		if len(meta.VersioningConfigXML) > 0 {
+			return nil
+		}
+		meta.VersioningConfigXML = data
+		meta.VersioningConfigUpdatedAt = meta.Created
+	case objectLockConfig:
+		if len(meta.ObjectLockConfigXML) > 0 {
+			return nil
+		}
+		if !meta.versioningConfig.Enabled() || meta.versioningConfig.PrefixesExcluded() {
+			return fmt.Errorf("Object Lock needs versioning of the whole bucket %s, it was not added from peer %s", bucket, sourceID)
+		}
+		meta.ObjectLockConfigXML = data
+		meta.ObjectLockConfigUpdatedAt = meta.Created
+	default:
+		return errInvalidArgument
+	}
+	return globalBucketMetadataSys.save(ctx, meta)
 }
 
 func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
@@ -4799,7 +4869,12 @@ func (c *SiteReplicationSys) healVersioningMetadata(ctx context.Context, objAPI 
 		return m.Versioning != nil, m.VersioningConfigUpdatedAt
 	})
 	if latestID == "" {
-		return nil
+		err := addInitialBucketSetting(ctx, bucket, bs, bucketVersioningConfig, func(m srBucketMetaInfo) *string { return m.Versioning })
+		if err != nil {
+			err = fmt.Errorf("Unable to add versioning from a peer site: %w", err)
+			replLogOnceIf(ctx, err, "heal-initial-"+bucketVersioningConfig+"-"+bucket)
+		}
+		return err
 	}
 	latestVersioningConfig := bs[latestID].meta.Versioning
 	latestPeerName := info.Sites[latestID].Name
@@ -4919,7 +4994,12 @@ func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, objAPI
 		return true, m.ObjectLockConfigUpdatedAt
 	})
 	if latestID == "" {
-		return nil
+		err := addInitialBucketSetting(ctx, bucket, bs, objectLockConfig, func(m srBucketMetaInfo) *string { return m.ObjectLockConfig })
+		if err != nil {
+			err = fmt.Errorf("Unable to add Object Lock settings from a peer site: %w", err)
+			replLogOnceIf(ctx, err, "heal-initial-"+objectLockConfig+"-"+bucket)
+		}
+		return err
 	}
 	latestObjLockConfig := bs[latestID].meta.ObjectLockConfig
 	latestPeerName := info.Sites[latestID].Name
