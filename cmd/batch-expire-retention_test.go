@@ -7,14 +7,18 @@ package cmd
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -81,7 +85,7 @@ func newBatchExpireFixtureWithLayer(t *testing.T, obj ObjectLayer, dirs []string
 		globalBatchJobsMetrics.metrics = nil
 	})
 	setObjectLayer(obj)
-	setBatchExpireStorageClass(t, obj.(*erasureServerPools).serverPools[0].setDriveCount)
+	setBatchExpireStorageClass(t, obj.(*erasureServerPools).serverPools[0].setDriveCount, "")
 	globalBatchJobsMetrics.metrics = make(map[string]*batchJobInfo)
 	if err := obj.MakeBucket(t.Context(), batchExpireTestBucket, opts); err != nil {
 		t.Fatal(err)
@@ -89,12 +93,13 @@ func newBatchExpireFixtureWithLayer(t *testing.T, obj ObjectLayer, dirs []string
 	return &batchExpireFixture{obj: obj, api: obj, dirs: dirs, versioned: opts.VersioningEnabled || opts.LockEnabled}
 }
 
-// setBatchExpireStorageClass uses the default parity until the test ends. Tests
+// setBatchExpireStorageClass uses the given standard storage class, or the
+// default one if it is empty, until the test ends. Tests
 // that load the configuration of a single drive leave a parity of 0 behind, with
 // which nothing can be read or changed while a drive is missing.
-func setBatchExpireStorageClass(t *testing.T, drives int) {
+func setBatchExpireStorageClass(t *testing.T, drives int, standard string) {
 	t.Helper()
-	cfg, err := storageclass.LookupConfig(config.KVS{}, drives)
+	cfg, err := storageclass.LookupConfig(config.KVS{config.KV{Key: storageclass.ClassStandard, Value: standard}}, drives)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,9 +569,17 @@ func TestBatchExpireRetry(t *testing.T) {
 			}
 			return fail
 		}}
-		got := f.run(t, newBatchExpireJob("retry", 0))
+		job := newBatchExpireJob("retry", 0)
+		got := f.run(t, job)
 		f.assertLeft(t, held...)
 		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: objects, DeleteMarkers: markers, ObjectsProtected: int64(len(held))})
+		ri := &batchJobInfo{}
+		if err := ri.load(t.Context(), f.obj, job); err != nil {
+			t.Fatal(err)
+		}
+		if ri.BytesFailed != 0 {
+			t.Errorf("expected no failed bytes, got %d", ri.BytesFailed)
+		}
 	})
 }
 
@@ -1001,23 +1014,24 @@ func (f *batchExpireFixture) metaFiles(object string) (files []string) {
 // lock state is kept, and that checking it does not change any drive.
 func TestBatchExpireUnreliableVersion(t *testing.T) {
 	testCases := []struct {
-		name  string
-		spoil func(t *testing.T, f *batchExpireFixture, held ObjectInfo)
+		name   string
+		locked bool // known to be protected
+		spoil  func(t *testing.T, f *batchExpireFixture, held ObjectInfo)
 	}{
-		{"missing on most drives", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+		{"missing on most drives", true, func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
 			for _, file := range f.metaFiles(held.Name)[1:] {
 				if err := os.Remove(file); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}},
-		{"missing and corrupted", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+		{"missing and corrupted", false, func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
 			files := f.metaFiles(held.Name)
 			if err := errors.Join(os.Remove(files[1]), os.Remove(files[2]), os.WriteFile(files[3], []byte("corrupted"), 0o644)); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"different on every drive", func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
+		{"different on every drive", false, func(t *testing.T, f *batchExpireFixture, held ObjectInfo) {
 			// Write the same version several times and leave each
 			// drive with the metadata of another write.
 			files := f.metaFiles(held.Name)
@@ -1061,8 +1075,8 @@ func TestBatchExpireUnreliableVersion(t *testing.T) {
 			}
 			errs := newBatchExpireJob("unreliable", 0).Expire.Expire(t.Context(), f.obj, vc,
 				[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: held.Name, VersionID: held.VersionID}}})
-			if len(errs) != 1 || errs[0] == nil || errors.As(errs[0], &ObjectLocked{}) || isErrVersionNotFound(errs[0]) || isErrObjectNotFound(errs[0]) {
-				t.Errorf("expected one read error, got %v", errs)
+			if len(errs) != 1 || errs[0] == nil || errors.As(errs[0], &ObjectLocked{}) != tc.locked || isErrVersionNotFound(errs[0]) || isErrObjectNotFound(errs[0]) {
+				t.Errorf("expected one error, for a protected version %v, got %v", tc.locked, errs)
 			}
 			if !slices.Equal(snapshot(), before) {
 				t.Error("expected the drives to be unchanged")
@@ -1555,6 +1569,14 @@ func TestBatchExpireInvalidProtection(t *testing.T) {
 		{"invalid hold, lapsed retention", map[string]string{hold: "?", mode: "COMPLIANCE", until: past}, failed},
 		{"invalid retention, hold", map[string]string{mode: "COMPLIANCE", hold: "ON"}, protected},
 		{"invalid hold, retention", map[string]string{hold: "?", mode: "GOVERNANCE", until: future}, protected},
+		{"other case hold", map[string]string{"x-amz-Object-Lock-legal-hold": "ON"}, failed},
+		{"upper case hold", map[string]string{strings.ToUpper(hold): "ON"}, failed},
+		{"other case released hold", map[string]string{"x-amz-Object-Lock-legal-hold": "OFF"}, failed},
+		{"other case retention", map[string]string{"X-Amz-object-lock-mode": "COMPLIANCE", "X-Amz-object-lock-retain-until-date": future}, failed},
+		{"other case mode, released", map[string]string{mode: "", until: "", "X-AMZ-Object-Lock-Mode": "COMPLIANCE"}, failed},
+		{"other case mode, hold", map[string]string{"X-AMZ-Object-Lock-Mode": "COMPLIANCE", hold: "ON"}, protected},
+		{"canonical hold", map[string]string{objectlock.AmzObjectLockLegalHold: "ON"}, protected},
+		{"canonical lapsed", map[string]string{objectlock.AmzObjectLockMode: "COMPLIANCE", objectlock.AmzObjectLockRetainUntilDate: past}, expired},
 		{"removed", map[string]string{mode: "", until: "", hold: "OFF"}, expired},
 		{"lapsed lower case", map[string]string{mode: "governance", until: past, hold: "off"}, expired},
 	} {
@@ -1643,4 +1665,291 @@ func TestBatchJobInfoDebugInfo(t *testing.T) {
 	if strings.Contains(got, "secret") {
 		t.Errorf("expected no object names or version IDs in %q", got)
 	}
+}
+
+// batchExpireDrive is a drive whose version deletes fail while broken is set.
+type batchExpireDrive struct {
+	StorageAPI
+	broken *atomic.Bool
+}
+
+func (d batchExpireDrive) DeleteVersions(ctx context.Context, volume string, versions []FileInfoVersions, opts DeleteOptions) []error {
+	if !d.broken.Load() {
+		return d.StorageAPI.DeleteVersions(ctx, volume, versions, opts)
+	}
+	errs := make([]error, len(versions))
+	for i := range errs {
+		errs[i] = errBatchExpireInjected
+	}
+	return errs
+}
+
+// newPartialDeleteFixture returns a bucket on eight drives with EC:3, which need
+// five copies to read a version. The last four drives fail to delete versions
+// while the returned value is set.
+func newPartialDeleteFixture(t *testing.T) (*batchExpireFixture, *atomic.Bool) {
+	t.Helper()
+	f := newBatchExpireFixture(t, 8, MakeBucketOptions{LockEnabled: true})
+	setBatchExpireStorageClass(t, 8, "EC:3")
+	broken := &atomic.Bool{}
+	drives := f.drives()
+	for i := 4; i < len(drives); i++ {
+		drives[i] = batchExpireDrive{drives[i], broken}
+	}
+	return f, broken
+}
+
+// copies returns the number of online drives which have the version.
+func (f *batchExpireFixture) copies(t *testing.T, oi ObjectInfo) (n int) {
+	t.Helper()
+	for _, drive := range f.drives() {
+		if drive == nil {
+			continue
+		}
+		if _, err := drive.ReadVersion(t.Context(), "", batchExpireTestBucket, oi.Name, oi.VersionID, ReadOptions{}); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// TestBatchExpirePartialDelete verifies that a job completes after a deletion
+// that reached only some drives, too many for a read quorum of the rest.
+func TestBatchExpirePartialDelete(t *testing.T) {
+	for _, retain := range []int{0, 1} {
+		t.Run(fmt.Sprintf("retain %d", retain), func(t *testing.T) {
+			f, broken := newPartialDeleteFixture(t)
+			older := f.put(t, "object", 2*time.Hour, batchExpireRetention(objectlock.RetCompliance, -time.Hour))
+			latest := f.put(t, "object", time.Hour, nil)
+			broken.Store(true)
+			var calls atomic.Int32
+			f.api = &batchExpireLayer{ObjectLayer: f.obj, before: func([]ObjectToDelete) error {
+				if calls.Add(1) == 2 {
+					if n := f.copies(t, older); n != 4 {
+						t.Errorf("expected 4 copies left by the first attempt, got %d", n)
+					}
+					broken.Store(false)
+				}
+				return nil
+			}}
+			got := f.run(t, newBatchExpireJob("partial-delete", retain))
+			if n := f.copies(t, older); n != 0 {
+				t.Errorf("expected no copies left, got %d", n)
+			}
+			if retain == 0 {
+				f.assertLeft(t)
+			} else {
+				f.assertLeft(t, latest)
+			}
+			assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: int64(2 - retain)})
+		})
+	}
+}
+
+// TestBatchExpirePartialDeleteKept verifies that the copies left by a partial
+// deletion are kept while a drive does not answer, or if one is protected.
+func TestBatchExpirePartialDeleteKept(t *testing.T) {
+	setup := func(t *testing.T) (f *batchExpireFixture, older ObjectInfo, expire func() error) {
+		f, broken := newPartialDeleteFixture(t)
+		older = f.put(t, "object", 2*time.Hour, nil)
+		f.put(t, "object", time.Hour, nil)
+		vc, err := globalBucketVersioningSys.Get(batchExpireTestBucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expire = func() error {
+			return newBatchExpireJob("kept", 0).Expire.Expire(t.Context(), f.obj, vc,
+				[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: older.Name, VersionID: older.VersionID}}})[0]
+		}
+		broken.Store(true)
+		if err := expire(); err == nil || f.copies(t, older) != 4 {
+			t.Fatalf("expected an error and 4 copies left, got %v and %d", err, f.copies(t, older))
+		}
+		broken.Store(false)
+		return f, older, expire
+	}
+	for drive := range 8 { // without and with a copy
+		t.Run(fmt.Sprintf("drive %d offline", drive), func(t *testing.T) {
+			f, older, expire := setup(t)
+			drives := f.drives()
+			offline := drives[drive]
+			drives[drive] = nil
+			err := expire()
+			drives[drive] = offline
+			if err == nil || errors.As(err, &ObjectLocked{}) {
+				t.Errorf("expected a read error, got %v", err)
+			}
+			if n := f.copies(t, older); n != 4 {
+				t.Errorf("expected 4 copies left, got %d", n)
+			}
+			if err := expire(); err != nil || f.copies(t, older) != 0 {
+				t.Errorf("expected all copies to be deleted, got %v and %d", err, f.copies(t, older))
+			}
+		})
+	}
+	for _, protection := range batchExpireProtections {
+		for drive := 4; drive < 8; drive++ {
+			t.Run(fmt.Sprintf("%s on drive %d", protection.name, drive), func(t *testing.T) {
+				f, older, expire := setup(t)
+				fi, err := f.drives()[drive].ReadVersion(t.Context(), "", batchExpireTestBucket, older.Name, older.VersionID, ReadOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for k, v := range protection.meta {
+					fi.Metadata[k] = v
+				}
+				if err := f.drives()[drive].UpdateMetadata(t.Context(), batchExpireTestBucket, older.Name, fi, UpdateMetadataOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := expire(); !errors.As(err, &ObjectLocked{}) {
+					t.Errorf("expected the version to be protected, got %v", err)
+				}
+				if n := f.copies(t, older); n != 4 {
+					t.Errorf("expected 4 copies left, got %d", n)
+				}
+			})
+		}
+	}
+}
+
+// TestBatchExpireManyAttempts verifies that versions are tried however large the
+// configured number of attempts is.
+func TestBatchExpireManyAttempts(t *testing.T) {
+	for _, locked := range []bool{false, true} {
+		for _, attempts := range []int{math.MaxInt/2 + 1, math.MaxInt} {
+			t.Run(fmt.Sprintf("locked %v attempts %d", locked, attempts), func(t *testing.T) {
+				f := newBatchExpireFixture(t, 1, MakeBucketOptions{VersioningEnabled: true, LockEnabled: locked})
+				f.put(t, "object", 2*time.Hour, nil)
+				latest := f.put(t, "object", time.Hour, nil)
+				job := newBatchExpireJob("attempts", 1)
+				job.Expire.Retry.Attempts = attempts
+				got := f.run(t, job)
+				f.assertLeft(t, latest)
+				assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1})
+			})
+		}
+	}
+}
+
+// TestBatchExpireDeleteMarkerCount verifies the number of delete markers in
+// objects that are deleted at once, with objects that match no rule in between.
+func TestBatchExpireDeleteMarkerCount(t *testing.T) {
+	f := newBatchExpireFixture(t, 1, MakeBucketOptions{VersioningEnabled: true})
+	var left []ObjectInfo
+	for i := range 3 {
+		name := fmt.Sprintf("object-%d", i)
+		f.put(t, name, 3*time.Hour, nil)
+		f.putDeleteMarker(t, name)
+		f.put(t, name, -time.Hour, nil)
+		for j := range 2 {
+			left = append(left, f.put(t, name+"-other", time.Duration(2-j)*time.Hour, nil))
+		}
+	}
+	job := newBatchExpireJob("markers", 0)
+	job.Expire.Rules[0].Name = "object-?"
+	got := f.run(t, job)
+	f.assertLeft(t, left...)
+	assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 6, DeleteMarkers: 3})
+}
+
+// serveBatchExpireNTP answers NTP requests on addr and counts them.
+func serveBatchExpireNTP(t *testing.T, addr string) *atomic.Int64 {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	requests := &atomic.Int64{}
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, peer, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 48 {
+				continue
+			}
+			requests.Add(1)
+			now := time.Now()
+			stamp := uint64(now.Unix()+2208988800)<<32 | uint64(now.Nanosecond())<<32/1e9
+			resp := make([]byte, 48)
+			resp[0], resp[1] = 4<<3|4, 1 // version 4, server, stratum 1
+			copy(resp[24:32], buf[40:48])
+			for _, off := range []int{16, 32, 40} {
+				binary.BigEndian.PutUint64(resp[off:], stamp)
+			}
+			conn.WriteTo(resp, peer)
+		}
+	}()
+	return requests
+}
+
+// batchExpireNTPLayer counts the NTP requests sent during DeleteObjects calls.
+type batchExpireNTPLayer struct {
+	ObjectLayer
+	requests      *atomic.Int64
+	calls, during atomic.Int64
+}
+
+func (l *batchExpireNTPLayer) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
+	l.calls.Add(1)
+	before := l.requests.Load()
+	defer func() { l.during.Add(l.requests.Load() - before) }()
+	return l.ObjectLayer.DeleteObjects(ctx, bucket, objects, opts)
+}
+
+// TestBatchExpireNTP verifies that the time is requested once ahead of every
+// DeleteObjects call and not under its lock, and that versions with a retention
+// are kept and reported as failed while it is unknown. The server address is
+// only read when a process starts, so the test runs itself again with one.
+func TestBatchExpireNTP(t *testing.T) {
+	const childEnv = "_GRANARY_TEST_BATCH_EXPIRE_NTP"
+	addr := os.Getenv(childEnv)
+	if addr == "" {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = conn.LocalAddr().String()
+		conn.Close()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBatchExpireNTP$", "-test.v", "-test.timeout=2m")
+		cmd.Env = append(os.Environ(), childEnv+"="+addr, "MINIO_NTP_SERVER="+addr)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestBatchExpireNTP/requests") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+
+	t.Run("unavailable", func(t *testing.T) {
+		f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+		lapsed := f.put(t, "lapsed", time.Hour, batchExpireRetention(objectlock.RetCompliance, -time.Hour))
+		active := f.put(t, "active", time.Hour, batchExpireRetention(objectlock.RetGovernance, time.Hour))
+		held := f.put(t, "held", time.Hour, batchExpireProtections[2].meta)
+		f.put(t, "plain", time.Hour, nil)
+		got := f.run(t, newBatchExpireJob("unavailable", 0))
+		f.assertLeft(t, lapsed, active, held)
+		assertBatchExpireReport(t, got, batchExpireReport{Failed: true, Objects: 1, ObjectsFailed: 2, ObjectsProtected: 1})
+
+		serveBatchExpireNTP(t, addr)
+		got = f.run(t, newBatchExpireJob("available", 0))
+		f.assertLeft(t, active, held)
+		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 1, ObjectsProtected: 2})
+	})
+	t.Run("requests", func(t *testing.T) {
+		f := newBatchExpireFixture(t, 4, MakeBucketOptions{LockEnabled: true})
+		for i := range 5 {
+			f.put(t, "object", time.Duration(i+1)*time.Hour, batchExpireRetention(objectlock.RetCompliance, -time.Hour))
+		}
+		layer := &batchExpireNTPLayer{ObjectLayer: f.obj, requests: serveBatchExpireNTP(t, addr)}
+		f.api = layer
+		got := f.run(t, newBatchExpireJob("requests", 0))
+		f.assertLeft(t)
+		assertBatchExpireReport(t, got, batchExpireReport{Complete: true, Objects: 5})
+		if calls, all, during := layer.calls.Load(), layer.requests.Load(), layer.during.Load(); all != calls || during != 0 {
+			t.Errorf("expected one request ahead of each of %d calls, got %d, of which %d during the calls", calls, all, during)
+		}
+	})
 }
