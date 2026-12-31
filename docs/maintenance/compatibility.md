@@ -401,3 +401,14 @@ them again.
 A `PutObjectRetention` body with a date but no mode is always rejected with
 HTTP 400. Earlier releases took the date `0001-01-01T00:00:00Z` without a mode
 as a request to remove the retention.
+
+## SFTP uploads are limited to 625 GiB
+
+Since [issue #207](https://github.com/relvo-labs/granary/issues/207), a file
+uploaded over SFTP can be at most 625 GiB (10,000 parts of 64 MiB). Earlier
+releases accepted up to 5 TiB, but allocated a part buffer of about 528 MiB for
+every active upload; it is now 64 MiB. A larger upload fails with an error, and
+an existing object with the same name is kept. Upload larger files through the
+S3 API, whose limits are unchanged. SFTP uploads larger than 64 MiB are now
+stored in more parts, so their multipart ETags differ from those of earlier
+releases. Existing objects are not affected.
