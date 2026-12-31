@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -33,6 +35,7 @@ const (
 	healLifecycle = "lifecycle"
 
 	healDefaultVersions = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`
+	healSuspended       = `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`
 	healDefaultLock     = `<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>`
 
 	// The order of the sites in a map is random. The site that must not win is
@@ -80,6 +83,9 @@ type healBed struct {
 	sites  []*healSite
 	n      int
 	lock   bool // use buckets with Object Lock
+	// Healing stops at a site that is not available. Expect errors.
+	unavailable bool
+	source      string // bucket that is synced initially, the others are ignored
 }
 
 func newHealBed(t *testing.T, sites int) *healBed {
@@ -117,6 +123,32 @@ func (b *healBed) serve(t *testing.T, s *healSite) http.HandlerFunc {
 			switch {
 			case strings.HasPrefix(r.URL.Path, healthCheckPathPrefix):
 				return nil // the server checks from time to time if other sites are up
+			case strings.HasSuffix(r.URL.Path, "/site-replication/peer/bucket-ops"):
+				q := r.URL.Query()
+				if q.Get("bucket") != b.source || q.Get("operation") != string(madmin.MakeWithVersioningBktOp) {
+					return nil
+				}
+				opts := make(map[string]string)
+				for name := range q {
+					opts[name] = q.Get(name)
+				}
+				client, err := getAdminClient(b.server.URL, b.cred.AccessKey, b.cred.SecretKey)
+				if err != nil {
+					return err
+				}
+				return client.SRPeerBucketOps(r.Context(), s.bucket, madmin.MakeWithVersioningBktOp, opts)
+			case strings.HasSuffix(r.URL.Path, "/site-replication/peer/iam-item"):
+				return nil
+			case !strings.HasPrefix(r.URL.Path, minioReservedBucketPath): // validation of a replication target
+				switch {
+				case r.URL.Query().Has("versioning"):
+					_, _ = io.WriteString(w, healDefaultVersions)
+				case r.URL.Query().Has("object-lock"):
+					_, _ = io.WriteString(w, healDefaultLock)
+				case r.URL.Query().Has("location"):
+					_, _ = io.WriteString(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></LocationConstraint>`)
+				}
+				return nil
 			case strings.HasSuffix(r.URL.Path, "/site-replication/metainfo"):
 				name := r.URL.Query().Get("entityvalue")
 				info, err := globalSiteReplicationSys.SiteReplicationMetaInfo(r.Context(), b.obj, madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, EntityValue: s.bucket, ShowDeleted: true})
@@ -133,6 +165,9 @@ func (b *healBed) serve(t *testing.T, s *healSite) http.HandlerFunc {
 				var item, renamed madmin.SRBucketMeta
 				if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
 					return err
+				}
+				if b.source != "" && item.Bucket != b.source {
+					return nil
 				}
 				if err := rename(item, item.Bucket, s.bucket, &renamed); err != nil {
 					return err
@@ -210,6 +245,17 @@ func (b *healBed) set(t *testing.T, site int, settings healSettings) {
 	}
 }
 
+// initial gives a site settings that look like they were made with the bucket.
+func (b *healBed) initial(t *testing.T, site int, versions, lock string) {
+	t.Helper()
+	meta := recreateLoad(t, b.obj, b.sites[site].bucket)
+	meta.VersioningConfigXML, meta.VersioningConfigUpdatedAt = []byte(versions), meta.Created
+	meta.ObjectLockConfigXML, meta.ObjectLockConfigUpdatedAt = []byte(lock), meta.Created
+	if err := globalBucketMetadataSys.save(t.Context(), meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // clear removes settings like the S3 and admin API do.
 func (b *healBed) clear(t *testing.T, site int, names ...string) {
 	t.Helper()
@@ -249,16 +295,20 @@ func (b *healBed) healFrom(t *testing.T, site int) {
 	if len(info.BucketStats[s.bucket]) != len(b.sites) {
 		t.Fatalf("status of %d sites, want %d", len(info.BucketStats[s.bucket]), len(b.sites))
 	}
-	for name, heal := range map[string]func() error{
-		healVersions: func() error { return c.healVersioningMetadata(ctx, b.obj, s.bucket, info) },
-		healLock:     func() error { return c.healOLockConfigMetadata(ctx, b.obj, s.bucket, info) },
-		healSSE:      func() error { return c.healSSEMetadata(ctx, b.obj, s.bucket, info) },
-		healPolicy:   func() error { return c.healBucketPolicies(ctx, b.obj, s.bucket, info) },
-		healTags:     func() error { return c.healTagMetadata(ctx, b.obj, s.bucket, info) },
-		healQuota:    func() error { return c.healBucketQuotaConfig(ctx, b.obj, s.bucket, info) },
+	// The same order as in healBuckets.
+	for _, heal := range []struct {
+		name string
+		fn   func(context.Context, ObjectLayer, string, srStatusInfo) error
+	}{
+		{healVersions, c.healVersioningMetadata},
+		{healLock, c.healOLockConfigMetadata},
+		{healSSE, c.healSSEMetadata},
+		{healPolicy, c.healBucketPolicies},
+		{healTags, c.healTagMetadata},
+		{healQuota, c.healBucketQuotaConfig},
 	} {
-		if err := heal(); err != nil {
-			t.Fatalf("healing %s: %v", name, err)
+		if err := heal.fn(ctx, b.obj, s.bucket, info); err != nil && !b.unavailable {
+			t.Fatalf("healing %s: %v", heal.name, err)
 		}
 	}
 }
@@ -407,16 +457,19 @@ func TestHealBucketSettings(t *testing.T) {
 	}
 }
 
-// Nothing is healed if no site changed a setting since the bucket was created.
+// Nothing is healed if no site changed a setting since the bucket was created,
+// and all have versioning and Object Lock.
 func TestHealBucketSettingsUnchanged(t *testing.T) {
 	b := newHealBed(t, 3)
 	for run := range healRepeat {
 		b.reset()
-		b.create(t, 0)
-		b.create(t, 2)
-		if err := b.obj.MakeBucket(t.Context(), b.sites[1].bucket, MakeBucketOptions{}); err != nil {
-			t.Fatal(err)
+		for i := range b.sites {
+			b.create(t, i)
 		}
+		b.initial(t, 1, healVariant(1)[healVersions], "")
+		b.initial(t, 2, healDefaultVersions, healVariant(1)[healLock])
+		b.initial(t, 0, healDefaultVersions, healVariant(2)[healLock])
+		b.initial(t, 1, healSuspended, healVariant(3)[healLock])
 		var before [][]byte
 		for _, s := range b.sites {
 			before = append(before, recreateMetaOnDisk(t, b.obj, s.bucket))
@@ -687,4 +740,215 @@ func TestHealBucketILMExpiry(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Versioning and Object Lock made with the bucket are added on a site that has
+// none, for example because it stopped while creating the bucket. Nothing that
+// a site has is replaced.
+func TestHealMissingBucketSettings(t *testing.T) {
+	type site struct{ versions, lock string }
+	versions, excluded := healDefaultVersions, healVariant(1)[healVersions]
+	for _, tc := range []struct {
+		name         string
+		before, want []site
+	}{
+		{"versioning", []site{{versions, ""}, {"", ""}}, []site{{versions, ""}, {versions, ""}}},
+		{"one-of-three", []site{{versions, ""}, {"", ""}, {versions, ""}}, []site{{versions, ""}, {versions, ""}, {versions, ""}}},
+		{"two-of-three", []site{{"", ""}, {versions, healDefaultLock}, {"", ""}}, []site{{versions, healDefaultLock}, {versions, healDefaultLock}, {versions, healDefaultLock}}},
+		{"lock", []site{{versions, healDefaultLock}, {versions, ""}, {versions, healDefaultLock}}, []site{{versions, healDefaultLock}, {versions, healDefaultLock}, {versions, healDefaultLock}}},
+		{"both-with-retention", []site{{versions, healVariant(1)[healLock]}, {"", ""}}, []site{{versions, healVariant(1)[healLock]}, {versions, healVariant(1)[healLock]}}},
+		{"suspended", []site{{versions, ""}, {healSuspended, ""}, {"", ""}}, []site{{versions, ""}, {healSuspended, ""}, {versions, ""}}},
+		{"no-lock-if-suspended", []site{{versions, healDefaultLock}, {healSuspended, ""}, {"", ""}}, []site{{versions, healDefaultLock}, {healSuspended, ""}, {versions, healDefaultLock}}},
+		{"no-lock-if-excluded", []site{{versions, healDefaultLock}, {excluded, ""}}, []site{{versions, healDefaultLock}, {excluded, ""}}},
+		{"different", []site{{"", ""}, {versions, healVariant(1)[healLock]}, {versions, healVariant(2)[healLock]}}, []site{{versions, healVariant(1)[healLock]}, {versions, healVariant(1)[healLock]}, {versions, healVariant(2)[healLock]}}},
+		{"none", []site{{"", ""}, {"", ""}}, []site{{"", ""}, {"", ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newHealBed(t, len(tc.before))
+			b.lock, b.unavailable = false, true // Object Lock may be refused
+			for run := range healRepeat {
+				b.reset()
+				var created []time.Time
+				for i, s := range tc.before {
+					b.create(t, i)
+					b.initial(t, i, s.versions, s.lock)
+					created = append(created, recreateLoad(t, b.obj, b.sites[i].bucket).Created)
+				}
+				for i := range b.sites {
+					b.healFrom(t, (run+i)%len(b.sites))
+				}
+				for i, want := range tc.want {
+					meta := recreateLoad(t, b.obj, b.sites[i].bucket)
+					if got := (site{string(meta.VersioningConfigXML), string(meta.ObjectLockConfigXML)}); got != want {
+						t.Fatalf("run %d: site %d has %+v, want %+v", run, i, got, want)
+					}
+					// Added settings are not a change, see below.
+					if !meta.Created.Equal(created[i]) || !meta.VersioningConfigUpdatedAt.Equal(created[i]) || !meta.ObjectLockConfigUpdatedAt.Equal(created[i]) {
+						t.Fatalf("run %d: site %d: settings look changed", run, i)
+					}
+				}
+			}
+		})
+	}
+	// Other settings are not added, they may have been removed.
+	t.Run("others", func(t *testing.T) {
+		b := newHealBed(t, 2)
+		b.reset()
+		b.create(t, 0)
+		b.create(t, 1)
+		meta := recreateLoad(t, b.obj, b.sites[0].bucket)
+		meta.TaggingConfigXML, meta.EncryptionConfigXML = []byte(healVariant(1)[healTags]), []byte(healVariant(1)[healSSE])
+		meta.QuotaConfigJSON, meta.PolicyConfigJSON = []byte(healVariant(1)[healQuota]), []byte(strings.ReplaceAll(healVariant(1)[healPolicy], "BUCKET", meta.Name))
+		if err := globalBucketMetadataSys.save(t.Context(), meta); err != nil {
+			t.Fatal(err)
+		}
+		b.healFrom(t, 0)
+		b.healFrom(t, 1)
+		if d := b.diff(t, 1, healCleared()); len(d) > 0 {
+			t.Error(d)
+		}
+		if d := b.diff(t, 0, healVariant(1)); len(d) != 1 { // only the default retention differs
+			t.Error(d)
+		}
+	})
+}
+
+// markUnavailable makes requests to a site fail until the next health check.
+func (b *healBed) markUnavailable(t *testing.T, site int) {
+	t.Helper()
+	ep, err := url.Parse(b.sites[site].peer.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.unavailable = true
+	globalBucketTargetSys.initHC(ep)
+	globalBucketTargetSys.markOffline(ep)
+}
+
+func TestHealBucketSettingsUnavailableSite(t *testing.T) {
+	b := newHealBed(t, 3)
+	for _, lock := range []bool{false, true} {
+		b.lock = lock
+		for run := range healRepeat {
+			b.reset()
+			b.create(t, 0)
+			b.create(t, 1, 0)
+			b.create(t, 2, 0, 1)
+			b.set(t, 1-run%2, healVariant(1))
+			b.set(t, run%2, healVariant(2))
+			b.markUnavailable(t, 2)
+			b.healFrom(t, 0)
+			b.healFrom(t, 1)
+			if d := b.diff(t, run%2, healVariant(2)); len(d) > 0 {
+				t.Fatalf("run %d, lock %t: the latest settings were replaced: %v", run, lock, d)
+			}
+		}
+	}
+	// A setting that was added must not win when the other site is back.
+	b.lock = true
+	for run := range healRepeat {
+		b.reset()
+		b.create(t, 2)
+		b.set(t, 2, healVariant(1))
+		b.create(t, 0)
+		b.create(t, 1)
+		b.initial(t, 1, "", "")
+		b.markUnavailable(t, 2)
+		for range 5 { // healing can stop early
+			b.healFrom(t, 1)
+		}
+		if meta := recreateLoad(t, b.obj, b.sites[1].bucket); !meta.ObjectLocking() || !meta.Versioning() {
+			t.Fatalf("run %d: settings were not added", run)
+		}
+		ep, _ := url.Parse(b.sites[2].peer.Endpoint)
+		globalBucketTargetSys.initHC(ep)
+		b.unavailable = false
+		for i := range b.sites {
+			b.healFrom(t, (run+i)%3)
+		}
+		for i := range b.sites {
+			if got := b.settings(t, i)[healLock]; got != healVariant(1)[healLock] {
+				t.Fatalf("run %d: site %d has %q", run, i, got)
+			}
+		}
+	}
+}
+
+// Adding sites sends the Object Lock settings of existing buckets.
+func TestSiteReplicationInitialSyncObjectLock(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup        func(t *testing.T, b *healBed)
+		synced, want healSettings // of the second site
+	}{
+		"new": {func(t *testing.T, b *healBed) {
+			b.create(t, 0)
+			b.set(t, 0, healVariant(1))
+		}, healVariant(1), healVariant(1)},
+		"unchanged": {func(t *testing.T, b *healBed) {
+			b.create(t, 0)
+		}, healCleared(), healCleared()},
+		"older": {func(t *testing.T, b *healBed) {
+			b.create(t, 0)
+			b.create(t, 1, 0)
+			b.set(t, 1, healVariant(2))
+			b.set(t, 0, healVariant(1))
+		}, healVariant(1), healVariant(1)},
+		// The third site gets the settings of the first one. That must not make
+		// them newer than those of the second one.
+		"newer": {func(t *testing.T, b *healBed) {
+			b.create(t, 0)
+			b.create(t, 1, 0)
+			b.set(t, 0, healVariant(1))
+			b.set(t, 1, healVariant(2))
+		}, healVariant(2), healVariant(2)},
+		"newer-than-unchanged": {func(t *testing.T, b *healBed) {
+			b.create(t, 0)
+			b.create(t, 1, 0)
+			b.set(t, 1, healVariant(2))
+		}, healVariant(2), healVariant(2)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newHealBed(t, 3)
+			b.reset()
+			tc.setup(t, b)
+			b.source = b.sites[0].bucket
+			globalDeploymentIDPtr.Store(&b.sites[0].id)
+			if err := globalSiteReplicationSys.syncToAllPeers(t.Context(), madmin.SRAddOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			b.source = ""
+			for _, s := range b.sites[1:] {
+				var sent int
+				for _, item := range s.received {
+					if item.Type == madmin.SRBucketMetaTypeObjectLockConfig {
+						sent++
+						if item.Tags != nil || item.ObjectLockConfig == nil {
+							t.Errorf("Object Lock settings are in the wrong field: %+v", item)
+						}
+					}
+				}
+				if sent != 1 {
+					t.Errorf("%s received %d requests", s.id, sent)
+				}
+			}
+			if got := b.settings(t, 1)[healLock]; got != tc.synced[healLock] {
+				t.Errorf("second site has %q after the sync", got)
+			}
+			for run := range 2 * len(b.sites) {
+				b.healFrom(t, run%len(b.sites))
+			}
+			for i := range b.sites {
+				if got := b.settings(t, i)[healLock]; got != tc.want[healLock] {
+					t.Errorf("site %d has %q after healing", i, got)
+				}
+			}
+			if name == "unchanged" {
+				for _, s := range b.sites {
+					if meta := recreateLoad(t, b.obj, s.bucket); !meta.ObjectLockConfigUpdatedAt.Equal(meta.Created) {
+						t.Errorf("%s: unchanged settings look changed", s.id)
+					}
+				}
+			}
+		})
+	}
 }

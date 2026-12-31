@@ -34,6 +34,10 @@ func TestLatestBucketSetting(t *testing.T) {
 		{"no sites", nil, "", 0},
 		{"unchanged", []site{{"a", 1, 1, ""}, {"b", 2, 2, "x"}, {"c", 3, 0, ""}}, "", 0},
 		{"unavailable", []site{{"a", 1, 1, ""}, {"", 0, 0, ""}, {"c", 0, 0, ""}}, "", 0},
+		// The entry of a site that is not available has no ID, but the times and
+		// settings of any other site.
+		{"unavailable copy", []site{{"a", 1, 5, "x"}, {"b", 1, 2, "y"}, {"", 1, 5, "x"}}, "a", 5},
+		{"only unavailable copy", []site{{"a", 1, 1, "x"}, {"", 1, 5, "x"}}, "", 0},
 		{"just created", []site{{"a", 5, 5, ""}, {"b", 5, 2, "x"}}, "b", 2},
 		{"two just created", []site{{"a", 5, 5, ""}, {"b", 1, 2, "x"}, {"c", 6, 6, ""}}, "b", 2},
 		{"just created with content", []site{{"a", 5, 5, "new"}, {"b", 1, 2, "x"}, {"c", 1, 3, "y"}}, "c", 3},
