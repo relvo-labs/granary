@@ -26,6 +26,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
@@ -1031,6 +1032,150 @@ func TestReplicaDeleteLockedInOnePool(t *testing.T) {
 					}
 				}
 			}
+		}
+	})
+}
+
+// Deleting one version must not clean up another one that is protected, even if
+// it is the latest one and too few drives have it (#195).
+func TestReplicaDeleteKeepsOtherVersion(t *testing.T) {
+	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		drives := e.z.serverPools[e.pool].setDriveCount
+		if drives == 1 {
+			t.Skip("needs several drives")
+		}
+		setBatchExpireStorageClass(t, drives, "EC:1")
+		// stored returns what each drive has of a version. The position among the
+		// other versions may change.
+		stored := func(t *testing.T, pool int, object, version string) (state []string) {
+			for _, disk := range e.z.serverPools[pool].getHashedSet(object).getDisks() {
+				fi, err := disk.ReadVersion(t.Context(), "", e.bucket, object, version, ReadOptions{ReadData: true})
+				fi.IsLatest, fi.NumVersions, fi.SuccessorModTime = false, 0, time.Time{}
+				state = append(state, fmt.Sprintf("%+v %v", fi, err))
+			}
+			return state
+		}
+		for lockName, lock := range replicaDeleteLocks() {
+			for otherPool := range e.z.serverPools {
+				for way, del := range replicaDeleteWays {
+					for _, exists := range []bool{false, true} { // the version to delete
+						t.Run(fmt.Sprintf("%s/pool=%d/%s/exists=%t", lockName, otherPool, way, exists), func(t *testing.T) {
+							object := fmt.Sprintf("other-%s-%d-%s-%t", lockName, otherPool, way, exists)
+							version := mustGetUUID()
+							if exists {
+								e.putIn(t, e.pool, object, version, time.Hour, nil)
+							}
+							// The last drives: reading cleans up what the first one has.
+							files := e.files(otherPool, object)[drives-2:]
+							var before [][]byte
+							for _, file := range files {
+								buf, err := os.ReadFile(file)
+								if err != nil && !os.IsNotExist(err) {
+									t.Fatal(err)
+								}
+								before = append(before, buf)
+							}
+							other := e.putIn(t, otherPool, object, "", time.Minute, lock)
+							for i, file := range files { // these drives miss the other version
+								var err error
+								if before[i] == nil {
+									err = os.Remove(file)
+								} else {
+									err = os.WriteFile(file, before[i], 0o644)
+								}
+								if err != nil {
+									t.Fatal(err)
+								}
+							}
+							want := stored(t, otherPool, object, other)
+							if err := del(t, e, object, version); err != nil {
+								t.Error(err)
+							}
+							if got := stored(t, otherPool, object, other); !reflect.DeepEqual(got, want) {
+								t.Errorf("the other version changed from %v to %v", want, got)
+							}
+							if way == "version" {
+								for _, v := range e.versions(t, object) {
+									if strings.Contains(v, version) {
+										t.Errorf("version was not deleted: %s", v)
+									}
+								}
+							}
+						})
+					}
+				}
+			}
+		}
+	})
+}
+
+// A policy that depends on the tags of the version must not be evaluated
+// without them because the version could not be read.
+func TestAPIReplicaDeleteUnreadableTags(t *testing.T) {
+	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		pool := e.z.serverPools[e.pool]
+		if pool.setDriveCount == 1 {
+			t.Skip("needs several drives")
+		}
+		pool.erasureDisksMu.RLock()
+		saved := append([]StorageAPI{}, pool.erasureDisks[0]...)
+		pool.erasureDisksMu.RUnlock()
+		offline := func(n int) {
+			pool.erasureDisksMu.Lock()
+			defer pool.erasureDisksMu.Unlock()
+			copy(pool.erasureDisks[0], saved)
+			for i := range n {
+				pool.erasureDisks[0][i] = nil
+			}
+		}
+		const actions = `"Action":["s3:DeleteObject*","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::%[1]s/*"`
+		for name, statements := range map[string]string{
+			"deny-tag":       `{"Effect":"Allow",` + actions + `},{"Effect":"Deny",` + actions + `,"Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"denied"}}}`,
+			"allow-untagged": `{"Effect":"Allow",` + actions + `,"Condition":{"Null":{"s3:ExistingObjectTag/test":"true"}}}`,
+		} {
+			cred := newSSEReplTestUser(t, e.bucket, "s3:DeleteObject")
+			p, err := policy.ParseConfig(strings.NewReader(fmt.Sprintf(`{"Version":"2012-10-17","Statement":[`+statements+`]}`, e.bucket)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyName := "tags-" + strings.ToLower(cred.AccessKey)
+			if _, err = globalIAMSys.SetPolicy(t.Context(), policyName, *p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = globalIAMSys.PolicyDBSet(t.Context(), cred.AccessKey, policyName, regUser, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, marker := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/marker=%t", name, marker), func(t *testing.T) {
+					object := fmt.Sprintf("tags-%s-%t", name, marker)
+					version := e.put(t, object, "", map[string]string{xhttp.AmzObjectTagging: "test=denied"})
+					before := e.snapshot(object)
+					// The drives are back when the object is locked for deletion.
+					setObjectLayer(&replicaDeleteLayer{ObjectLayer: e.z, before: func() { offline(0) }})
+					defer setObjectLayer(e.z)
+					defer offline(0)
+					for _, n := range []int{0, len(saved) - 1} {
+						offline(n)
+						rec := e.delete(t, object, "versionId="+version, replicaDeleteHeader(marker), cred)
+						offline(0)
+						if want := map[bool]int{true: http.StatusForbidden, false: http.StatusServiceUnavailable}[n == 0]; rec.Code != want {
+							t.Errorf("%d drives offline: HTTP %d: %s; want %d", n, rec.Code, rec.Body.String(), want)
+						}
+						if !reflect.DeepEqual(before, e.snapshot(object)) {
+							t.Errorf("%d drives offline: the drives changed", n)
+						}
+					}
+				})
+			}
+			// The policy works for other versions.
+			t.Run(name+"/untagged", func(t *testing.T) {
+				object := "tags-none-" + name
+				version := e.put(t, object, "", nil)
+				e.accepted(t, object, "versionId="+version, replicaDeleteHeader(false), cred)
+				if e.has(t, object, version) {
+					t.Error("version was not deleted")
+				}
+			})
 		}
 	})
 }
