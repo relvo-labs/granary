@@ -115,6 +115,8 @@ func (b *healBed) serve(t *testing.T, s *healSite) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		err := func() error {
 			switch {
+			case strings.HasPrefix(r.URL.Path, healthCheckPathPrefix):
+				return nil // the server checks from time to time if other sites are up
 			case strings.HasSuffix(r.URL.Path, "/site-replication/metainfo"):
 				name := r.URL.Query().Get("entityvalue")
 				info, err := globalSiteReplicationSys.SiteReplicationMetaInfo(r.Context(), b.obj, madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, EntityValue: s.bucket, ShowDeleted: true})
