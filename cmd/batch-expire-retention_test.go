@@ -1953,3 +1953,44 @@ func TestBatchExpireNTP(t *testing.T) {
 		}
 	})
 }
+
+// TestBatchExpireRetentionRules verifies that batch expiration takes the same
+// versions as protected as enforceRetentionForDeletion.
+func TestBatchExpireRetentionRules(t *testing.T) {
+	eval := evalBatchExpireRetention(t.Context())
+	const missing = "missing"
+	locked := 0
+	for _, canonical := range []bool{false, true} {
+		for _, mode := range []string{missing, "", "COMPLIANCE", "compliance", "GOVERNANCE", "Governance", "STRICT"} {
+			for _, until := range []string{missing, "", "tomorrow", UTCNow().Add(-time.Minute).Format(time.RFC3339), UTCNow().Add(time.Hour).Format(time.RFC3339), UTCNow().Add(time.Hour).Format(iso8601Format)} {
+				for _, hold := range []string{missing, "", "ON", "on", "OFF", "off", "YES"} {
+					for _, marker := range []bool{false, true} {
+						oi := ObjectInfo{Bucket: "bucket", Name: "object", DeleteMarker: marker, UserDefined: map[string]string{}}
+						for k, v := range map[string]string{
+							objectlock.AmzObjectLockMode:            mode,
+							objectlock.AmzObjectLockRetainUntilDate: until,
+							objectlock.AmzObjectLockLegalHold:       hold,
+						} {
+							if !canonical {
+								k = strings.ToLower(k)
+							}
+							if v != missing {
+								oi.UserDefined[k] = v
+							}
+						}
+						want := enforceRetentionForDeletion(t.Context(), oi)
+						if want {
+							locked++
+						}
+						if err := eval(oi, nil); errors.As(err, &ObjectLocked{}) != want {
+							t.Errorf("expected protected %v for %+v, got %v", want, oi.UserDefined, err)
+						}
+					}
+				}
+			}
+		}
+	}
+	if locked == 0 {
+		t.Error("expected protected versions")
+	}
+}

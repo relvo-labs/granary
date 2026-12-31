@@ -206,6 +206,8 @@ buckets with Object Lock enabled:
 - A version with incomplete or invalid lock metadata on any drive is kept and
   reported as failed. Setting a valid value while all drives are online
   replaces it.
+- With `MINIO_NTP_SERVER` set, versions with a retention are kept and reported
+  as failed while the server does not answer.
 - An object version waiting for its deletion to be replicated is kept while it
   is protected. Delete markers in that state are expired as before.
 - A version is kept as long as the copy on any drive that can be read shows

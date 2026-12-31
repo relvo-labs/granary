@@ -384,9 +384,17 @@ func (r *BatchJobExpire) walkPrefixes() []string {
 var errBatchExpireInvalidLock = errors.New("invalid retention or legal hold metadata")
 
 // checkBatchExpireLockMeta returns an error if meta has lock settings that
-// enforceRetentionForDeletion would ignore because they are not valid. Removing
-// the retention leaves both of its fields empty, which is valid.
+// the parsers would ignore because they are not valid. Removing the retention
+// leaves both of its fields empty, which is valid.
 func checkBatchExpireLockMeta(meta map[string]string) error {
+	for k := range meta {
+		for _, key := range []string{objectlock.AmzObjectLockLegalHold, objectlock.AmzObjectLockMode, objectlock.AmzObjectLockRetainUntilDate} {
+			// The parsers only know these two forms.
+			if strings.EqualFold(k, key) && k != key && k != strings.ToLower(key) {
+				return errBatchExpireInvalidLock
+			}
+		}
+	}
 	lookup := func(key string) (string, bool) { // same as the parsers
 		v, ok := meta[strings.ToLower(key)]
 		if !ok {
@@ -414,19 +422,31 @@ func checkBatchExpireLockMeta(meta map[string]string) error {
 // evalBatchExpireRetention returns ObjectLocked for a version under retention
 // or legal hold, and any other error if that cannot be determined. A batch job
 // cannot bypass governance retention.
+//
+// The rules are those of enforceRetentionForDeletion, but the time is requested
+// only once, by this function. It can take a network request, which must not be
+// repeated for every version while the objects are locked.
 func evalBatchExpireRetention(ctx context.Context) EvalRetentionBypassFn {
+	now, timeErr := objectlock.UTCNowNTP()
+	if timeErr != nil {
+		timeErr = fmt.Errorf("unable to check the retention without the time: %w", timeErr)
+		batchLogIf(ctx, timeErr)
+	}
 	return func(oi ObjectInfo, gerr error) error {
 		// An object version waiting for its deletion to be replicated is
 		// presented as a delete marker, but has data and its protection.
 		// Only object versions are erasure coded.
 		if !oi.DeleteMarker || oi.DataBlocks > 0 {
-			version := oi
-			version.DeleteMarker = false
-			if enforceRetentionForDeletion(ctx, version) {
+			ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
+			if objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn ||
+				timeErr == nil && ret.Mode.Valid() && ret.RetainUntilDate.After(now) {
 				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
 			}
 			if err := checkBatchExpireLockMeta(oi.UserDefined); err != nil {
 				return err
+			}
+			if timeErr != nil && ret.Mode.Valid() {
+				return timeErr
 			}
 		}
 		if isErrMethodNotAllowed(gerr) && (oi.DeleteMarker || !oi.VersionPurgeStatus.Empty()) {
@@ -470,12 +490,6 @@ func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versio
 		}
 		return allErrs
 	}
-	if lcfg.LockEnabled {
-		// Evaluated under the object lock, protection may have been set
-		// after the version was listed.
-		opts.EvalRetentionBypassFn = evalBatchExpireRetention(ctx)
-	}
-
 	for {
 		count := len(objsToDel)
 		if count == 0 {
@@ -483,6 +497,11 @@ func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versio
 		}
 		if count > maxDeleteList {
 			count = maxDeleteList
+		}
+		if lcfg.LockEnabled {
+			// Evaluated under the object lock, protection may have
+			// been set after the version was listed.
+			opts.EvalRetentionBypassFn = evalBatchExpireRetention(ctx)
 		}
 		_, errs := api.DeleteObjects(ctx, r.Bucket, objsToDel[:count], opts)
 		allErrs = append(allErrs, errs...)
@@ -649,9 +668,10 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 			// DeleteMultiple objects. Every version is tried up to
 			// retryAttempts times. A latest version first waits for
 			// the others, at most until their last attempt, in which
-			// it can be tried for the first time.
+			// it can be tried for the first time. So this ends once no
+			// version is left to be tried again.
 			waited := make(map[ObjectV]int)
-			for round := 1; round < 2*retryAttempts; round++ {
+			for round := 1; ; round++ {
 				select {
 				case <-ctx.Done():
 					return
@@ -809,18 +829,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 		failed        bool
 		done          bool
 	)
-	deleteMarkerCountMap := map[string]int64{}
 	pushToExpire := func() {
-		// set preObject deleteMarkerCount
-		if len(toDel) > 0 {
-			lastDelIndex := len(toDel) - 1
-			lastDel := toDel[lastDelIndex]
-			if lastDel.ExpireAll {
-				toDel[lastDelIndex].DeleteMarkerCount = deleteMarkerCountMap[lastDel.Name]
-				// delete the key
-				delete(deleteMarkerCountMap, lastDel.Name)
-			}
-		}
 		// send down filtered entries to be deleted using
 		// DeleteObjects method
 		if len(toDel) > 10 { // batch up to 10 objects/versions to be expired simultaneously.
@@ -845,9 +854,6 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 				failed = true
 				batchLogIf(ctx, result.Err)
 				continue
-			}
-			if result.Item.DeleteMarker {
-				deleteMarkerCountMap[result.Item.Name]++
 			}
 			// Apply filter to find the matching rule to apply expiry
 			// actions accordingly.
@@ -880,11 +886,15 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 					// checked one by one. They stay in one batch,
 					// which handles the latest version last.
 					expireAll = !r.mayHaveProtectedVersions()
-					toDel = append(toDel, expireObjInfo{
+					exp := expireObjInfo{
 						ObjectInfo: result.Item,
 						ExpireAll:  expireAll,
 						ExpireLast: !expireAll,
-					})
+					}
+					if expireAll && result.Item.DeleteMarker {
+						exp.DeleteMarkerCount = 1
+					}
+					toDel = append(toDel, exp)
 					continue
 				}
 			} else if prevObj.Name == result.Item.Name {
@@ -895,6 +905,9 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 						toDel = append(toDel, expireObjInfo{
 							ObjectInfo: result.Item,
 						})
+					} else if last := len(toDel) - 1; result.Item.DeleteMarker && last >= 0 && toDel[last].ExpireAll && toDel[last].Name == result.Item.Name {
+						// The entry added for the latest version.
+						toDel[last].DeleteMarkerCount++
 					}
 					continue
 				}

@@ -935,7 +935,7 @@ func (ri *batchJobInfo) countItem(size int64, dmarker, success bool, attempt int
 				ri.DeleteMarkersFailed--
 			} else {
 				ri.ObjectsFailed--
-				ri.BytesFailed += size
+				ri.BytesFailed -= size
 			}
 		}
 	} else {

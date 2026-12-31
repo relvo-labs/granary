@@ -1843,8 +1843,12 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 // before any other error.
 //
 // The version must not be deleted if there is an error, which includes a state
-// that cannot be determined reliably. Unlike getObjectInfo this never removes
-// or heals dangling versions, and tells them apart from missing ones.
+// that cannot be determined reliably. An earlier deletion that reached only some
+// drives can leave fewer copies than a read quorum. These are enough if every
+// drive answered and all copies agree.
+//
+// Unlike getObjectInfo this never removes or heals dangling versions, and tells
+// them apart from missing ones.
 func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
 	versioned := opts.Versioned
 	if opts.PrefixEnabledFn != nil {
@@ -1861,11 +1865,17 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	disks := er.getDisks()
 	metaArr, errs := readAllFileInfo(ctx, disks, "", bucket, object.ObjectName, versionID, false, false)
 	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
-	if missing > len(disks)/2 && countErrs(errs, nil) == 0 {
+	copies := countErrs(errs, nil)
+	if missing > len(disks)/2 && copies == 0 {
 		return false, nil
 	}
 
-	if err := func() error {
+	pick := func(quorum int) error {
+		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, quorum)
+		_, err := pickValidFileInfo(ctx, metaArr, modTime, etag, quorum)
+		return err
+	}
+	err = func() error {
 		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
 		if err != nil {
 			return err
@@ -1873,10 +1883,12 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		if err := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum); err != nil {
 			return err
 		}
-		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
-		_, err = pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
-		return err
-	}(); err != nil {
+		return pick(readQuorum)
+	}()
+	if err != nil && copies > 0 && copies+missing == len(disks) {
+		err = pick(copies)
+	}
+	if err != nil {
 		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
 			err = errErasureReadQuorum // some drives have it
 		}
