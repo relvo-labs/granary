@@ -673,8 +673,20 @@ Object Lock settings and replicated lifecycle expiry rules.
   this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
   because it may have been removed.
 - Adding a site now also sends the Object Lock settings of existing buckets
-  immediately, not only with the next repair.
+  immediately, not only with the next repair. Object Lock without a default
+  retention that was not changed since the bucket was created does not replace a
+  retention on another site.
+- Object Lock settings are not repaired on a site where versioning of the bucket
+  is missing, suspended or excludes prefixes. The site that tries it logs this.
+  Missing versioning is added by the site itself, and Object Lock follows with
+  the next repair. In the other cases enable versioning without exclusions.
+- Importing bucket metadata sends only the imported settings to other sites.
+  Before, all settings of the bucket were sent and replaced later changes there.
 - If two sites changed a setting at exactly the same time, all sites choose the
   same one.
+- Before the upgrade, check that tags, encryption and quota of each bucket are
+  the same on all sites. Older releases can leave a time that looks like the
+  setting was removed. If it is only present on another site and was not copied
+  yet, it could be removed there.
 - Upgrade all sites. An older release still uses the old rules for its own
   repairs, and does not report when it removed tags, encryption or quota.
