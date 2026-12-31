@@ -192,6 +192,39 @@ func sumHMAC(key []byte, data []byte) []byte {
 	return hash.Sum(nil)
 }
 
+// MinIO extension headers that change what a request writes or deletes, or how
+// it is authorized. Like x-amz-* headers they must be covered by the signature,
+// otherwise whoever holds a presigned URL could add them to it (#244). Entries
+// are lower case.
+var (
+	mustSignMinIOHeaders = []string{
+		xhttp.MinIOForceDelete,
+		xhttp.MinIOForceCreate,
+	}
+	// Signed on uploads only. x-minio-extract selects reading inside an archive,
+	// which presigned URLs may do unsigned, but makes an upload store an index.
+	mustSignMinIOUploadHeaders = []string{
+		xMinIOExtract,
+	}
+	mustSignMinIOHeaderPrefixes = []string{
+		"x-minio-source-",      // replication identity, timestamps and markers
+		"x-minio-replication-", // replication state, sealed keys and sizes
+		"x-minio-meta-",        // stored as user metadata, see userMetadataKeyPrefixes
+	}
+)
+
+// isMustSignMinIOHeader reports whether a header received with method, in any
+// letter case, is one of the MinIO extension headers that must be signed.
+func isMustSignMinIOHeader(method, header string) bool {
+	header = strings.ToLower(header)
+	isUpload := method == http.MethodPut || method == http.MethodPost
+	return slices.Contains(mustSignMinIOHeaders, header) ||
+		isUpload && slices.Contains(mustSignMinIOUploadHeaders, header) ||
+		slices.ContainsFunc(mustSignMinIOHeaderPrefixes, func(prefix string) bool {
+			return strings.HasPrefix(header, prefix)
+		})
+}
+
 // extractSignedHeaders extract signed headers from Authorization header
 func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header, APIErrorCode) {
 	reqHeaders := r.Header
@@ -203,13 +236,14 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 	}
 	// S3 requires every received x-amz-* header to be signed, except the
 	// content hash, which is already bound through the canonical payload hash.
+	// The same applies to MinIO headers that change the operation.
 	// Check names, including empty/multiple values, rather than just walking
 	// the client-declared list: an unsigned copy-source can turn PUT into COPY.
 	// Query authentication parameters are signed in the canonical query string
 	// and are deliberately not treated as received headers here.
 	for header, values := range reqHeaders {
 		header = strings.ToLower(header)
-		if !strings.HasPrefix(header, "x-amz-") || header == "x-amz-content-sha256" {
+		if (!strings.HasPrefix(header, "x-amz-") || header == "x-amz-content-sha256") && !isMustSignMinIOHeader(r.Method, header) {
 			continue
 		}
 		// Repeated verification may see our own signature-age scratch header.
