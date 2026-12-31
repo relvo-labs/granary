@@ -334,8 +334,8 @@ copies agree.
   protection, so the version is protected again as soon as it can be read.
   The same goes for a removal that returned an error. An update that
   returned an error may have set protection.
-- This includes copies that also missed a key rotation, although these aren't
-  used to read the version. Setting or removing protection updates it in them as
+- Copies that also missed a key rotation protect the version too, although they
+  aren't used to read it. Setting or removing protection updates it in them as
   well, and leaves the rest to healing.
 - The null version can be replaced. Its copies count only if they are from the
   same upload, which is known by the modification time or the data directory. If

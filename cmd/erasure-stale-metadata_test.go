@@ -1427,7 +1427,7 @@ func TestObjectLockCopyMissedRotation(t *testing.T) {
 						t.Helper()
 						for _, q := range []string{query, ""} {
 							rec := f.must(t, http.MethodGet, object, q, "", nil)
-							if got := rec.Header().Get(http.CanonicalHeaderKey(key)); got != want || rec.Body.String() != data {
+							if got := rec.Header().Get(key); got != want || rec.Body.String() != data {
 								t.Errorf("%s: GET %q: %s = %q, want %q, %d bytes", when, q, key, got, want, rec.Body.Len())
 							}
 						}
