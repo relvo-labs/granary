@@ -1175,7 +1175,25 @@ func (c *SiteReplicationSys) PeerBucketDeleteHandler(ctx context.Context, bucket
 		return errServerNotInitialized
 	}
 
+	if opts.Force {
+		// As for S3 requests, a bucket with Object Lock is only deleted if it
+		// is empty. Settings in memory may be outdated.
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+		if err != nil {
+			replLogOnceIf(ctx, fmt.Errorf("unable to read the settings of bucket %s, it is only deleted if it is empty: %w", bucket, err), "peer-delete-bucket-settings-"+bucket)
+		}
+		if err != nil || meta.ObjectLocking() {
+			opts.Force = false
+		}
+	}
+
 	if globalDNSConfig != nil {
+		if !opts.Force {
+			// Keep the DNS entry of a bucket that cannot be deleted.
+			if err := checkBucketEmpty(ctx, objAPI, bucket); err != nil {
+				return err
+			}
+		}
 		if err := globalDNSConfig.Delete(bucket); err != nil {
 			return err
 		}
@@ -5139,31 +5157,37 @@ func (c *SiteReplicationSys) healBucket(ctx context.Context, objAPI ObjectLayer,
 			}
 		}
 	}
-	// Mark buckets deleted on remaining peers
+	// Mark buckets deleted on remaining peers. A site may keep its bucket, for
+	// example if Object Lock is enabled and it is not empty. Go on with the others.
+	var errs []error
 	if deleteOp == MarkDelete {
 		for _, dID := range withB {
 			peerName := info.Sites[dID].Name
+			var err error
 			if dID == globalDeploymentID() {
-				err := c.PeerBucketDeleteHandler(ctx, bucket, DeleteBucketOptions{
+				err = c.PeerBucketDeleteHandler(ctx, bucket, DeleteBucketOptions{
 					Force: true,
 				})
 				if err != nil {
-					return c.annotateErr(deleteBucket, fmt.Errorf("error healing bucket for site replication %w from %s -> %s",
+					err = c.annotateErr(deleteBucket, fmt.Errorf("error healing bucket for site replication %w from %s -> %s",
 						err, latestPeerName, peerName))
 				}
 			} else {
-				admClient, err := c.getAdminClient(ctx, dID)
-				if err != nil {
-					return c.annotateErr(configureReplication, fmt.Errorf("unable to use admin client for %s: %w", dID, err))
+				admClient, aerr := c.getAdminClient(ctx, dID)
+				if aerr != nil {
+					err = c.annotateErr(configureReplication, fmt.Errorf("unable to use admin client for %s: %w", dID, aerr))
+				} else {
+					err = c.annotatePeerErr(peerName, deleteBucket, admClient.SRPeerBucketOps(ctx, bucket, madmin.ForceDeleteBucketBktOp, nil))
 				}
-				if err = admClient.SRPeerBucketOps(ctx, bucket, madmin.ForceDeleteBucketBktOp, nil); err != nil {
-					return c.annotatePeerErr(peerName, deleteBucket, err)
-				}
+			}
+			if err != nil {
+				replLogOnceIf(ctx, fmt.Errorf("unable to delete bucket %s, which was deleted on %s: %w", bucket, latestPeerName, err), "heal-bucket-delete-"+dID+"-"+bucket)
+				errs = append(errs, err)
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (c *SiteReplicationSys) healBucketReplicationConfig(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo, opts *validateReplicationDestinationOptions) error {

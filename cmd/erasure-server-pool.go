@@ -2202,6 +2202,34 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 	return nil
 }
 
+// checkBucketEmpty returns BucketNotEmpty if the bucket has any version,
+// including delete markers.
+func checkBucketEmpty(ctx context.Context, objAPI ObjectLayer, bucket string) error {
+	results := make(chan itemOrErr[ObjectInfo])
+
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	err := objAPI.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1})
+	if err != nil {
+		s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, err))
+		return toObjectErr(err, bucket)
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r, found := <-results:
+		if found {
+			if r.Err != nil {
+				s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, r.Err))
+				return toObjectErr(r.Err, bucket)
+			}
+			return toObjectErr(errVolumeNotEmpty, bucket)
+		}
+	}
+	return nil
+}
+
 // DeleteBucket - deletes a bucket on all serverPools simultaneously,
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
@@ -2227,27 +2255,8 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 
 	if !opts.Force {
-		results := make(chan itemOrErr[ObjectInfo])
-
-		ctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		err := z.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1})
-		if err != nil {
-			s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, err))
-			return toObjectErr(err, bucket)
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case r, found := <-results:
-			if found {
-				if r.Err != nil {
-					s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, r.Err))
-					return toObjectErr(r.Err, bucket)
-				}
-				return toObjectErr(errVolumeNotEmpty, bucket)
-			}
+		if err := checkBucketEmpty(ctx, z, bucket); err != nil {
+			return err
 		}
 
 		// Always pass force to the lower level

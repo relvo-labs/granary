@@ -329,7 +329,9 @@ func TestPeerDeleteBucketObjectLockRequest(t *testing.T) {
 		"bucket=.%2f" + bucket + "&operation=" + force,
 	} {
 		rec := recreateRequest(t, b.router, http.MethodPut, adminPathPrefix+adminAPIVersionPrefix+"/site-replication/peer/bucket-ops?"+query, "", http.Header{xhttp.MinIOForceDelete: {"true"}}, b.cred)
-		if rec.Code == http.StatusOK && !strings.HasPrefix(query, "bucket=other-bucket") {
+		// Deleting a bucket that does not exist succeeds, as before.
+		other := strings.HasPrefix(query, "bucket=other-bucket") || strings.HasPrefix(query, "bucket="+strings.ToUpper(bucket))
+		if rec.Code == http.StatusOK && !other {
 			t.Errorf("%s: HTTP %d", query, rec.Code)
 		}
 		b.unchanged(t, bucket, before)
