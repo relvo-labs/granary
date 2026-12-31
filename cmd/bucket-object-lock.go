@@ -161,6 +161,55 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 	return nil
 }
 
+// replicaDeleteTarget returns the stored version that a delete sent by replication would
+// remove or replace, for enforceRetentionBypassForDelete. It is empty if there is none.
+// The delete must not proceed if there is an error, because the version cannot be read.
+// It must be called under the object lock, as an EvalRetentionBypassFn: oi and gerr
+// describe the object in the pool that it is about to be deleted from.
+//
+// What the request says about itself does not matter: a delete marker may be replicated
+// to a version ID that does not exist yet, but not to that of a protected version (#195).
+// The version is looked up in all pools if the given one doesn't have it, because a
+// delete marker created there would hide it.
+func replicaDeleteTarget(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions, oi ObjectInfo, gerr error) (ObjectInfo, error) {
+	versionID := opts.VersionID
+	if versionID == "" {
+		if opts.Versioned {
+			return ObjectInfo{}, nil // only adds a delete marker with a new version ID
+		}
+		// Replaces the null version, which need not be the latest one in oi.
+		versionID = nullVersionID
+		if oi.VersionID != "" && oi.VersionID != nullVersionID {
+			oi = ObjectInfo{}
+		}
+	}
+
+	if oi.Name == "" {
+		if rcfg, err := globalBucketObjectLockSys.Get(bucket); err == nil && !rcfg.LockEnabled {
+			return ObjectInfo{}, nil
+		}
+		if gerr != nil && !isErrObjectNotFound(gerr) && !isErrVersionNotFound(gerr) {
+			return ObjectInfo{}, gerr
+		}
+		oi, gerr = objectAPI.GetObjectInfo(ctx, bucket, object, ObjectOptions{
+			VersionID:        versionID,
+			Versioned:        opts.Versioned,
+			VersionSuspended: opts.VersionSuspended,
+			NoLock:           true,
+		})
+	}
+	if oi.Name != "" {
+		// The version was read. An error only says that it is a delete marker, which has
+		// no lock, or that its deletion waits to be replicated. In that case it looks like
+		// a delete marker too, but still has its content and its lock.
+		return oi, nil
+	}
+	if gerr != nil && !isErrObjectNotFound(gerr) && !isErrVersionNotFound(gerr) {
+		return ObjectInfo{}, gerr
+	}
+	return ObjectInfo{}, nil
+}
+
 // remainingRetentionDays returns the s3:object-lock-remaining-retention-days value for a
 // retention that is applied at now: the days left, rounded up, or 0 if the retention is
 // removed (zero date) or has expired. The date is used with the precision it is stored with

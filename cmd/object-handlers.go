@@ -3105,14 +3105,17 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	vID := opts.VersionID
 	if replica {
 		opts.SetReplicaStatus(replication.Replica)
-		if opts.VersionPurgeStatus().Empty() {
-			// opts.VersionID holds delete marker version ID to replicate and not yet present on disk
-			vID = ""
-		}
 	}
 	opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) (err error) {
 		err = nil
-		if vID != "" {
+		check := vID != ""
+		if replica || opts.ReplicationRequest {
+			if goi, err = replicaDeleteTarget(ctx, objectAPI, bucket, object, opts, goi, gerr); err != nil {
+				return err
+			}
+			check, gerr = true, nil
+		}
+		if check {
 			authReq := r.Clone(r.Context())
 			setExistingObjectTags(authReq, goi.UserTags)
 			err := enforceRetentionBypassForDelete(ctx, authReq, bucket, ObjectToDelete{
@@ -3130,8 +3133,16 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	deleteObject := objectAPI.DeleteObject
 
+	deleteOpts := opts
+	if opts.VersionID != "" && !opts.DeleteMarker {
+		// A replication request only goes to the pool with the latest version. That is
+		// needed to choose a pool for a delete marker, but the version to delete can be in
+		// another pool. It would be kept there, protected or not, and reported as deleted.
+		deleteOpts.ReplicationRequest = false
+	}
+
 	// http://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectDELETE.html
-	objInfo, err := deleteObject(ctx, bucket, object, opts)
+	objInfo, err := deleteObject(ctx, bucket, object, deleteOpts)
 	if err != nil {
 		if _, ok := err.(BucketNotFound); ok {
 			// When bucket doesn't exist specially handle it.

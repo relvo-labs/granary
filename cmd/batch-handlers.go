@@ -208,7 +208,7 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		versionID = ""
 	}
 	if srcObjInfo.DeleteMarker {
-		_, err := api.DeleteObject(ctx, tgtBucket, tgtObject, ObjectOptions{
+		opts := ObjectOptions{
 			VersionID: versionID,
 			// Since we are preserving a delete marker, we have to make sure this is always true.
 			// regardless of the current configuration of the bucket we must preserve all versions
@@ -217,7 +217,17 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 			MTime:              srcObjInfo.ModTime,
 			DeleteMarker:       srcObjInfo.DeleteMarker,
 			ReplicationRequest: true,
+		}
+		// The delete marker must not replace a protected version (#195). There is no
+		// request that could ask to bypass governance.
+		opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) error {
+			target, err := replicaDeleteTarget(ctx, api, tgtBucket, tgtObject, opts, goi, gerr)
+			if err != nil {
+				return err
+			}
+			return enforceRetentionBypassForDelete(ctx, &http.Request{}, tgtBucket, ObjectToDelete{}, target, nil)
 		})
+		_, err := api.DeleteObject(ctx, tgtBucket, tgtObject, opts)
 		return err
 	}
 

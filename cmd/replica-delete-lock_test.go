@@ -7,7 +7,11 @@ package cmd
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -77,7 +81,11 @@ func replicaDeleteRun(t *testing.T, fn func(t *testing.T, e *replicaDeleteEnv)) 
 		t.Fatal(err)
 	}
 	run("Pools/latest", obj, bucket, router, 0)
-	run("Pools/other", obj, bucket, router, 1)
+	other := getRandomBucketName()
+	if err = obj.MakeBucket(ctx, other, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	run("Pools/other", obj, other, router, 1)
 }
 
 func (e *replicaDeleteEnv) putIn(t *testing.T, pool int, object, version string, age time.Duration, lock map[string]string) string {
@@ -181,12 +189,21 @@ func (e *replicaDeleteEnv) delete(t *testing.T, object, query string, header htt
 // refused deletes a protected version and checks that nothing changed.
 func (e *replicaDeleteEnv) refused(t *testing.T, object, version, query string, header http.Header, cred auth.Credentials) {
 	t.Helper()
+	e.refusedWith(t, object, version, query, header, cred, "")
+}
+
+// refusedWith is refused with another error than the WORM rejection.
+func (e *replicaDeleteEnv) refusedWith(t *testing.T, object, version, query string, header http.Header, cred auth.Credentials, code string) {
+	t.Helper()
 	state, versions := e.state(t, object, version), e.versions(t, object)
 	rec := e.delete(t, object, query, header, cred)
-	if rec.Code == http.StatusNoContent {
-		t.Errorf("HTTP %d; want existing WORM rejection", rec.Code)
-	} else {
+	switch {
+	case rec.Code == http.StatusNoContent:
+		t.Errorf("HTTP %d; want a rejection", rec.Code)
+	case code == "":
 		replicaRepairLocked(t, rec)
+	case mpReplicaErrorCode(t, rec) != code:
+		t.Errorf("HTTP %d: %s; want %s", rec.Code, rec.Body.String(), code)
 	}
 	if after := e.versions(t, object); !reflect.DeepEqual(versions, after) {
 		t.Errorf("versions changed from %v to %v", versions, after)
@@ -311,7 +328,14 @@ func TestAPIReplicaDeleteLockedRequests(t *testing.T) {
 				t.Run(lockName+"/header/"+name, func(t *testing.T) {
 					object := "header-" + lockName + "-" + name
 					version := e.put(t, object, "", lock)
-					e.refused(t, object, version, "versionId="+version, header, e.cred)
+					code := ""
+					switch {
+					case strings.HasPrefix(name, "marker-"): // header is signed once
+						code = "SignatureDoesNotMatch"
+					case name == "bypass-unpermitted" && lockName == "governance":
+						code = "AccessDenied"
+					}
+					e.refusedWith(t, object, version, "versionId="+version, header, e.cred, code)
 				})
 			}
 			for name, query := range map[string]func(version string) string{
@@ -439,6 +463,36 @@ func TestAPIReplicaDeleteUnprotected(t *testing.T) {
 	})
 }
 
+// DeleteObjects has no replicas: whoever may replicate deletes is an ordinary
+// caller there, whatever the headers say.
+func TestAPIReplicaDeleteObjectsLocked(t *testing.T) {
+	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		for lockName, lock := range replicaDeleteLocks() {
+			for _, target := range replicaDeleteTargets {
+				t.Run(lockName+"/"+target.name, func(t *testing.T) {
+					object := fmt.Sprintf("bulk-%s-%s%s", lockName, target.name, target.suffix)
+					version := e.put(t, object, target.version, lock)
+					state, versions := e.state(t, object, version), e.versions(t, object)
+					body := []byte(fmt.Sprintf(`<Delete><Object><Key>%s</Key><VersionId>%s</VersionId></Object></Delete>`, object, version))
+					sum := md5.Sum(body)
+					h := replicaDeleteHeader(true)
+					h.Set(xhttp.ContentMD5, base64.StdEncoding.EncodeToString(sum[:]))
+					rec := mpReplicaDo(t, e.router, http.MethodPost, getMultiDeleteObjectURL("", e.bucket), body, h, e.cred)
+					if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Object is WORM protected") {
+						t.Errorf("HTTP %d: %s", rec.Code, rec.Body.String())
+					}
+					if after := e.versions(t, object); !reflect.DeepEqual(versions, after) {
+						t.Errorf("versions changed from %v to %v", versions, after)
+					}
+					if after := e.state(t, object, version); !reflect.DeepEqual(state, after) {
+						t.Errorf("version changed from %+v to %+v", state, after)
+					}
+				})
+			}
+		}
+	})
+}
+
 // With suspended versioning a delete without version ID replaces the null
 // version by a delete marker, even if that isn't the latest version.
 func TestAPIReplicaDeleteLockedSuspended(t *testing.T) {
@@ -478,6 +532,69 @@ func TestAPIReplicaDeleteLockedSuspended(t *testing.T) {
 				}
 			}
 		})
+	})
+}
+
+// A batch job that pulls from a remote bucket replicates its delete markers
+// without a request.
+func TestBatchReplicaDeleteLocked(t *testing.T) {
+	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		pull := func(object, version, from string) error {
+			var job BatchJobReplicateV1
+			job.Source.Type, job.Source.Bucket = BatchJobReplicateResourceType(from), "remote"
+			job.Target.Type, job.Target.Bucket = BatchJobReplicateResourceMinIO, e.bucket
+			return job.ReplicateFromSource(t.Context(), e.z, nil, ObjectInfo{
+				Bucket: "remote", Name: object, VersionID: version, DeleteMarker: true, ModTime: UTCNow(),
+			}, false)
+		}
+		const minioSource = string(BatchJobReplicateResourceMinIO)
+		for lockName, lock := range replicaDeleteLocks() {
+			for _, target := range replicaDeleteTargets {
+				for _, purging := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/purging=%t", lockName, target.name, purging), func(t *testing.T) {
+						object := fmt.Sprintf("batch-%s-%s-%t%s", lockName, target.name, purging, target.suffix)
+						version := e.put(t, object, target.version, lock)
+						if purging {
+							e.setPurge(t, object, version, replication.VersionPurgePending)
+						}
+						state, versions := e.state(t, object, version), e.versions(t, object)
+						if err := pull(object, version, minioSource); !errors.As(err, &ObjectLocked{}) {
+							t.Errorf("got %v, want ObjectLocked", err)
+						}
+						if after := e.versions(t, object); !reflect.DeepEqual(versions, after) {
+							t.Errorf("versions changed from %v to %v", versions, after)
+						}
+						if after := e.state(t, object, version); !reflect.DeepEqual(state, after) {
+							t.Errorf("version changed from %+v to %+v", state, after)
+						}
+					})
+				}
+			}
+			t.Run(lockName+"/marker", func(t *testing.T) {
+				object, marker := "batch-marker-"+lockName, mustGetUUID()
+				version := e.put(t, object, "", lock)
+				for _, name := range []string{object, "missing-" + object} {
+					if err := pull(name, marker, minioSource); err != nil {
+						t.Error(err)
+					}
+					if got := e.versions(t, name); len(got) == 0 || !strings.HasSuffix(got[0], "/"+marker+"/marker") {
+						t.Errorf("no delete marker %s: %v", marker, got)
+					}
+				}
+				// Other S3 sources have no version IDs that can be kept.
+				other := "batch-s3-" + lockName
+				e.put(t, other, "", lock)
+				if err := pull(other, version, string(BatchJobReplicateResourceS3)); err != nil {
+					t.Error(err)
+				}
+				if got := e.versions(t, other); len(got) == 0 || !strings.HasSuffix(got[0], "/marker") {
+					t.Errorf("no delete marker: %v", got)
+				}
+				if !e.has(t, object, version) {
+					t.Error("protected version was deleted")
+				}
+			})
+		}
 	})
 }
 
@@ -614,6 +731,7 @@ func TestReplicateDeleteToLockedVersion(t *testing.T) {
 			router.ServeHTTP(rw, r)
 		}), root)
 		arn := "arn:minio:replication::test:" + w.dst
+		globalBucketTargetSys.targetsMap = map[string][]madmin.BucketTarget{w.src: {{Arn: arn}}}
 		globalBucketTargetSys.arnRemotesMap = map[string]arnTarget{arn: {Client: &TargetClient{Client: w.client, Bucket: w.dst, ARN: arn}}}
 		config, err := replication.ParseConfig(strings.NewReader(`<ReplicationConfiguration><Role></Role><Rule><ID>r</ID><Status>Enabled</Status><Priority>1</Priority>` +
 			`<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>Enabled</Status></DeleteReplication>` +
@@ -710,7 +828,12 @@ func TestReplicateDeleteToLockedVersion(t *testing.T) {
 				<-queue
 
 				if tc.release != nil {
-					w.setMetadata(t, w.dst, dst, tc.release)
+					if _, err := obj.PutObjectMetadata(t.Context(), w.dst, object, ObjectOptions{VersionID: src.VersionID, Versioned: true, EvalMetadataFn: func(oi *ObjectInfo, gerr error) (ReplicateDecision, error) {
+						maps.Copy(oi.UserDefined, tc.release)
+						return ReplicateDecision{}, gerr
+					}}); err != nil {
+						t.Fatal(err)
+					}
 				} else if rec := mpReplicaDo(t, router, http.MethodDelete, getDeleteObjectURL("", w.dst, object)+"?versionId="+src.VersionID, nil, h, root); rec.Code != http.StatusNoContent {
 					t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
 				}
