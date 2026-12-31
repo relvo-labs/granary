@@ -1060,7 +1060,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			isFanOutList := http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list")
+			isFanOutList := http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(postPolicyFanOutList)
 			limit := maxMemoryBytes
 			if !isFanOutList {
 				limit = min(limit, maxFormFieldSize)
@@ -1199,30 +1199,22 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
-	// Bound decoded entries across all list parts, including repeated names.
-	const maxFanOutEntries = 1000
 	var fanOutEntries []minio.PutObjectFanOutEntry
-	for _, list := range fanOutLists {
-		dec := json.NewDecoder(strings.NewReader(list))
-		for dec.More() {
-			if len(fanOutEntries) >= maxFanOutEntries {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
-			entry, err := decodeStorageClassFanOutEntry(dec)
-			if errors.Is(err, errInvalidStorageClass) {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-				return
-			}
-			if err != nil {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
-			fanOutEntries = append(fanOutEntries, entry)
+	if len(fanOutLists) > 0 {
+		if apiErr, ok := checkFanOutPolicy(formValues.Get("Policy"), fanOutLists); !ok {
+			writeErrorResponse(ctx, w, apiErr, r.URL)
+			return
+		}
+		fanOutEntries, err = decodeFanOutLists(fanOutLists)
+		if errors.Is(err, errInvalidStorageClass) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+			return
+		}
+		if err != nil {
+			apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+			apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
+			writeErrorResponse(ctx, w, apiErr, r.URL)
+			return
 		}
 	}
 

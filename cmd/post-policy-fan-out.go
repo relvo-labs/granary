@@ -20,7 +20,13 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"strings"
@@ -28,13 +34,116 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/tags"
+	"github.com/minio/pkg/v3/env"
 	"github.com/relvo-labs/granary/internal/amztime"
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
+	"github.com/relvo-labs/granary/internal/config"
 	"github.com/relvo-labs/granary/internal/crypto"
 	"github.com/relvo-labs/granary/internal/hash"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	"github.com/relvo-labs/granary/internal/kms"
 )
+
+const (
+	// postPolicyFanOutList is the form field with the entries to write.
+	postPolicyFanOutList = "x-minio-fanout-list"
+
+	// envPostFanOutWithoutPolicy set to "on" accepts fan-out lists that the
+	// signed POST policy doesn't mention, as earlier releases did (#196).
+	envPostFanOutWithoutPolicy = "MINIO_API_POST_FANOUT_WITHOUT_POLICY"
+
+	maxFanOutEntries = 1000
+
+	// maxFanOutEntrySize limits the JSON of one entry, since decoding needs a
+	// multiple of its size. It leaves room for the longest key, ten of the
+	// longest tags and 2 KiB of metadata, escaped as common encoders do.
+	maxFanOutEntrySize = 32 << 10
+)
+
+// checkFanOutPolicy checks that the signed POST policy has not expired and that
+// it allows the fan-out list. The list is only decoded after that. The handler
+// checks the policy as a whole later, together with the other form fields.
+func checkFanOutPolicy(encodedPolicy string, lists []string) (APIError, bool) {
+	policyBytes, err := base64.StdEncoding.DecodeString(encodedPolicy)
+	if err != nil {
+		return errorCodes.ToAPIErr(ErrMalformedPOSTRequest), false
+	}
+	var postPolicyForm PostPolicyForm
+	if len(policyBytes) > 0 {
+		postPolicyForm, err = parsePostPolicyForm(bytes.NewReader(policyBytes))
+		if err != nil {
+			apiErr := errorCodes.ToAPIErr(ErrPostPolicyConditionInvalidFormat)
+			apiErr.Description = fmt.Sprintf("%s '(%s)'", apiErr.Description, err)
+			return apiErr, false
+		}
+		if !postPolicyForm.Expiration.After(UTCNow()) {
+			return errorCodes.ToAPIErrWithErr(ErrAccessDenied, errPostPolicyExpired), false
+		}
+	}
+	if env.Get(envPostFanOutWithoutPolicy, config.EnableOff) == config.EnableOn {
+		return APIError{}, true
+	}
+	if err = checkFanOutListCondition(lists, postPolicyForm); err != nil {
+		return errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), false
+	}
+	return APIError{}, true
+}
+
+// checkFanOutListCondition applies the policy to the fan-out list like
+// checkPostPolicy does to other form fields. The list can have many MiB, so
+// it must not become part of an error.
+func checkFanOutListCondition(lists []string, postPolicyForm PostPolicyForm) error {
+	if len(lists) > 1 {
+		return fmt.Errorf("Invalid according to Policy: %s has multiple values", postPolicyFanOutList)
+	}
+	found := false
+	for _, policy := range postPolicyForm.Conditions.Policies {
+		if policy.Key != "$"+postPolicyFanOutList {
+			continue
+		}
+		if !checkPolicyCond(policy.Operator, lists[0], policy.Value) {
+			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s]", policy.Operator, policy.Key)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("Each form field that you specify in a form must appear in the list of policy conditions. %q not specified in the policy.", postPolicyFanOutList)
+	}
+	return nil
+}
+
+// decodeFanOutLists decodes the entries of all lists. It returns
+// multipart.ErrMessageTooLarge if there are too many or if one is too large.
+func decodeFanOutLists(lists []string) ([]minio.PutObjectFanOutEntry, error) {
+	var entries []minio.PutObjectFanOutEntry
+	for _, list := range lists {
+		for {
+			// Whitespace between entries doesn't count towards their size.
+			list = strings.TrimLeft(list, " \t\r\n")
+			// The decoder copies what it reads, so don't offer it more than the
+			// largest entry. The extra byte reveals a larger one.
+			window := list[:min(len(list), maxFanOutEntrySize+1)]
+			dec := json.NewDecoder(strings.NewReader(window))
+			if !dec.More() {
+				break
+			}
+			if len(entries) >= maxFanOutEntries {
+				return nil, multipart.ErrMessageTooLarge
+			}
+			entry, err := decodeStorageClassFanOutEntry(dec)
+			if dec.InputOffset() > maxFanOutEntrySize ||
+				(errors.Is(err, io.ErrUnexpectedEOF) && len(window) > maxFanOutEntrySize) {
+				return nil, multipart.ErrMessageTooLarge
+			}
+			if err != nil {
+				return nil, err
+			}
+			entries = append(entries, entry)
+			list = list[dec.InputOffset():]
+		}
+	}
+	return entries, nil
+}
 
 type fanOutOptions struct {
 	Kind     crypto.Type
