@@ -659,12 +659,22 @@ func testAPIMinIOHeadersCompatibility(obj ObjectLayer, instance, bucket string, 
 		if got := minioHeaderVersions(t, obj, bucket, prefix); !slices.Equal(got, want) {
 			t.Errorf("denied anonymous delete left %v, want %v", got, want)
 		}
-		bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(fmt.Sprintf(
-			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}]}`, bucket)), bucket)
-		if err != nil {
-			t.Fatal(err)
+		allow := func(statements string) {
+			t.Helper()
+			bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[`+statements+`]}`), bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			minioHeaderVersioning(bucket, bp)
 		}
-		minioHeaderVersioning(bucket, bp)
+		// A force-delete needs both permissions (#199).
+		deleteObject := fmt.Sprintf(`{"Effect":"Allow","Principal":"*","Action":["s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}`, bucket)
+		allow(deleteObject)
+		minioHeaderRejected(t, do(), ErrAccessDenied)
+		if got := minioHeaderVersions(t, obj, bucket, prefix); !slices.Equal(got, want) {
+			t.Errorf("denied anonymous delete left %v, want %v", got, want)
+		}
+		allow(deleteObject + fmt.Sprintf(`,{"Effect":"Allow","Principal":"*","Action":["s3:ForceDeleteBucket"],"Resource":["arn:aws:s3:::%s"]}`, bucket))
 		if rec := do(); rec.Code != http.StatusNoContent {
 			t.Fatalf("allowed anonymous delete: HTTP %d %s", rec.Code, rec.Body)
 		}
