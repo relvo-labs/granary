@@ -26,7 +26,9 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/config/dns"
+	"github.com/relvo-labs/granary/internal/event"
 	xhttp "github.com/relvo-labs/granary/internal/http"
+	"github.com/relvo-labs/granary/internal/store"
 )
 
 const (
@@ -592,6 +594,107 @@ func TestMakeBucketRecreateRepairsVolumes(t *testing.T) {
 	})
 }
 
+// recreateEventTarget receives bucket notifications.
+type recreateEventTarget struct {
+	id     event.TargetID
+	events chan event.Event
+}
+
+func (e recreateEventTarget) ID() event.TargetID            { return e.id }
+func (e recreateEventTarget) IsActive() (bool, error)       { return true, nil }
+func (e recreateEventTarget) SendFromStore(store.Key) error { return nil }
+func (e recreateEventTarget) Close() error                  { return nil }
+func (e recreateEventTarget) Store() event.TargetStore      { return nil }
+func (e recreateEventTarget) Save(ev event.Event) error {
+	e.events <- ev
+	return nil
+}
+
+// After a start without the volumes of a bucket, force create also puts its
+// notification rules and replication targets into effect.
+func TestMakeBucketRecreateLoadsRules(t *testing.T) {
+	recreateTest(t, func(t *testing.T, obj ObjectLayer, router http.Handler) {
+		force := http.Header{xhttp.MinIOForceCreate: {"true"}}
+		target := recreateEventTarget{id: event.TargetID{ID: "1", Name: "webhook"}, events: make(chan event.Event, 10)}
+		if err := globalEventNotifier.targetList.Add(target); err != nil {
+			t.Fatal(err)
+		}
+		defer globalEventNotifier.targetList.Remove(event.NewTargetIDSet(target.id))
+		// Tests do not run the workers for asynchronous events.
+		syncEvents := func(on bool) (before bool) {
+			globalAPIConfig.mu.Lock()
+			defer globalAPIConfig.mu.Unlock()
+			before, globalAPIConfig.syncEvents = globalAPIConfig.syncEvents, on
+			return before
+		}
+		defer syncEvents(syncEvents(true))
+		forget := func(t *testing.T, bucket string) {
+			t.Helper()
+			for _, dir := range recreateDrives(obj) {
+				if err := os.RemoveAll(path.Join(dir, bucket)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			globalBucketMetadataSys.Remove(bucket)
+			globalEventNotifier.RemoveNotification(bucket)
+			globalBucketTargetSys.Delete(bucket)
+		}
+		recreate := func(t *testing.T, bucket string) {
+			t.Helper()
+			if rec := recreateRequest(t, router, http.MethodPut, getMakeBucketURL("", bucket), "", force, globalActiveCred); rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+			}
+		}
+		put := func(t *testing.T, bucket, object string) {
+			t.Helper()
+			if rec := recreateRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, object), "data", nil, globalActiveCred); rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+			}
+		}
+
+		t.Run("notification", func(t *testing.T) {
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{})
+			const config = `<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>1</Id><Event>s3:ObjectCreated:*</Event><Queue>arn:minio:sqs::1:webhook</Queue></QueueConfiguration></NotificationConfiguration>`
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketNotificationConfig, []byte(config)); err != nil {
+				t.Fatal(err)
+			}
+			globalEventNotifier.set(bucket, recreateLoad(t, obj, bucket))
+			for _, object := range []string{"before", "after"} {
+				if object == "after" {
+					forget(t, bucket)
+					recreate(t, bucket)
+				}
+				put(t, bucket, object)
+				select {
+				case ev := <-target.events:
+					if ev.S3.Bucket.Name != bucket || ev.S3.Object.Key != object {
+						t.Errorf("event for %s/%s", ev.S3.Bucket.Name, ev.S3.Object.Key)
+					}
+				default:
+					t.Errorf("no event was sent for the object %q", object)
+				}
+			}
+		})
+
+		t.Run("targets", func(t *testing.T) {
+			bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+			recreateConfigure(t, bucket)
+			forget(t, bucket)
+			recreate(t, bucket)
+			if targets, err := globalBucketTargetSys.ListBucketTargets(t.Context(), bucket); err != nil || len(targets.Targets) != 1 {
+				t.Errorf("replication targets: %v (%v)", targets, err)
+			}
+
+			// Settings that stay in memory do not touch what is in effect.
+			globalBucketTargetSys.Delete(bucket)
+			recreate(t, bucket)
+			if targets, err := globalBucketTargetSys.ListBucketTargets(t.Context(), bucket); err == nil {
+				t.Errorf("replication targets were loaded again: %v", targets)
+			}
+		})
+	})
+}
+
 // Settings in legacy files are migrated and kept. Without any settings the
 // bucket is initialized as requested; its objects stay.
 func TestMakeBucketRecreateWithoutMetadata(t *testing.T) {
@@ -653,8 +756,21 @@ func TestMakeBucketRecreateUnfinishedMigration(t *testing.T) {
 		if err := saveConfig(t.Context(), obj, path.Join(bucketMetaPrefix, bucket, objectLockConfig), []byte(recreateLockXML)); err != nil {
 			t.Fatal(err)
 		}
+		// The legacy file must be readable, as for a regular load.
+		restore := recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI {
+			return recreateFailDisk{StorageAPI: d, object: path.Join(bucketMetaPrefix, bucket, objectLockConfig), err: errFaultyDisk}
+		})
+		err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{ForceCreate: true})
+		restore()
+		if err == nil {
+			t.Error("read failure was ignored")
+		}
 		if err := obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{ForceCreate: true}); err != nil {
 			t.Fatal(err)
+		}
+		// Look at the memory first, the getters below load what is missing.
+		if meta, err := globalBucketMetadataSys.Get(bucket); err != nil || !meta.ObjectLocking() || !meta.Versioning() {
+			t.Errorf("in memory: lock %t, versioning %t (%v)", meta.ObjectLocking(), meta.Versioning(), err)
 		}
 		if lock, err := globalBucketObjectLockSys.Get(bucket); err != nil || !lock.LockEnabled || !globalBucketVersioningSys.Enabled(bucket) {
 			t.Errorf("lock %t (%v), versioning %t", lock.LockEnabled, err, globalBucketVersioningSys.Enabled(bucket))
@@ -1565,4 +1681,77 @@ func TestMakeBucketRecreateNewPool(t *testing.T) {
 	if !bytes.Equal(disk, recreateMetaOnDisk(t, obj, bucket)) {
 		t.Error("metadata changed")
 	}
+}
+
+// recreateFullDisk reports to be almost full.
+type recreateFullDisk struct{ StorageAPI }
+
+func (d recreateFullDisk) DiskInfo(ctx context.Context, opts DiskInfoOptions) (DiskInfo, error) {
+	info, err := d.StorageAPI.DiskInfo(ctx, opts)
+	info.Total, info.Used, info.Free = 1000, 990, 10
+	return info, err
+}
+
+// Pools can disagree: the latest metadata is empty in one that takes no new
+// data, and another one has older settings. This cannot be resolved by trying.
+func TestMakeBucketRecreateDisagreeingPools(t *testing.T) {
+	resetTestGlobals()
+	defer resetTestGlobals()
+	dirs, err := getRandomDisks(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots(dirs)
+	pools := append(mustGetPoolEndpoints(0, dirs[:4]...), mustGetPoolEndpoints(1, dirs[4:]...)...)
+	obj, _, err := initObjectLayer(t.Context(), pools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(context.Background())
+	setObjectLayer(obj)
+	bucket := recreateMakeBucket(t, obj, MakeBucketOptions{LockEnabled: true})
+	older := recreateMetaOnDisk(t, obj, bucket)
+	if err := deleteConfig(t.Context(), obj, recreateMetaPath(bucket)); err != nil {
+		t.Fatal(err)
+	}
+	globalBucketMetadataSys.Remove(bucket)
+	pool := obj.(*erasureServerPools).serverPools
+	if err := saveConfig(t.Context(), pool[1], recreateMetaPath(bucket), older); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveConfig(t.Context(), pool[0], recreateMetaPath(bucket), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(t.Context(), obj, recreateMetaPath(bucket)); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("this test needs an empty file to be the latest, got %v", err)
+	}
+	defer recreateWrapDisks(t, obj, 0, func(d StorageAPI) StorageAPI { return recreateFullDisk{d} })()
+
+	made := new(atomic.Int32)
+	defer recreateOnMakeVolumes(obj, func() { made.Add(1) })()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	err = obj.MakeBucket(ctx, bucket, MakeBucketOptions{ForceCreate: true})
+	if ctx.Err() != nil || made.Load() > 2 {
+		t.Errorf("volumes were made %d times: %v", made.Load(), ctx.Err())
+	}
+	if apiErr := toAPIError(t.Context(), err); err == nil || apiErr.HTTPStatusCode != http.StatusServiceUnavailable {
+		t.Errorf("got %v (HTTP %d), want an error to retry", err, apiErr.HTTPStatusCode)
+	}
+	if got, err := readConfig(t.Context(), pool[1], recreateMetaPath(bucket)); err != nil || !bytes.Equal(got, older) {
+		t.Errorf("older settings were overwritten (%v)", err)
+	}
+	if got, err := readConfig(t.Context(), pool[0], recreateMetaPath(bucket)); !errors.Is(err, errConfigNotFound) {
+		t.Errorf("empty metadata was replaced by %q (%v)", got, err)
+	}
+	if !recreateBucketExists(obj, bucket) {
+		t.Error("bucket was deleted")
+	}
+	// The bucket name lock is free again.
+	lk := obj.NewNSLock(minioMetaTmpBucket, bucket+".lck")
+	lkctx, err := lk.GetLock(t.Context(), newDynamicTimeout(5*time.Second, time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk.Unlock(lkctx)
 }
