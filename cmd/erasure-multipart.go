@@ -815,6 +815,12 @@ func (er erasureObjects) GetMultipartInfo(ctx context.Context, bucket, object, u
 		return result, toObjectErr(err, bucket, object, uploadID)
 	}
 
+	result.VersionID = fi.VersionID
+	// XL represents a persisted null version with an empty UUID/string.
+	// Completion must check that version, not treat it as a new-version write.
+	if result.VersionID == "" {
+		result.VersionID = nullVersionID
+	}
 	result.UserDefined = cloneMSS(fi.Metadata)
 	return result, nil
 }
@@ -1094,6 +1100,13 @@ func objPartToPartErr(part ObjectPartInfo) error {
 //
 // Implements S3 compatible Complete multipart API.
 func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket string, object string, uploadID string, parts []CompletePart, opts ObjectOptions) (oi ObjectInfo, err error) {
+	return er.completeMultipartUpload(ctx, bucket, object, uploadID, parts, opts, nil)
+}
+
+// completeMultipartUpload implements CompleteMultipartUpload. restored is only
+// set to complete the restore of a transitioned version, and lists its parts.
+// They are stored as they are, since only their content has been uploaded.
+func (er erasureObjects) completeMultipartUpload(ctx context.Context, bucket string, object string, uploadID string, parts []CompletePart, opts ObjectOptions, restored []ObjectPartInfo) (oi ObjectInfo, err error) {
 	if !opts.NoAuditLog {
 		auditObjectErasureSet(ctx, "CompleteMultipartUpload", object, &er)
 	}
@@ -1316,7 +1329,7 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 
 		// All parts except the last part has to be at least 5MB.
-		if (i < len(parts)-1) && !isMinAllowedPartSize(currentFI.Parts[partIdx].ActualSize) {
+		if restored == nil && (i < len(parts)-1) && !isMinAllowedPartSize(currentFI.Parts[partIdx].ActualSize) {
 			return oi, PartTooSmall{
 				PartNumber: part.PartNumber,
 				PartSize:   expPart.ActualSize,
@@ -1339,6 +1352,9 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 			Index:      expPart.Index,
 			Checksums:  nil, // Not transferred since we do not need it.
 		}
+	}
+	if restored != nil {
+		fi.Parts = restored
 	}
 
 	if opts.WantChecksum != nil {
@@ -1399,11 +1415,14 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	}
 
 	// Save the consolidated actual size.
-	if opts.ReplicationRequest {
+	switch {
+	case restored != nil:
+		// Already part of the metadata of the restored version, if known.
+	case opts.ReplicationRequest:
 		if v := opts.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"]; v != "" {
 			fi.Metadata[ReservedMetadataPrefix+"actual-size"] = v
 		}
-	} else {
+	default:
 		fi.Metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(objectActualSize, 10)
 	}
 

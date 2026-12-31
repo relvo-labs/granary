@@ -46,6 +46,7 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/config/storageclass"
 	"github.com/relvo-labs/granary/internal/crypto"
+	"github.com/relvo-labs/granary/internal/etag"
 	"github.com/relvo-labs/granary/internal/event"
 	"github.com/relvo-labs/granary/internal/hash"
 	xhttp "github.com/relvo-labs/granary/internal/http"
@@ -1187,6 +1188,22 @@ func replicateObject(ctx context.Context, ri ReplicateObjectInfo, objectAPI Obje
 	}
 }
 
+// replicationSourceETag returns the ETag to compare with the replica and to send
+// to it. Empty and compressed objects are read with the ETag as stored, which is
+// sealed if they are encrypted, whereas the target returns the unsealed one.
+// The target cannot use a sealed ETag, so return none if unsealing fails. SSE-C
+// objects are replicated as stored.
+func replicationSourceETag(objInfo ObjectInfo) string {
+	if kind, ok := crypto.IsEncrypted(objInfo.UserDefined); !ok || kind == crypto.SSEC || len(objInfo.ETag) <= 32 {
+		return objInfo.ETag
+	}
+	unsealed := getDecryptedETag(http.Header{}, objInfo, false)
+	if tag, err := etag.Parse(unsealed); err == nil && tag.IsEncrypted() {
+		return ""
+	}
+	return unsealed
+}
+
 // replicateObject replicates object data for specified version of the object to destination bucket
 // The source object is then updated to reflect the replication status.
 func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI ObjectLayer, tgt *TargetClient) (rinfo replicatedTargetInfo) {
@@ -1249,6 +1266,7 @@ func (ri ReplicateObjectInfo) replicateObject(ctx context.Context, objectAPI Obj
 	defer gr.Close()
 
 	objInfo := gr.ObjInfo
+	objInfo.ETag = replicationSourceETag(objInfo)
 
 	// make sure we have the latest metadata for metrics calculation
 	rinfo.PrevReplicationStatus = objInfo.TargetReplicationStatus(tgt.ARN)
@@ -1410,6 +1428,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 	defer gr.Close()
 
 	objInfo := gr.ObjInfo
+	objInfo.ETag = replicationSourceETag(objInfo)
 
 	// make sure we have the latest metadata for metrics calculation
 	rinfo.PrevReplicationStatus = objInfo.TargetReplicationStatus(tgt.ARN)

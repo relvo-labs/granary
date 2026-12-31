@@ -1259,6 +1259,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// s3:ReplicateObject, as for PutObject (CVE-2026-55800, #138).
 		actions = append(actions, policy.ReplicateObjectAction)
 	}
+	postGovernanceBypass := ErrAccessDenied
 	for i, target := range authTargets {
 		authReq := r.Clone(r.Context())
 		var entryMetadata map[string]string
@@ -1335,6 +1336,14 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 			return
+		}
+		if len(fanOutEntries) == 0 && objectlock.IsObjectLockGovernanceBypassSet(r.Header) {
+			// Use the authenticated POST principal and the same effective
+			// destination conditions as PutObject authorization above.
+			args.Action = policy.BypassGovernanceRetentionAction
+			if globalIAMSys.IsAllowed(args) {
+				postGovernanceBypass = ErrNone
+			}
 		}
 		if len(fanOutEntries) > 0 {
 			retPerms, holdPerms := ErrNone, ErrNone
@@ -1455,6 +1464,24 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if err != nil {
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
+	}
+	if len(fanOutEntries) == 0 {
+		// Ordinary POST is a content write to opts.VersionID. Outer lock
+		// metadata headers are not stored by POST; only its bypass header
+		// participates in checking the existing destination version.
+		lockReq := r.Clone(r.Context())
+		lockReq.Header = make(http.Header)
+		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
+			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
+		}
+		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+			opts:             &opts,
+			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
+		}); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 	opts.WantChecksum = checksum
 
