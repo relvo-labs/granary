@@ -257,7 +257,8 @@ hold. Earlier releases skipped the check for every delete marked `REPLICA`. The
 check looks at the stored version while the object is locked, not at what the
 request says about it. It reads the copies on all drives of all server pools
 before anything is deleted: if one copy is protected, or the state of the version
-cannot be determined, all copies are kept. It covers the null version, directory
+cannot be determined, all copies are kept. Other versions of the object are kept
+too, even if too few drives have them. It covers the null version, directory
 objects, versions whose own deletion still waits to be replicated, and delete
 markers that a batch job pulls from a remote bucket. Buckets without Object Lock
 skip this check.
@@ -292,22 +293,16 @@ destination, or delete a GOVERNANCE version there with a bypass; the next attemp
 then completes. There is no way to undo the deletion on the source: to keep the
 object, copy the version from the destination to a new one.
 
-Batch replication jobs report a refused delete as a failure. Their status changed
-for this, and for all other failures too:
+Known limitations:
 
-- A job is `failed` if its last attempt could not replicate an object, a deletion
-  or a delete marker. Earlier releases retried only if an object failed, not a
-  deletion, and could report a job as complete, or as neither complete nor failed,
-  although something was missing at the destination.
-- The counters show the last attempt instead of a mix of all attempts. A failed
-  deletion is counted in `deleteMarkersFailed`.
-- A retry sends a permanent delete again instead of taking a `405` response of the
-  destination for success. Delete markers that are already there are not sent
-  again.
-
-After resolving a conflict, start a new job with a prefix that selects only the
-affected objects. Replicating a delete marker once more in a new job deletes it at
-the destination, as in earlier releases.
+- The destination also keeps a protected version when a batch replication job
+  sends the delete, but the job can still end as complete. Check the versions
+  that must be deleted at the destination separately. See
+  [issue #268](https://github.com/relvo-labs/granary/issues/268).
+- With Object Lock, a replicated delete can fail with `503` for an unprotected
+  version that some drives miss, if the others are too few to read it. Earlier
+  releases removed what was left of it. The delete succeeds once the version has
+  been healed or cleaned up.
 
 The destination decides, so upgrade it first. While its servers run different
 releases, those that are not upgraded yet still delete protected versions. The

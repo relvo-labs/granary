@@ -19,13 +19,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
@@ -1167,6 +1164,27 @@ func TestAPIReplicaDeleteUnreadableTags(t *testing.T) {
 					}
 				})
 			}
+			// The tags are as unknown if some drives miss the version for good.
+			t.Run(name+"/incomplete", func(t *testing.T) {
+				setBatchExpireStorageClass(t, pool.setDriveCount, "EC:1")
+				object := "tags-incomplete-" + name
+				version := e.put(t, object, "", map[string]string{xhttp.AmzObjectTagging: "test=denied"})
+				for _, file := range e.files(e.pool, object)[pool.setDriveCount-2:] {
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := e.snapshot(object)
+				for _, marker := range []bool{false, true} {
+					rec := e.delete(t, object, "versionId="+version, replicaDeleteHeader(marker), cred)
+					if rec.Code != http.StatusServiceUnavailable {
+						t.Errorf("marker=%t: HTTP %d: %s; want 503", marker, rec.Code, rec.Body.String())
+					}
+					if !reflect.DeepEqual(before, e.snapshot(object)) {
+						t.Errorf("marker=%t: the drives changed", marker)
+					}
+				}
+			})
 			// The policy works for other versions.
 			t.Run(name+"/untagged", func(t *testing.T) {
 				object := "tags-none-" + name
@@ -1178,219 +1196,4 @@ func TestAPIReplicaDeleteUnreadableTags(t *testing.T) {
 			})
 		}
 	})
-}
-
-// A batch job that pushes to a remote bucket asks for a permanent delete again
-// when it retries: HEAD answers 405 for a delete marker, but also for a
-// protected version whose own deletion waits to be replicated.
-func TestBatchReplicateDeleteRetry(t *testing.T) {
-	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, src string, router http.Handler, _ auth.Credentials, t *testing.T) {
-		dst := getRandomBucketName()
-		if err := obj.MakeBucket(t.Context(), dst, MakeBucketOptions{LockEnabled: true, VersioningEnabled: true}); err != nil {
-			t.Fatal(err)
-		}
-		replicaRepairBucket(t, src)
-		replicaRepairBucket(t, dst)
-		var deletes atomic.Int32
-		var onDelete atomic.Value // func(n int32), before the n-th delete
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodDelete {
-				onDelete.Load().(func(int32))(deletes.Add(1))
-			}
-			router.ServeHTTP(w, r)
-		}))
-		defer server.Close()
-		cred := newSSEReplTestUser(t, dst, append([]string{"s3:DeleteObject", "s3:ReplicateDelete"}, replicaLockActions...)...)
-		prevMetrics := globalBatchJobsMetrics.metrics
-		defer func() { globalBatchJobsMetrics.metrics = prevMetrics }()
-		globalBatchJobsMetrics.metrics = make(map[string]*batchJobInfo)
-
-		source, destination := &replicaDeleteEnv{z: obj.(*erasureServerPools), bucket: src}, &replicaDeleteEnv{z: obj.(*erasureServerPools), bucket: dst}
-		run := func(t *testing.T, object string, before func(n int32)) (*batchJobInfo, int32) {
-			t.Helper()
-			deletes.Store(0)
-			onDelete.Store(before)
-			job := BatchJobRequest{ID: "push-" + object, Started: UTCNow(), Replicate: &BatchJobReplicateV1{APIVersion: batchReplJobAPIVersion}}
-			job.Replicate.Flags.Retry = BatchJobRetry{Attempts: 3, Delay: time.Millisecond}
-			job.Replicate.Source = BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: src, Prefix: BatchJobPrefix{object}}
-			job.Replicate.Target = BatchJobReplicateTarget{
-				Type: BatchJobReplicateResourceMinIO, Bucket: dst, Endpoint: server.URL,
-				Creds: BatchJobReplicateCredentials{AccessKey: cred.AccessKey, SecretKey: cred.SecretKey},
-			}
-			if err := job.Replicate.Start(t.Context(), obj, job); err != nil {
-				t.Fatal(err)
-			}
-			ri := &batchJobInfo{}
-			if err := ri.load(t.Context(), obj, job); err != nil {
-				t.Fatal(err)
-			}
-			return ri, deletes.Load()
-		}
-		for lockName, lock := range replicaDeleteLocks() {
-			for _, purging := range []bool{false, true} { // at the destination
-				for _, release := range []bool{false, true} { // before the second attempt
-					t.Run(fmt.Sprintf("%s/%s/purging=%t/release=%t", instance, lockName, purging, release), func(t *testing.T) {
-						object := fmt.Sprintf("push-%s-%t-%t", lockName, purging, release)
-						version := source.put(t, object, "", nil)
-						source.setPurge(t, object, version, replication.VersionPurgePending)
-						destination.put(t, object, version, lock)
-						if purging {
-							destination.setPurge(t, object, version, replication.VersionPurgePending)
-						}
-						before := destination.snapshot(object)
-						ri, n := run(t, object, func(n int32) {
-							if release && n == 2 {
-								destination.putIn(t, 0, object, version, time.Hour, nil)
-							}
-						})
-						if release {
-							if !ri.Complete || ri.Failed || ri.ObjectsFailed != 0 || ri.DeleteMarkersFailed != 0 || n != 2 {
-								t.Errorf("%d deletes, %s; want a complete job after 2", n, ri.debugInfo())
-							}
-							if destination.has(t, object, version) {
-								t.Error("version was not deleted")
-							}
-							return
-						}
-						if ri.Complete || !ri.Failed || ri.ObjectsFailed+ri.DeleteMarkersFailed != 1 || n != 3 {
-							t.Errorf("%d deletes, %s; want a failed job after 3", n, ri.debugInfo())
-						}
-						if !reflect.DeepEqual(before, destination.snapshot(object)) {
-							t.Error("the drives changed")
-						}
-					})
-				}
-			}
-		}
-		client, err := minio.NewCore(strings.TrimPrefix(server.URL, "http://"), &minio.Options{Creds: credentials.NewStaticV4(cred.AccessKey, cred.SecretKey, "")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var job BatchJobReplicateV1
-		job.Source.Type, job.Target.Type, job.Target.Bucket = BatchJobReplicateResourceMinIO, BatchJobReplicateResourceMinIO, dst
-		t.Run(instance+"/permanent", func(t *testing.T) {
-			onDelete.Store(func(int32) {})
-			version := destination.put(t, "push-permanent", "", replicaDeleteLocks()["hold"])
-			destination.setPurge(t, "push-permanent", version, replication.VersionPurgePending)
-			for _, retry := range []bool{false, true} {
-				err := job.ReplicateToTarget(t.Context(), obj, client, ObjectInfo{
-					Bucket: src, Name: "push-permanent", VersionID: version, DeleteMarker: true, ModTime: UTCNow(), VersionPurgeStatus: replication.VersionPurgePending,
-				}, retry)
-				if err == nil || !strings.Contains(err.Error(), "WORM protected") {
-					t.Errorf("retry=%t: got %v, want the rejection", retry, err)
-				}
-			}
-		})
-		t.Run(instance+"/marker", func(t *testing.T) {
-			// Sending an existing delete marker again would delete it.
-			onDelete.Store(func(int32) {})
-			deletes.Store(0)
-			marker := ObjectInfo{Bucket: src, Name: "push-marker", VersionID: mustGetUUID(), DeleteMarker: true, ModTime: UTCNow()}
-			for _, retry := range []bool{false, true, true} {
-				if err := job.ReplicateToTarget(t.Context(), obj, client, marker, retry); err != nil {
-					t.Error(err)
-				}
-				if got := destination.versions(t, marker.Name); len(got) != 1 || got[0] != "0/"+marker.VersionID+"/marker" {
-					t.Errorf("unexpected versions %v", got)
-				}
-			}
-			if n := deletes.Load(); n != 1 {
-				t.Errorf("%d deletes, want 1", n)
-			}
-		})
-	}})
-}
-
-// A batch job is only complete if its last attempt had no failure, whether it
-// pushes or pulls, and counts what that attempt did.
-func TestBatchReplicateResult(t *testing.T) {
-	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, src string, router http.Handler, root auth.Credentials, t *testing.T) {
-		dst := getRandomBucketName()
-		if err := obj.MakeBucket(t.Context(), dst, MakeBucketOptions{LockEnabled: true, VersioningEnabled: true}); err != nil {
-			t.Fatal(err)
-		}
-		replicaRepairBucket(t, src)
-		replicaRepairBucket(t, dst)
-		var puts atomic.Int32
-		var rejected atomic.Int32 // PUT requests to reject
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "result-b") && puts.Add(1) <= rejected.Load() {
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-			router.ServeHTTP(w, r)
-		}))
-		defer server.Close()
-		prevMetrics := globalBatchJobsMetrics.metrics
-		defer func() { globalBatchJobsMetrics.metrics = prevMetrics }()
-		globalBatchJobsMetrics.metrics = make(map[string]*batchJobInfo)
-		cred := BatchJobReplicateCredentials{AccessKey: root.AccessKey, SecretKey: root.SecretKey}
-		source, destination := &replicaDeleteEnv{z: obj.(*erasureServerPools), bucket: src}, &replicaDeleteEnv{z: obj.(*erasureServerPools), bucket: dst}
-		run := func(t *testing.T, name string, pull bool) *batchJobInfo {
-			t.Helper()
-			disabled := true
-			job := BatchJobRequest{ID: "result-" + name, Started: UTCNow(), Replicate: &BatchJobReplicateV1{APIVersion: batchReplJobAPIVersion}}
-			job.Replicate.Flags.Retry = BatchJobRetry{Attempts: 2, Delay: time.Millisecond}
-			job.Replicate.Source = BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: src, Prefix: BatchJobPrefix{name}, Snowball: BatchJobSnowball{Disable: &disabled}}
-			job.Replicate.Target = BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: dst}
-			start := job.Replicate.Start
-			if pull {
-				job.Replicate.Source.Endpoint, job.Replicate.Source.Creds = server.URL, cred
-				start = job.Replicate.StartFromSource
-			} else {
-				job.Replicate.Target.Endpoint, job.Replicate.Target.Creds = server.URL, cred
-			}
-			if err := start(t.Context(), obj, job); err != nil {
-				t.Fatal(err)
-			}
-			ri := &batchJobInfo{}
-			if err := ri.load(t.Context(), obj, job); err != nil {
-				t.Fatal(err)
-			}
-			return ri
-		}
-		for attempts, name := range []string{"first", "second", "never"} { // the attempt that succeeds
-			t.Run(instance+"/push/"+name, func(t *testing.T) {
-				for _, object := range []string{"/result-a", "/result-b"} {
-					source.put(t, "push-"+name+object, "", nil)
-				}
-				puts.Store(0)
-				rejected.Store(int32(attempts))
-				ri := run(t, "push-"+name, false)
-				failed := int64(attempts / 2)
-				if ri.Complete != (failed == 0) || ri.Failed != (failed == 1) || ri.Objects != 2-failed || ri.ObjectsFailed != failed {
-					t.Errorf("unexpected result after %d rejections: %s", attempts, ri.debugInfo())
-				}
-			})
-		}
-		for _, locked := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/pull/locked=%t", instance, locked), func(t *testing.T) {
-				object, marker := fmt.Sprintf("pull-%t", locked), mustGetUUID()
-				if _, err := obj.DeleteObject(t.Context(), src, object, ObjectOptions{VersionID: marker, Versioned: true, DeleteMarker: true, ReplicationRequest: true, MTime: UTCNow()}); err != nil {
-					t.Fatal(err)
-				}
-				// A second attempt must leave the markers of the first one alone.
-				other, otherMarker := object+"-other", mustGetUUID()
-				if _, err := obj.DeleteObject(t.Context(), src, other, ObjectOptions{VersionID: otherMarker, Versioned: true, DeleteMarker: true, ReplicationRequest: true, MTime: UTCNow()}); err != nil {
-					t.Fatal(err)
-				}
-				want := int64(2)
-				if locked {
-					destination.put(t, object, marker, replicaDeleteLocks()["hold"])
-					want = 1
-				}
-				before := destination.snapshot(object)
-				ri := run(t, object, true)
-				if ri.Complete == locked || ri.Failed != locked || ri.DeleteMarkers != want || ri.DeleteMarkersFailed != 2-want {
-					t.Errorf("unexpected result: %s", ri.debugInfo())
-				}
-				if got := destination.versions(t, other); len(got) != 1 || got[0] != "0/"+otherMarker+"/marker" {
-					t.Errorf("unexpected versions of the other object: %v", got)
-				}
-				if locked != reflect.DeepEqual(before, destination.snapshot(object)) {
-					t.Errorf("drives changed: %t", locked)
-				}
-			})
-		}
-	}})
 }
