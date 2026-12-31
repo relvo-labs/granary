@@ -7,12 +7,15 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"maps"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +33,7 @@ import (
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
+	"github.com/relvo-labs/granary/internal/config/storageclass"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
 
@@ -104,7 +108,9 @@ func permuteCopies(copies []map[string]string, fn func([]map[string]string)) {
 	permute(0)
 }
 
-func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
+// A version is protected if any copy says so, however few these are and
+// whenever they were updated.
+func TestFindFileInfoInQuorumLockState(t *testing.T) {
 	repeat := func(n int, m map[string]string) (ms []map[string]string) {
 		for range n {
 			ms = append(ms, m)
@@ -112,18 +118,16 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 		return ms
 	}
 	var (
-		none       = map[string]string{}
-		offline    map[string]string
-		gov        = staleRetention("GOVERNANCE", 24*time.Hour, staleTime(1))
-		govLonger  = staleRetention("GOVERNANCE", 48*time.Hour, staleTime(2))
-		govPut     = staleRetention("GOVERNANCE", 24*time.Hour, "")
-		govPutLong = staleRetention("GOVERNANCE", 48*time.Hour, "")
-		compPut    = staleRetention("COMPLIANCE", time.Hour, "")
-		compOld    = staleRetention("COMPLIANCE", -time.Hour, "")
-		cleared    = map[string]string{staleModeKey: "", staleUntilKey: "", staleRetentionKey: staleTime(3)}
-		holdOn     = staleHold("ON", staleTime(1))
-		holdOff    = staleHold("OFF", staleTime(2))
-		canonical  = map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}
+		none      = map[string]string{}
+		offline   map[string]string
+		gov       = staleRetention("GOVERNANCE", 24*time.Hour, staleTime(1))
+		govLonger = staleRetention("GOVERNANCE", 48*time.Hour, staleTime(2))
+		comp      = staleRetention("COMPLIANCE", time.Hour, staleTime(3))
+		compSame  = staleMerge(gov, map[string]string{staleModeKey: "COMPLIANCE"})
+		cleared   = map[string]string{staleModeKey: "", staleUntilKey: "", staleRetentionKey: staleTime(3)}
+		holdOn    = staleHold("ON", staleTime(1))
+		holdOff   = staleHold("OFF", staleTime(2))
+		canonical = map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}
 	)
 	testCases := []struct {
 		name         string
@@ -131,42 +135,22 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 		data, parity int
 		want         map[string]string
 	}{
-		{name: "all agree", copies: repeat(4, gov), want: gov},
-		{name: "retention set", copies: append(repeat(3, gov), none), want: gov},
-		{name: "retention extended", copies: append(repeat(3, govLonger), gov), want: govLonger},
-		{name: "retention cleared", copies: append(repeat(3, cleared), govLonger), want: cleared},
-		{name: "hold set", copies: append(repeat(3, holdOn), none), want: holdOn},
-		{name: "hold removed", copies: append(repeat(3, holdOff), holdOn), want: holdOff},
-		// As many copies as an update must reach prove it. The times that
-		// servers stored don't matter, as their clocks may differ.
-		{name: "slow clock hold removed", copies: append(repeat(3, staleHold("OFF", staleTime(-60))), holdOn), want: staleHold("OFF", staleTime(-60))},
-		{name: "slow clock hold set", copies: append(repeat(3, staleHold("ON", staleTime(-60))), holdOff), want: staleHold("ON", staleTime(-60))},
-		{name: "same state set twice", copies: []map[string]string{staleHold("OFF", staleTime(3)), staleHold("OFF", staleTime(3)), staleHold("OFF", staleTime(3)), staleHold("OFF", staleTime(3))}, want: staleHold("OFF", staleTime(3))},
-		// With fewer the update may have failed. The stricter state applies, even
-		// if it is older or on a single copy.
-		{name: "three readable hold removed", copies: []map[string]string{holdOff, holdOff, holdOn, offline}, want: holdOn},
-		{name: "three readable hold set", copies: []map[string]string{holdOn, staleHold("OFF", ""), staleHold("OFF", ""), offline}, want: holdOn},
-		{name: "one of two retention set", copies: []map[string]string{gov, none, offline, offline}, want: gov},
-		{name: "one of two retention extended", copies: []map[string]string{gov, govLonger, offline, offline}, want: govLonger},
-		{name: "one of two retention cleared", copies: []map[string]string{cleared, gov, offline, offline}, want: gov},
-		{name: "one of two hold set", copies: []map[string]string{holdOn, none, offline, offline}, want: holdOn},
-		{name: "one of two hold removed", copies: []map[string]string{holdOff, holdOn, offline, offline}, want: holdOn},
-		{name: "two and two hold", copies: []map[string]string{holdOff, holdOff, holdOn, holdOn}, want: holdOn},
-		{name: "two and two retention", copies: []map[string]string{cleared, cleared, gov, gov}, want: gov},
-		{name: "longer retention", copies: []map[string]string{govPut, govPutLong, offline, offline}, want: govPutLong},
-		{name: "compliance", copies: []map[string]string{compPut, govPutLong, offline, offline}, want: compPut},
-		{name: "expired compliance", copies: []map[string]string{compOld, govPut, offline, offline}, want: govPut},
-		{name: "canonical key", copies: []map[string]string{canonical, none, offline, offline}, want: staleHold("ON", "")},
-		// Retention and hold are independent of each other.
-		{name: "split updates", copies: []map[string]string{gov, holdOn, offline, offline}, want: staleMerge(gov, holdOn)},
-		{name: "one state proven", copies: []map[string]string{staleMerge(gov, holdOff), staleMerge(cleared, holdOff), staleMerge(cleared, holdOff), offline}, want: staleMerge(gov, holdOff)},
-		{name: "EC 12+4", copies: append(repeat(12, holdOff), repeat(4, holdOn)...), data: 12, parity: 4, want: holdOff},
-		{name: "EC 12+4 failed update", copies: append(repeat(11, holdOff), repeat(5, holdOn)...), data: 12, parity: 4, want: holdOn},
-		{name: "EC 8+8", copies: append(repeat(9, holdOff), repeat(7, holdOn)...), data: 8, parity: 8, want: holdOff},
-		{name: "EC 8+8 failed update", copies: append(repeat(8, holdOff), repeat(8, holdOn)...), data: 8, parity: 8, want: holdOn},
-		{name: "EC 8+8 read quorum", copies: append(append(repeat(7, holdOff), repeat(1, holdOn)...), repeat(8, offline)...), data: 8, parity: 8, want: holdOn},
-		{name: "EC 1+1", copies: []map[string]string{holdOff, holdOff}, data: 1, parity: 1, want: holdOff},
-		{name: "EC 1+1 failed update", copies: []map[string]string{holdOff, holdOn}, data: 1, parity: 1, want: holdOn},
+		{name: "none", copies: repeat(4, none), want: none},
+		{name: "all agree", copies: repeat(4, staleMerge(gov, holdOn)), want: staleMerge(gov, holdOn)},
+		{name: "all cleared", copies: repeat(4, staleMerge(cleared, holdOff)), want: staleMerge(cleared, holdOff)},
+		{name: "one missed setting", copies: append(repeat(3, staleMerge(gov, holdOn)), none), want: staleMerge(gov, holdOn)},
+		{name: "one missed extension", copies: append(repeat(3, govLonger), gov), want: govLonger},
+		{name: "one missed removal", copies: append(repeat(3, staleMerge(cleared, holdOff)), staleMerge(gov, holdOn)), want: staleMerge(gov, holdOn)},
+		{name: "read quorum set", copies: []map[string]string{staleMerge(gov, holdOn), none, offline, offline}, want: staleMerge(gov, holdOn)},
+		{name: "read quorum removed", copies: []map[string]string{staleMerge(cleared, holdOff), staleMerge(gov, holdOn), offline, offline}, want: staleMerge(gov, holdOn)},
+		// Shown is the retention that ends last. The other is checked as well.
+		{name: "governance longer", copies: append(repeat(3, comp), gov), want: gov},
+		{name: "compliance longer", copies: []map[string]string{comp, staleRetention("GOVERNANCE", time.Minute, ""), none, none}, want: comp},
+		{name: "same date", copies: []map[string]string{gov, compSame, gov, none}, want: compSame},
+		{name: "canonical key", copies: []map[string]string{canonical, holdOff, none, none}, want: canonical},
+		{name: "split", copies: []map[string]string{gov, holdOn, none, offline}, want: staleMerge(gov, holdOn)},
+		{name: "EC 1+1", copies: []map[string]string{holdOff, holdOn}, data: 1, parity: 1, want: holdOn},
+		{name: "EC 8+8", copies: append(repeat(15, holdOff), holdOn), data: 8, parity: 8, want: holdOn},
 	}
 	modTime := time.Unix(1603863445, 0)
 	for _, tc := range testCases {
@@ -176,6 +160,7 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 			}
 			permuteCopies(tc.copies, func(copies []map[string]string) {
 				metaArr := make([]FileInfo, len(copies))
+				before := make([]map[string]string, len(copies))
 				for i, m := range copies {
 					if m == nil {
 						continue
@@ -186,30 +171,20 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 					fi.Size = 1
 					fi.DataDir = "dir"
 					fi.AddObjectPart(1, "", 1, 1, modTime, nil, nil)
-					fi.Metadata = staleMerge(m, map[string]string{"etag": "abc", "x-amz-meta-copy": fmt.Sprint(i)})
+					// Tags have no stricter value.
+					fi.Metadata = staleMerge(m, staleTags(fmt.Sprintf("copy=%d", i), staleTime(i)), map[string]string{"etag": "abc"})
 					metaArr[i] = fi
-				}
-				before := make([]map[string]string, len(copies))
-				for i := range metaArr {
-					before[i] = maps.Clone(metaArr[i].Metadata)
+					before[i] = maps.Clone(fi.Metadata)
 				}
 				fi, err := findFileInfoInQuorum(t.Context(), metaArr, modTime, "", tc.data)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, key := range []string{staleModeKey, staleUntilKey, staleRetentionKey, staleHoldKey, staleHoldTimeKey} {
-					got, ok := fi.Metadata[key]
-					if !ok {
-						got = fi.Metadata[http.CanonicalHeaderKey(key)]
-					}
-					if got != tc.want[key] {
-						t.Errorf("order %v: %s = %q, want %q", copies, key, got, tc.want[key])
-					}
-				}
 				// Everything else is from the first copy, as before.
 				first := slices.IndexFunc(copies, func(m map[string]string) bool { return m != nil })
-				if from := fi.Metadata["x-amz-meta-copy"]; from != fmt.Sprint(first) || fi.Erasure.Index != first+1 {
-					t.Errorf("metadata from copy %s, erasure info from copy %d, want %d", from, fi.Erasure.Index-1, first)
+				want := staleMerge(tc.want, staleTags(fmt.Sprintf("copy=%d", first), staleTime(first)), map[string]string{"etag": "abc"})
+				if !maps.Equal(fi.Metadata, want) || fi.Erasure.Index != first+1 {
+					t.Errorf("order %v: got %v of copy %d, want %v of copy %d", copies, fi.Metadata, fi.Erasure.Index-1, want, first)
 				}
 				for i := range metaArr {
 					if !maps.Equal(before[i], metaArr[i].Metadata) {
@@ -223,7 +198,7 @@ func TestFindFileInfoInQuorumCurrentLockState(t *testing.T) {
 
 // Copies with different data directories are from different uploads. The data
 // must be read from where the first copy says, as before.
-func TestFindFileInfoInQuorumCurrentLockStateOtherUpload(t *testing.T) {
+func TestFindFileInfoInQuorumLockStateOtherUpload(t *testing.T) {
 	modTime := time.Unix(1603863445, 0)
 	reuploaded := staleMerge(staleRetention("COMPLIANCE", 48*time.Hour, ""), staleHold("ON", ""))
 	outdated := staleMerge(staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1)), staleHold("OFF", staleTime(1)))
@@ -267,58 +242,6 @@ func TestFindFileInfoInQuorumCurrentLockStateOtherUpload(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-// Tags have no stricter value. Without proof those of the first copy are used,
-// as before.
-func TestFindFileInfoInQuorumCurrentTags(t *testing.T) {
-	modTime := time.Unix(1603863445, 0)
-	pick := func(t *testing.T, copies []map[string]string) string {
-		t.Helper()
-		metaArr := make([]FileInfo, len(copies))
-		for i, m := range copies {
-			if m == nil {
-				continue
-			}
-			fi := newFileInfo("object", 2, 2)
-			fi.Erasure.Index = i + 1
-			fi.ModTime = modTime
-			fi.Metadata = maps.Clone(m)
-			metaArr[i] = fi
-		}
-		fi, err := findFileInfoInQuorum(t.Context(), metaArr, modTime, "", 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return fi.Metadata[xhttp.AmzObjectTagging]
-	}
-	for _, tc := range []struct {
-		name   string
-		copies []map[string]string
-		want   string
-	}{
-		{"majority", []map[string]string{staleTags("a=new", ""), staleTags("a=new", ""), staleTags("a=new", ""), staleTags("a=old", "")}, "a=new"},
-		{"majority removed", []map[string]string{staleTags("", staleTime(1)), staleTags("", staleTime(1)), staleTags("", staleTime(1)), staleTags("a=old", staleTime(2))}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			permuteCopies(tc.copies, func(copies []map[string]string) {
-				if got := pick(t, copies); got != tc.want {
-					t.Errorf("order %v: tags = %q, want %q", copies, got, tc.want)
-				}
-			})
-		})
-	}
-	for _, copies := range [][]map[string]string{
-		{staleTags("a=1", staleTime(1)), staleTags("a=2", staleTime(2)), nil, nil},
-		{nil, staleTags("a=1", ""), staleTags("a=2", ""), staleTags("a=2", "")},
-		{staleTags("a=1", ""), staleTags("a=1", ""), staleTags("a=2", staleTime(1)), staleTags("a=2", staleTime(1))},
-		// Not even together with a stricter lock state.
-		{staleTags("a=1", ""), staleMerge(staleTags("a=2", ""), staleHold("ON", staleTime(1))), nil, nil},
-	} {
-		if got := pick(t, copies); got != "a=1" {
-			t.Errorf("%v: tags = %q, want those of the first copy", copies, got)
-		}
 	}
 }
 
@@ -429,6 +352,8 @@ func staleRetentionXML(mode string, until time.Time) string {
 	return fmt.Sprintf(`<Retention><Mode>%s</Mode><RetainUntilDate>%s</RetainUntilDate></Retention>`, mode, amztime.ISO8601Format(until))
 }
 
+const staleTaggingXML = `<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>`
+
 func staleHoldXML(status string) string {
 	return fmt.Sprintf(`<LegalHold><Status>%s</Status></LegalHold>`, status)
 }
@@ -458,7 +383,7 @@ type staleUpdate struct {
 	initial   map[string]string
 	update    func(t testing.TB, f *staleMetaFixture, object, query string)
 	protected bool
-	// Expected current state.
+	// Expected state. A removal that a drive missed has no effect.
 	mode, hold string
 	until      time.Time
 }
@@ -484,12 +409,12 @@ func staleUpdates() []staleUpdate {
 		{name: "governance", update: retain("GOVERNANCE", now.Add(4*day)), protected: true, mode: "GOVERNANCE", until: now.Add(4 * day)},
 		{name: "extended", initial: retained("COMPLIANCE", now.Add(day)), update: retain("COMPLIANCE", now.Add(4*day)), protected: true, mode: "COMPLIANCE", until: now.Add(4 * day)},
 		{name: "hold", update: hold("ON"), protected: true, hold: "ON"},
-		{name: "hold-removed", initial: map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}, update: hold("OFF"), hold: "OFF"},
+		{name: "hold-removed", initial: map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}, update: hold("OFF"), protected: true, hold: "ON"},
 	}
 }
 
-// Every Object Lock decision must use the last successful update, wherever
-// the drive that missed it is.
+// Every Object Lock decision must see protection that was set, wherever the
+// drive that missed it is. A removal that a drive missed has no effect.
 func TestAPIObjectLockDriveMissedUpdate(t *testing.T) {
 	f := newStaleMetaFixture(t)
 	replicator := newSSEReplTestUser(t, f.bucket, "s3:PutObject", "s3:ReplicateObject")
@@ -569,13 +494,13 @@ func TestAPIObjectLockDriveMissedUpdate(t *testing.T) {
 					denied("overwrite", putQueryReplicaRequest(t, f.router, "http://127.0.0.1:9000/"+f.bucket+"/"+object+query, []byte("replaced"), http.Header{xhttp.MinIOSourceReplicationRequest: {"true"}}, replicator), tc.protected)
 				}
 
-				// A later unrelated update must not write the stale state back.
-				stale("tag")
-				f.must(t, http.MethodPut, object, query+"&tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>`, nil)
-				copies := f.copies(t, object, versionID)
-				for i, c := range copies {
-					if c[staleModeKey] != tc.mode || c[staleHoldKey] != tc.hold || !maps.Equal(c, copies[0]) {
-						t.Errorf("after tagging drive %d has %v, drive 0 %v", i, c, copies[0])
+				// An unrelated update changes no copy's lock state.
+				before := f.copies(t, object, versionID)
+				f.must(t, http.MethodPut, object, query+"&tagging", staleTaggingXML, nil)
+				for i, c := range f.copies(t, object, versionID) {
+					want := staleMerge(before[i], map[string]string{xhttp.AmzObjectTagging: "a=b"})
+					if !maps.Equal(c, want) {
+						t.Errorf("after tagging drive %d has %v, want %v", i, c, want)
 					}
 				}
 			})
@@ -583,42 +508,45 @@ func TestAPIObjectLockDriveMissedUpdate(t *testing.T) {
 	}
 }
 
-// With two drives down, one current and one stale copy are a read quorum. That
-// doesn't tell which one is current, so the stricter state applies.
-func TestAPIObjectLockDriveMissedUpdateReadQuorum(t *testing.T) {
-	f := newStaleMetaFixture(t)
+// A successful update that protects a version is seen with any drives down that
+// leave a read quorum, also if other drives missed it.
+func TestAPIObjectLockDrivesOffline(t *testing.T) {
+	const drives = 6
+	f := newStaleMetaFixtureDrives(t, drives)
 	for _, tc := range staleUpdates() {
 		if tc.name == "hold-removed" {
-			tc.hold = "ON"
+			continue
 		}
-		for staleDrive := range 4 {
-			for current := range 4 {
-				if current == staleDrive {
+		// The write quorum is 4 of 6, and the read quorum 3.
+		for missed := range 1 << drives {
+			if bits.OnesCount(uint(missed)) != 2 {
+				continue
+			}
+			object := fmt.Sprintf("%s-%d", tc.name, missed)
+			query := "?versionId=" + f.put(t, object, "data", tc.initial)
+			list := func(mask int) (l []int) {
+				for i := range drives {
+					if mask&(1<<i) != 0 {
+						l = append(l, i)
+					}
+				}
+				return l
+			}
+			f.offline(func() { tc.update(t, f, object, query) }, list(missed)...)
+			for down := range 1 << drives {
+				if bits.OnesCount(uint(down)) > 3 {
 					continue
 				}
-				t.Run(fmt.Sprintf("%s/stale-%d-current-%d", tc.name, staleDrive, current), func(t *testing.T) {
-					object := fmt.Sprintf("%s-%d-%d", tc.name, staleDrive, current)
-					query := "?versionId=" + f.put(t, object, "data", tc.initial)
-					f.offline(func() { tc.update(t, f, object, query) }, staleDrive)
-					var down []int
-					for i := range 4 {
-						if i != staleDrive && i != current {
-							down = append(down, i)
-						}
+				f.offline(func() {
+					h := f.must(t, http.MethodGet, object, query, "", nil).Header()
+					if h.Get(xhttp.AmzObjectLockMode) != tc.mode || h.Get(xhttp.AmzObjectLockLegalHold) != tc.hold ||
+						tc.mode != "" && h.Get(xhttp.AmzObjectLockRetainUntilDate) != amztime.ISO8601Format(tc.until) {
+						t.Errorf("%s missed by %v, down %v: mode %q hold %q", tc.name, list(missed), list(down), h.Get(xhttp.AmzObjectLockMode), h.Get(xhttp.AmzObjectLockLegalHold))
 					}
-					f.offline(func() {
-						rec := f.must(t, http.MethodGet, object, query, "", nil)
-						if rec.Body.String() != "data" {
-							t.Errorf("GET returned %q", rec.Body.String())
-						}
-						if h := rec.Header(); h.Get(xhttp.AmzObjectLockMode) != tc.mode || h.Get(xhttp.AmzObjectLockLegalHold) != tc.hold {
-							t.Errorf("mode %q hold %q", h.Get(xhttp.AmzObjectLockMode), h.Get(xhttp.AmzObjectLockLegalHold))
-						}
-						if tc.mode != "" && rec.Header().Get(xhttp.AmzObjectLockRetainUntilDate) != amztime.ISO8601Format(tc.until) {
-							t.Errorf("retained until %q, want %v", rec.Header().Get(xhttp.AmzObjectLockRetainUntilDate), tc.until)
-						}
-					}, down...)
-				})
+					if rec := f.do(t, http.MethodDelete, object, query, "", nil); rec.Code != http.StatusBadRequest {
+						t.Errorf("%s missed by %v, down %v: DeleteObject: HTTP %d", tc.name, list(missed), list(down), rec.Code)
+					}
+				}, list(down)...)
 			}
 		}
 	}
@@ -669,137 +597,85 @@ func staleDriveStates(drives []madmin.HealDriveInfo) (states []string) {
 	return states
 }
 
-// Healing corrects the metadata of a copy that missed an update, and nothing
-// else, exactly once.
-func TestHealObjectStaleLockState(t *testing.T) {
+// Healing doesn't decide which copy is right. It leaves intact copies alone, and
+// doesn't report them.
+func TestHealObjectKeepsLockState(t *testing.T) {
 	f := newStaleMetaFixture(t)
 	tagged := staleUpdate{name: "tags", initial: map[string]string{xhttp.AmzObjectTagging: "a=old"}, update: func(t testing.TB, f *staleMetaFixture, object, query string) {
-		f.must(t, http.MethodPut, object, query+"&tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>new</Value></Tag></TagSet></Tagging>`, nil)
-	}}
-	untagged := staleUpdate{name: "untagged", initial: map[string]string{xhttp.AmzObjectTagging: "a=old"}, update: func(t testing.TB, f *staleMetaFixture, object, query string) {
-		f.must(t, http.MethodDelete, object, query+"&tagging", "", nil)
+		f.must(t, http.MethodPut, object, query+"&tagging", staleTaggingXML, nil)
 	}}
 	ok := slices.Repeat([]string{madmin.DriveStateOk}, 4)
-	for _, tc := range append(staleUpdates(), tagged, untagged) {
+	for _, tc := range append(staleUpdates(), tagged) {
 		for drive := range 4 {
 			for _, mode := range []madmin.HealScanMode{madmin.HealNormalScan, madmin.HealDeepScan} {
 				for _, size := range []int{4, 300 << 10} {
-					// All four combinations for one kind of update.
-					if tc.name != "hold" && (mode == madmin.HealDeepScan) != (size == 4) {
-						continue
+					object := fmt.Sprintf("%s-%d-%d-%d", tc.name, drive, mode, size)
+					versionID := f.put(t, object, strings.Repeat("data", size/4), tc.initial)
+					query := "?versionId=" + versionID
+					f.offline(func() { tc.update(t, f, object, query) }, drive)
+					before, _ := f.snapshot(t, object)
+					res := f.heal(t, object, versionID, madmin.HealOpts{ScanMode: mode, Remove: true})
+					if got := staleDriveStates(res.Before.Drives); !slices.Equal(got, ok) {
+						t.Errorf("%s: drive states %v", object, got)
 					}
-					t.Run(fmt.Sprintf("%s/drive-%d/scan-%d/size-%d", tc.name, drive, mode, size), func(t *testing.T) {
-						object := fmt.Sprintf("%s-%d-%d-%d", tc.name, drive, mode, size)
-						data := strings.Repeat("data", size/4)
-						f.put(t, object, "other version", nil)
-						versionID := f.put(t, object, data, tc.initial)
-						query := "?versionId=" + versionID
-						f.offline(func() { tc.update(t, f, object, query) }, drive)
-						current := f.copies(t, object, versionID)[(drive+1)%4]
-						before, partsBefore := f.snapshot(t, object)
-
-						want := slices.Clone(ok)
-						want[drive] = madmin.DriveStateMissing
-						res := f.heal(t, object, versionID, madmin.HealOpts{ScanMode: mode, DryRun: true})
-						if got := staleDriveStates(res.Before.Drives); !slices.Equal(got, want) {
-							t.Errorf("dry run before = %v, want %v", got, want)
-						}
-						if after, _ := f.snapshot(t, object); !maps.Equal(before, after) {
-							t.Error("dry run changed files")
-						}
-
-						res = f.heal(t, object, versionID, madmin.HealOpts{ScanMode: mode})
-						if b, a := staleDriveStates(res.Before.Drives), staleDriveStates(res.After.Drives); !slices.Equal(b, want) || !slices.Equal(a, ok) {
-							t.Errorf("heal before = %v, after = %v", b, a)
-						}
-						for i, c := range f.copies(t, object, versionID) {
-							if !maps.Equal(c, current) {
-								t.Errorf("drive %d has %v, want %v", i, c, current)
-							}
-						}
-						healed, partsAfter := f.snapshot(t, object)
-						for path, content := range healed {
-							disk := f.obj.(*erasureServerPools).serverPools[0].GetDisks(0)()[drive].String()
-							changed := content != before[path]
-							if want := strings.HasPrefix(path, disk+SlashSeparator) && strings.HasSuffix(path, xlStorageFormatFile); changed != want {
-								t.Errorf("%s changed = %t, want %t", path, changed, want)
-							}
-						}
-						if len(partsAfter) != len(partsBefore) || size > 4 && len(partsAfter) == 0 {
-							t.Errorf("%d part files, want %d", len(partsAfter), len(partsBefore))
-						}
-						for path, fi := range partsBefore {
-							if !os.SameFile(fi, partsAfter[path]) || !fi.ModTime().Equal(partsAfter[path].ModTime()) {
-								t.Errorf("%s was rewritten", path)
-							}
-						}
-
-						res = f.heal(t, object, versionID, madmin.HealOpts{ScanMode: mode})
-						if b := staleDriveStates(res.Before.Drives); !slices.Equal(b, ok) {
-							t.Errorf("second heal before = %v", b)
-						}
-						if again, _ := f.snapshot(t, object); !maps.Equal(healed, again) {
-							t.Error("second heal changed files")
-						}
-						if got := f.must(t, http.MethodGet, object, query, "", nil).Body.String(); got != data {
-							t.Error("GET returned wrong data")
-						}
-						if got := f.must(t, http.MethodGet, object, "?versionId="+versionID, "", nil).Header().Get(xhttp.AmzObjectLockMode); got != tc.mode {
-							t.Errorf("mode = %q, want %q", got, tc.mode)
-						}
-					})
+					if after, _ := f.snapshot(t, object); !maps.Equal(before, after) {
+						t.Errorf("%s: healing changed files", object)
+					}
+					h := f.must(t, http.MethodGet, object, query, "", nil).Header()
+					if h.Get(xhttp.AmzObjectLockMode) != tc.mode || h.Get(xhttp.AmzObjectLockLegalHold) != tc.hold {
+						t.Errorf("%s: mode %q hold %q", object, h.Get(xhttp.AmzObjectLockMode), h.Get(xhttp.AmzObjectLockLegalHold))
+					}
 				}
 			}
 		}
 	}
 }
 
-// Three readable copies, one of them stale, don't tell which state is current.
-// A drive that lost the object gets the stricter one, and the other copies are
-// kept until the state is known.
-func TestHealObjectLostCopyWithStaleCopy(t *testing.T) {
+// Whole copies that healing writes get the strictest state of the readable ones,
+// both for a drive that lost its copy and one with damaged data.
+func TestHealObjectWritesStrictestLockState(t *testing.T) {
 	f := newStaleMetaFixture(t)
 	disks := f.obj.(*erasureServerPools).serverPools[0].GetDisks(0)()
-	for _, set := range []string{"ON", "OFF"} {
-		initial := map[string]string{"ON": "OFF", "OFF": "ON"}[set]
-		for staleDrive := range 4 {
-			for lost := range 4 {
-				if lost == staleDrive {
-					continue
-				}
-				for _, size := range []int{4, 300 << 10} {
-					t.Run(fmt.Sprintf("%s/stale-%d/lost-%d/size-%d", set, staleDrive, lost, size), func(t *testing.T) {
-						object := fmt.Sprintf("object-%s-%d-%d-%d", set, staleDrive, lost, size)
-						data := strings.Repeat("data", size/4)
-						versionID := f.put(t, object, data, map[string]string{xhttp.AmzObjectLockLegalHold: initial})
-						query := "?versionId=" + versionID
-						f.offline(func() { f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML(set), nil) }, staleDrive)
-						want := f.copies(t, object, versionID)
-						if err := os.RemoveAll(pathJoin(disks[lost].String(), f.bucket, object)); err != nil {
-							t.Fatal(err)
-						}
-						f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-						if set == "OFF" {
-							want[lost] = want[staleDrive]
-						}
-						if got := f.copies(t, object, versionID); !slices.EqualFunc(got, want, maps.Equal[map[string]string]) {
-							t.Errorf("after heal got %v, want %v", got, want)
-						}
-						// The hold is on enough drives again, or else must be removed again.
-						if set == "OFF" {
-							f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML(set), nil)
-						}
-						f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-						for i, c := range f.copies(t, object, versionID) {
-							if c[staleHoldKey] != set {
-								t.Errorf("drive %d has %v", i, c)
-							}
-						}
-						if got := f.must(t, http.MethodGet, object, query, "", nil).Body.String(); got != data {
-							t.Error("GET returned wrong data")
-						}
-					})
-				}
+	expired := staleRetention("COMPLIANCE", -time.Hour, "")
+	comp := staleRetention("COMPLIANCE", time.Hour, "")
+	gov := staleRetention("GOVERNANCE", 48*time.Hour, "")
+	for name, tc := range map[string]struct {
+		one, other, want map[string]string
+	}{
+		"hold":                   {staleHold("ON", staleTime(1)), staleHold("OFF", staleTime(2)), staleHold("ON", staleTime(1))},
+		"retention":              {gov, map[string]string{staleModeKey: "", staleUntilKey: "", staleRetentionKey: staleTime(2)}, gov},
+		"compliance ends first":  {comp, gov, comp},
+		"compliance has expired": {expired, gov, gov},
+	} {
+		for drive := range 4 {
+			for _, lost := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/drive-%d/lost=%t", name, drive, lost), func(t *testing.T) {
+					object := strings.ReplaceAll(fmt.Sprintf("%s-%d-%t", name, drive, lost), " ", "-")
+					data := strings.Repeat("data", 75<<10)
+					versionID := f.put(t, object, data, nil)
+					f.update(t, object, versionID, tc.one, (drive+1)%4)
+					f.update(t, object, versionID, tc.other, drive, (drive+2)%4, (drive+3)%4)
+					want := f.copies(t, object, versionID)
+					want[drive] = tc.want
+					fi, err := disks[drive].ReadVersion(t.Context(), "", f.bucket, object, versionID, ReadOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					damage := pathJoin(disks[drive].String(), f.bucket, object)
+					if !lost {
+						damage = pathJoin(damage, fi.DataDir, "part.1")
+					}
+					if err = os.RemoveAll(damage); err != nil {
+						t.Fatal(err)
+					}
+					f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+					if _, err = os.Stat(damage); err != nil {
+						t.Errorf("not healed: %v", err)
+					}
+					if got := f.copies(t, object, versionID); !slices.EqualFunc(got, want, maps.Equal[map[string]string]) {
+						t.Errorf("got %v, want %v", got, want)
+					}
+				})
 			}
 		}
 	}
@@ -816,185 +692,138 @@ func (f *staleMetaFixture) update(t testing.TB, object, versionID string, metada
 	}
 }
 
-// Without a state on enough drives healing must not overwrite any, and the
-// object must not be considered dangling. Each stricter state applies.
-func TestHealObjectUndecidedMetadata(t *testing.T) {
+// A failed update that only one drive has must not keep the version from being
+// replicated, not even after healing.
+func TestHealObjectFailedRetentionReplicates(t *testing.T) {
 	f := newStaleMetaFixture(t)
-	retained := staleRetention("COMPLIANCE", 24*time.Hour, staleTime(1))
-	for name, updates := range map[string][2]map[string]string{
-		"same time":       {staleMerge(retained, staleHold("ON", staleTime(1)), staleTags("a=1", "")), staleMerge(staleHold("OFF", staleTime(1)), staleTags("a=2", ""))},
-		"weaker is newer": {staleMerge(retained, staleHold("ON", staleTime(1))), staleMerge(map[string]string{staleModeKey: "", staleUntilKey: "", staleRetentionKey: staleTime(2)}, staleHold("OFF", staleTime(2)))},
-		"split":           {retained, staleHold("ON", staleTime(2))},
-	} {
-		t.Run(name, func(t *testing.T) {
-			object := strings.ReplaceAll(name, " ", "-")
-			versionID := f.put(t, object, "data", nil)
-			f.update(t, object, versionID, updates[0], 0, 1)
-			f.update(t, object, versionID, updates[1], 2, 3)
-			before, _ := f.snapshot(t, object)
-			f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan, Remove: true})
-			if after, _ := f.snapshot(t, object); !maps.Equal(before, after) {
-				t.Error("healing changed files")
-			}
-			rec := f.must(t, http.MethodGet, object, "?versionId="+versionID, "", nil)
-			if h := rec.Header(); rec.Body.String() != "data" || h.Get(xhttp.AmzObjectLockLegalHold) != "ON" || h.Get(xhttp.AmzObjectLockMode) != "COMPLIANCE" {
-				t.Errorf("GET returned %q, hold %q, mode %q", rec.Body, h.Get(xhttp.AmzObjectLockLegalHold), h.Get(xhttp.AmzObjectLockMode))
-			}
-		})
-	}
-}
-
-// While too many drives are missing healing replaces nothing. Once they are back
-// the state on enough of them is used, whatever time was stored.
-func TestHealObjectStaleWithDrivesMissing(t *testing.T) {
-	f := newStaleMetaFixture(t)
-	versionID := f.put(t, "object", "data", nil)
-	// The current state was written by a server with a slow clock.
-	current := staleHold("OFF", staleTime(1))
-	f.update(t, "object", versionID, staleHold("ON", staleTime(2)), 0)
-	f.update(t, "object", versionID, current, 1, 2, 3)
-	before, _ := f.snapshot(t, "object")
-	f.offline(func() { f.heal(t, "object", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan}) }, 2, 3)
-	if after, _ := f.snapshot(t, "object"); !maps.Equal(before, after) {
-		t.Error("healing changed files while drives were missing")
-	}
-	f.heal(t, "object", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-	for i, c := range f.copies(t, "object", versionID) {
-		if !maps.Equal(c, current) {
-			t.Errorf("drive %d has %v, want %v", i, c, current)
+	for drive := range 4 {
+		object := fmt.Sprintf("object-%d", drive)
+		versionID := f.put(t, object, "data", nil)
+		f.update(t, object, versionID, staleRetention("GOVERNANCE", time.Hour, staleTime(1)), drive)
+		f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+		oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, ObjectOptions{VersionID: versionID, Versioned: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opts, _, err := putReplicationOpts(t.Context(), "", oi); err != nil || opts.Mode != "GOVERNANCE" {
+			t.Errorf("drive %d: mode %q, %v", drive, opts.Mode, err)
 		}
 	}
 }
 
-// Drives merge an update into what they have, which can't remove the state that
-// a failed update left behind. Empty values mean the same. The time can't be
-// empty, that would keep the version from being replicated.
-func TestHealObjectClearsFailedUpdate(t *testing.T) {
-	f := newStaleMetaFixture(t)
-	disk := f.obj.(*erasureServerPools).serverPools[0].GetDisks(0)()[2]
-	versionID := f.put(t, "object", "data", nil)
-	f.update(t, "object", versionID, staleMerge(staleRetention("GOVERNANCE", time.Hour, staleTime(1)), staleHold("ON", staleTime(1)), staleTags("a=b", staleTime(1))), 2)
-	f.heal(t, "object", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-	fi, err := disk.ReadVersion(t.Context(), "", f.bucket, "object", versionID, ReadOptions{})
-	if err != nil {
-		t.Fatal(err)
+// Protection remains until a removal reaches all drives, or it is repeated.
+func TestAPIObjectLockRemoval(t *testing.T) {
+	bypass := map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"}
+	hold := func(f *staleMetaFixture, object, query, status string) *httptest.ResponseRecorder {
+		return f.do(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML(status), nil)
 	}
-	for _, key := range []string{staleModeKey, staleUntilKey, staleHoldKey, xhttp.AmzObjectTagging} {
-		if v := fi.Metadata[key]; v != "" {
-			t.Errorf("%s = %q was kept", key, v)
-		}
-	}
-	for _, key := range []string{staleRetentionKey, staleHoldTimeKey, staleTagTimeKey} {
-		if v, ok := fi.Metadata[key]; ok {
-			if updated, err := time.Parse(time.RFC3339Nano, v); err != nil || !updated.Equal(fi.ModTime) {
-				t.Errorf("%s = %q, want the time of the version %v", key, v, fi.ModTime)
+	for _, kind := range []string{"hold", "retention"} {
+		set := func(f *staleMetaFixture, object, query string) *httptest.ResponseRecorder {
+			if kind == "hold" {
+				return hold(f, object, query, "ON")
 			}
+			return f.do(t, http.MethodPut, object, query+"&retention", staleRetentionXML("GOVERNANCE", UTCNow().Add(time.Hour)), nil)
 		}
-	}
-	before, _ := f.snapshot(t, "object")
-	f.heal(t, "object", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-	if after, _ := f.snapshot(t, "object"); !maps.Equal(before, after) {
-		t.Error("second heal changed files")
-	}
-	f.must(t, http.MethodDelete, "object", "?versionId="+versionID, "", nil)
-}
-
-// A removal that reached too few drives returned an error, so the version stays
-// protected. Repeating it works.
-func TestAPIObjectLockFailedRemoval(t *testing.T) {
-	for _, drives := range []int{2, 4} {
-		f := newStaleMetaFixtureDrives(t, drives)
+		remove := func(f *staleMetaFixture, object, query string) *httptest.ResponseRecorder {
+			if kind == "hold" {
+				return hold(f, object, query, "OFF")
+			}
+			return f.do(t, http.MethodPut, object, query+"&retention", "<Retention></Retention>", bypass)
+		}
 		for _, tc := range []struct {
-			name    string
-			initial map[string]string
-			remove  func(object, query string) *httptest.ResponseRecorder
+			name      string
+			drives    int
+			setMissed []int // drives that are offline when the protection is set
+			offline   []int // and when it is removed
+			fails     bool
 		}{
-			{"hold", map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}, func(object, query string) *httptest.ResponseRecorder {
-				return f.do(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil)
-			}},
-			{"retention", map[string]string{xhttp.AmzObjectLockMode: "GOVERNANCE", xhttp.AmzObjectLockRetainUntilDate: amztime.ISO8601Format(UTCNow().Add(time.Hour))}, func(object, query string) *httptest.ResponseRecorder {
-				return f.do(t, http.MethodPut, object, query+"&retention", "<Retention></Retention>", map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"})
-			}},
+			{"one drive offline", 4, nil, []int{0}, false},
+			{"no write quorum", 4, nil, []int{0, 1}, true},
+			{"no write quorum of two drives", 2, nil, []int{0}, true},
+			// The drive that missed the protection and the ones that the failed
+			// removal reached are a write quorum.
+			{"failed after a missed update", 4, []int{0}, []int{0, 1}, true},
 		} {
-			for down := range drives {
-				t.Run(fmt.Sprintf("%s/drives-%d/down-%d", tc.name, drives, down), func(t *testing.T) {
-					object := fmt.Sprintf("%s-%d", tc.name, down)
-					versionID := f.put(t, object, "data", tc.initial)
-					query := "?versionId=" + versionID
-					offline := []int{down, (down + 1) % drives}[:drives/2]
-					f.offline(func() {
-						if rec := tc.remove(object, query); rec.Code/100 == 2 {
-							t.Fatalf("removal succeeded without write quorum: HTTP %d", rec.Code)
+			for shift := range tc.drives {
+				t.Run(fmt.Sprintf("%s/%s/shift-%d", kind, tc.name, shift), func(t *testing.T) {
+					f := newStaleMetaFixtureDrives(t, tc.drives)
+					rotate := func(drives []int) (r []int) {
+						for _, d := range drives {
+							r = append(r, (d+shift)%tc.drives)
 						}
-					}, offline...)
+						return r
+					}
+					versionID := f.put(t, "object", "data", nil)
+					query := "?versionId=" + versionID
+					f.offline(func() {
+						if rec := set(f, "object", query); rec.Code != http.StatusOK {
+							t.Fatalf("set: HTTP %d %s", rec.Code, rec.Body)
+						}
+					}, rotate(tc.setMissed)...)
+					f.offline(func() {
+						if rec := remove(f, "object", query); (rec.Code != http.StatusOK) != tc.fails {
+							t.Fatalf("remove: HTTP %d %s", rec.Code, rec.Body)
+						}
+					}, rotate(tc.offline)...)
 					protected := func(when string) {
 						t.Helper()
-						if rec := f.do(t, http.MethodDelete, object, query, "", nil); rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
+						if rec := f.do(t, http.MethodDelete, "object", query, "", nil); rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
 							t.Fatalf("%s: DeleteObject: HTTP %d %s, want 400 InvalidRequest", when, rec.Code, rec.Body)
 						}
 					}
 					protected("before heal")
-					before, _ := f.snapshot(t, object)
-					f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-					if after, _ := f.snapshot(t, object); !maps.Equal(before, after) {
+					before, _ := f.snapshot(t, "object")
+					f.heal(t, "object", versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+					if after, _ := f.snapshot(t, "object"); !maps.Equal(before, after) {
 						t.Error("healing changed files")
 					}
 					protected("after heal")
-					if rec := tc.remove(object, query); rec.Code/100 != 2 {
+					if rec := remove(f, "object", query); rec.Code != http.StatusOK {
 						t.Fatalf("second removal: HTTP %d %s", rec.Code, rec.Body)
 					}
-					copies := f.copies(t, object, versionID)
-					for i, c := range copies {
-						if !maps.Equal(c, copies[0]) {
-							t.Errorf("drive %d has %v, drive 0 %v", i, c, copies[0])
-						}
-					}
-					f.must(t, http.MethodDelete, object, query, "", nil)
+					f.must(t, http.MethodDelete, "object", query, "", nil)
 				})
 			}
 		}
 	}
 }
 
-// staleUpdateOps are updates that aren't meant to change the lock state.
-func staleUpdateOps(t *testing.T, f *staleMetaFixture) map[string]func(object, versionID string) {
-	opts := func(versionID string) ObjectOptions {
-		return ObjectOptions{VersionID: versionID, Versioned: true}
+// staleUpdateOps are updates that aren't meant to change the lock state. Each is
+// based on what was read before, without the lock for writing.
+func staleUpdateOps(t *testing.T, f *staleMetaFixture) map[string]func(oi ObjectInfo) {
+	copyTo := func(oi ObjectInfo, modTime time.Time) {
+		oi = oi.Clone()
+		oi.metadataOnly = true
+		oi.UserDefined["x-amz-meta-updated"] = "true"
+		opts := ObjectOptions{VersionID: oi.VersionID}
+		dstOpts := ObjectOptions{VersionID: oi.VersionID, MTime: modTime}
+		if _, err := f.obj.CopyObject(t.Context(), oi.Bucket, oi.Name, oi.Bucket, oi.Name, oi, opts, dstOpts); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return map[string]func(object, versionID string){
-		"tags": func(object, versionID string) {
-			f.must(t, http.MethodPut, object, "?versionId="+versionID+"&tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>`, nil)
+	return map[string]func(oi ObjectInfo){
+		"tags": func(oi ObjectInfo) {
+			f.must(t, http.MethodPut, oi.Name, "?versionId="+oi.VersionID+"&tagging", staleTaggingXML, nil)
 		},
 		// Like the replication status.
-		"metadata": func(object, versionID string) {
-			o := opts(versionID)
-			o.EvalMetadataFn = func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
+		"metadata": func(oi ObjectInfo) {
+			opts := ObjectOptions{VersionID: oi.VersionID, Versioned: true}
+			opts.EvalMetadataFn = func(oi *ObjectInfo, _ error) (ReplicateDecision, error) {
 				oi.UserDefined["x-amz-meta-updated"] = "true"
 				return ReplicateDecision{}, nil
 			}
-			if _, err := f.obj.PutObjectMetadata(t.Context(), f.bucket, object, o); err != nil {
+			if _, err := f.obj.PutObjectMetadata(t.Context(), oi.Bucket, oi.Name, opts); err != nil {
 				t.Fatal(err)
 			}
 		},
-		// Like the request to restore a transitioned version.
-		"copy": func(object, versionID string) {
-			oi, err := f.obj.GetObjectInfo(t.Context(), f.bucket, object, opts(versionID))
-			if err != nil {
-				t.Fatal(err)
-			}
-			oi.metadataOnly = true
-			oi.UserDefined["x-amz-meta-updated"] = "true"
-			if _, err = f.obj.CopyObject(t.Context(), f.bucket, object, f.bucket, object, oi, ObjectOptions{VersionID: versionID}, ObjectOptions{VersionID: versionID, MTime: oi.ModTime}); err != nil {
-				t.Fatal(err)
-			}
-		},
+		"restore request": func(oi ObjectInfo) { copyTo(oi, oi.ModTime) },
+		"key rotation":    func(oi ObjectInfo) { copyTo(oi, time.Time{}) },
 	}
 }
 
 // An update that has nothing to do with the lock state must not write a state
-// that isn't known to be current to all drives. Otherwise a removed hold would
-// be back for good once the drives are.
-func TestObjectLockUndecidedUnrelatedUpdate(t *testing.T) {
+// that was read before to other drives.
+func TestObjectLockUnrelatedUpdate(t *testing.T) {
 	f := newStaleMetaFixture(t)
 	for name, op := range staleUpdateOps(t, f) {
 		for stale := range 4 {
@@ -1002,126 +831,219 @@ func TestObjectLockUndecidedUnrelatedUpdate(t *testing.T) {
 				if stale == down {
 					continue
 				}
-				t.Run(fmt.Sprintf("%s/stale-%d/down-%d", name, stale, down), func(t *testing.T) {
-					object := fmt.Sprintf("%s-%d-%d", name, stale, down)
-					versionID := f.put(t, object, "data", map[string]string{xhttp.AmzObjectLockLegalHold: "ON"})
-					query := "?versionId=" + versionID
-					f.offline(func() { f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil) }, stale)
-					// The clock of the server that set the hold was ahead.
-					f.update(t, object, versionID, staleHold("ON", UTCNow().Add(time.Hour).Format(time.RFC3339Nano)), stale)
-					before := f.copies(t, object, versionID)
-					f.offline(func() {
+				// The other drive is back either before the update, or after it.
+				for _, back := range []bool{true, false} {
+					t.Run(fmt.Sprintf("%s/stale-%d/down-%d/back=%t", name, stale, down, back), func(t *testing.T) {
+						object := strings.ReplaceAll(fmt.Sprintf("%s-%d-%d-%t", name, stale, down, back), " ", "-")
+						versionID := f.put(t, object, "data", staleMerge(map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}))
+						query := "?versionId=" + versionID
+						remove := func() { f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil) }
+						f.offline(remove, stale)
+						before := f.copies(t, object, versionID)
+						var oi ObjectInfo
+						f.offline(func() {
+							var err error
+							if oi, err = f.obj.GetObjectInfo(t.Context(), f.bucket, object, ObjectOptions{VersionID: versionID, Versioned: true}); err != nil {
+								t.Fatal(err)
+							}
+							if !back {
+								op(oi)
+							}
+						}, down)
+						if back {
+							op(oi)
+						}
+						for i, c := range f.copies(t, object, versionID) {
+							if c[staleHoldKey] != before[i][staleHoldKey] || c[staleHoldTimeKey] != before[i][staleHoldTimeKey] {
+								t.Errorf("drive %d has %v, had %v", i, c, before[i])
+							}
+						}
+						// The drive that missed the removal still protects the version.
+						f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
 						if rec := f.do(t, http.MethodDelete, object, query, "", nil); rec.Code != http.StatusBadRequest {
-							t.Errorf("DeleteObject with a drive down: HTTP %d", rec.Code)
+							t.Errorf("DeleteObject: HTTP %d", rec.Code)
 						}
-						op(object, versionID)
-					}, down)
-					for i, c := range f.copies(t, object, versionID) {
-						if c[staleHoldKey] != before[i][staleHoldKey] || c[staleHoldTimeKey] != before[i][staleHoldTimeKey] {
-							t.Errorf("drive %d has %v, had %v", i, c, before[i])
-						}
-						if name == "tags" && i != down && c[xhttp.AmzObjectTagging] != "a=b" {
-							t.Errorf("drive %d has tags %q", i, c[xhttp.AmzObjectTagging])
-						}
-					}
-					f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-					for i, c := range f.copies(t, object, versionID) {
-						if c[staleHoldKey] != "OFF" {
-							t.Errorf("drive %d has %v after heal", i, c)
-						}
-					}
-					f.must(t, http.MethodDelete, object, query, "", nil)
-				})
-			}
-		}
-	}
-}
-
-// Setting a state that already applies, but isn't known to be current, must
-// write it to all drives.
-func TestObjectLockUndecidedSetAgain(t *testing.T) {
-	f := newStaleMetaFixture(t)
-	until := UTCNow().Add(24 * time.Hour).Truncate(time.Second)
-	for down := range 4 {
-		object := fmt.Sprintf("object-%d", down)
-		versionID := f.put(t, object, "data", nil)
-		query := "?versionId=" + versionID
-		state := staleMerge(staleHold("ON", staleTime(1)), staleTags("a=b", ""), map[string]string{staleModeKey: "GOVERNANCE", staleUntilKey: amztime.ISO8601Format(until), staleRetentionKey: staleTime(1)})
-		f.update(t, object, versionID, state, (down+1)%4)
-		f.offline(func() {
-			f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("ON"), nil)
-			f.must(t, http.MethodPut, object, query+"&retention", staleRetentionXML("GOVERNANCE", until), nil)
-			f.must(t, http.MethodPut, object, query+"&tagging", `<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>`, nil)
-		}, down)
-		f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-		for i, c := range f.copies(t, object, versionID) {
-			for _, key := range []string{staleHoldKey, staleModeKey, staleUntilKey, xhttp.AmzObjectTagging} {
-				if c[key] != state[key] {
-					t.Errorf("down %d: drive %d has %s = %q, want %q", down, i, key, c[key], state[key])
+						remove()
+						f.must(t, http.MethodDelete, object, query, "", nil)
+					})
 				}
 			}
 		}
 	}
 }
 
-// Healing the data of a drive must not replace its state with one that isn't
-// known to be current.
-func TestHealObjectDataUndecidedState(t *testing.T) {
+// Setting a state that already applies writes it to all drives.
+func TestObjectLockSetAgain(t *testing.T) {
 	f := newStaleMetaFixture(t)
-	disks := f.obj.(*erasureServerPools).serverPools[0].GetDisks(0)()
-	for damaged := range 3 {
-		object := fmt.Sprintf("object-%d", damaged)
-		data := strings.Repeat("data", 75<<10)
-		versionID := f.put(t, object, data, map[string]string{xhttp.AmzObjectLockLegalHold: "ON"})
+	until := UTCNow().Add(24 * time.Hour).Truncate(time.Second)
+	state := staleMerge(staleHold("ON", staleTime(1)), staleTags("a=b", ""), map[string]string{staleModeKey: "GOVERNANCE", staleUntilKey: amztime.ISO8601Format(until), staleRetentionKey: staleTime(1)})
+	for drive := range 4 {
+		object := fmt.Sprintf("object-%d", drive)
+		versionID := f.put(t, object, "data", nil)
 		query := "?versionId=" + versionID
-		// Drive 3 misses the removal, and another one is down later.
-		f.offline(func() { f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("OFF"), nil) }, 3)
-		fi, err := disks[damaged].ReadVersion(t.Context(), "", f.bucket, object, versionID, ReadOptions{})
-		if err != nil {
-			t.Fatal(err)
+		f.update(t, object, versionID, state, drive)
+		f.must(t, http.MethodPut, object, query+"&legal-hold", staleHoldXML("ON"), nil)
+		f.must(t, http.MethodPut, object, query+"&retention", staleRetentionXML("GOVERNANCE", until), nil)
+		f.must(t, http.MethodPut, object, query+"&tagging", staleTaggingXML, nil)
+		for i, c := range f.copies(t, object, versionID) {
+			for _, key := range []string{staleHoldKey, staleModeKey, staleUntilKey, xhttp.AmzObjectTagging} {
+				if c[key] != state[key] {
+					t.Errorf("drive %d has %s = %q, want %q", i, key, c[key], state[key])
+				}
+			}
 		}
-		part := pathJoin(disks[damaged].String(), f.bucket, object, fi.DataDir, "part.1")
-		if err = os.Remove(part); err != nil {
-			t.Fatal(err)
+	}
+}
+
+// slowDisk doesn't return versions until release is closed.
+type slowDisk struct {
+	StorageAPI
+	release <-chan struct{}
+}
+
+func (d slowDisk) ReadVersion(ctx context.Context, origvolume, volume, path, versionID string, opts ReadOptions) (FileInfo, error) {
+	<-d.release
+	return d.StorageAPI.ReadVersion(ctx, origvolume, volume, path, versionID, opts)
+}
+
+// GET and HEAD must not return before the drives that protect the version have
+// responded. A failed removal may be on all that respond first.
+func TestAPIObjectLockSlowDrives(t *testing.T) {
+	const drives, removed = 16, 9
+	f := newStaleMetaFixtureDrives(t, drives)
+	saved := globalStorageClass.GetParityForSC(storageclass.RRS)
+	globalStorageClass.Update(storageclass.Config{Standard: storageclass.StorageClass{Parity: 8}, RRS: storageclass.StorageClass{Parity: 4}})
+	t.Cleanup(func() {
+		globalStorageClass.Update(storageclass.Config{Standard: storageclass.StorageClass{Parity: 8}, RRS: storageclass.StorageClass{Parity: saved}})
+	})
+	versionID := f.put(t, "object", "", map[string]string{xhttp.AmzStorageClass: storageclass.RRS, xhttp.AmzObjectLockLegalHold: "ON"})
+	f.update(t, "object", versionID, staleHold("OFF", staleTime(1)), 0, 1, 2, 3, 4, 5, 6, 7, 8)
+
+	sets := f.obj.(*erasureServerPools).serverPools[0]
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		release := make(chan struct{})
+		disks := slices.Clone(sets.GetDisks(0)())
+		sets.erasureDisksMu.Lock()
+		for i := removed; i < drives; i++ {
+			sets.erasureDisks[0][i] = slowDisk{disks[i], release}
 		}
-		before := f.copies(t, object, versionID)
-		f.offline(func() { f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan}) }, (damaged+1)%3)
-		if _, err = os.Stat(part); err != nil {
-			t.Errorf("damaged %d: not healed: %v", damaged, err)
+		sets.erasureDisksMu.Unlock()
+		timer := time.AfterFunc(300*time.Millisecond, func() { close(release) })
+		if got := f.must(t, method, "object", "?versionId="+versionID, "", nil).Header().Get(xhttp.AmzObjectLockLegalHold); got != "ON" {
+			t.Errorf("%s: legal hold %q, want ON", method, got)
 		}
-		if got := f.copies(t, object, versionID); !slices.EqualFunc(got, before, maps.Equal[map[string]string]) {
-			t.Errorf("damaged %d: got %v, want %v", damaged, got, before)
+		if timer.Stop() {
+			close(release)
 		}
-		f.heal(t, object, versionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-		f.must(t, http.MethodDelete, object, query, "", nil)
+		sets.erasureDisksMu.Lock()
+		copy(sets.erasureDisks[0], disks)
+		sets.erasureDisksMu.Unlock()
+	}
+}
+
+// staleNTPServer responds with the time in offset from now, or not at all if
+// that is zero, and counts the queries.
+func staleNTPServer(t *testing.T, offset time.Duration) (addr string, queries *atomic.Int32) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	queries = new(atomic.Int32)
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			queries.Add(1)
+			if offset == 0 || n < 48 {
+				continue
+			}
+			now := time.Now().Add(offset)
+			stamp := uint64(now.Unix()+2208988800)<<32 | uint64(now.Nanosecond())<<32/1e9
+			resp := make([]byte, 48)
+			resp[0], resp[1] = 4<<3|4, 1 // version 4, server, stratum 1
+			copy(resp[24:32], buf[40:48])
+			for _, at := range []int{16, 32, 40} { // reference, receive, transmit
+				binary.BigEndian.PutUint64(resp[at:], stamp)
+			}
+			conn.WriteTo(resp, from)
+		}
+	}()
+	return conn.LocalAddr().String(), queries
+}
+
+// staleChild runs the calling test in a child process with an environment
+// variable, as MINIO_NTP_SERVER is only read at start.
+func staleChild(t *testing.T, env string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$", "-test.v")
+	cmd.Env = append(os.Environ(), staleChildEnv+"=1", env)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+const staleChildEnv = "_GRANARY_TEST_CHILD"
+
+// Copies may have a COMPLIANCE retention that ends before a GOVERNANCE one. Both
+// must allow a change, at the time of the NTP server, whatever the local time.
+func TestAPIObjectLockBothRetentionModes(t *testing.T) {
+	for name, offset := range map[string]time.Duration{"local-ahead": -2 * time.Hour, "local-behind": 2 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv(staleChildEnv) == "" {
+				addr, queries := staleNTPServer(t, offset)
+				staleChild(t, "MINIO_NTP_SERVER="+addr)
+				if queries.Load() == 0 {
+					t.Error("the NTP server wasn't used")
+				}
+				return
+			}
+			f := newStaleMetaFixture(t)
+			// Expired by one clock only.
+			comp := staleRetention("COMPLIANCE", offset/2, "")
+			gov := staleRetention("GOVERNANCE", 48*time.Hour, "")
+			bypass := map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"}
+			// Going by the NTP server, COMPLIANCE is in force or GOVERNANCE is all
+			// that is left, which can be bypassed.
+			headers, wantBypass := bypass, http.StatusBadRequest
+			if offset > 0 {
+				headers, wantBypass = nil, http.StatusNoContent
+			}
+			for drive := range 4 {
+				object := fmt.Sprintf("object-%d", drive)
+				versionID := f.put(t, object, "data", nil)
+				query := "?versionId=" + versionID
+				f.update(t, object, versionID, comp, drive, (drive+1)%4)
+				f.update(t, object, versionID, gov, (drive+2)%4, (drive+3)%4)
+				for _, xml := range []string{staleRetentionXML("GOVERNANCE", UTCNow().Add(24*time.Hour)), "<Retention></Retention>"} {
+					if rec := f.do(t, http.MethodPut, object, query+"&retention", xml, headers); rec.Code != http.StatusBadRequest {
+						t.Errorf("PutObjectRetention: HTTP %d, want 400", rec.Code)
+					}
+				}
+				rec := f.must(t, http.MethodPost, "", "?delete", fmt.Sprintf(`<Delete><Object><Key>%s</Key><VersionId>%s</VersionId></Object></Delete>`, object, versionID), headers)
+				if !strings.Contains(rec.Body.String(), "<Error>") {
+					t.Errorf("DeleteObjects: %s", rec.Body)
+				}
+				if rec := f.do(t, http.MethodDelete, object, query, "", headers); rec.Code != http.StatusBadRequest {
+					t.Errorf("DeleteObject: HTTP %d, want 400", rec.Code)
+				}
+				if rec := f.do(t, http.MethodDelete, object, query, "", bypass); rec.Code != wantBypass {
+					t.Errorf("DeleteObject with bypass: HTTP %d, want %d", rec.Code, wantBypass)
+				}
+			}
+		})
 	}
 }
 
 // With MINIO_NTP_SERVER set, reads must not ask the server for the time. It may
 // be unreachable, and each query takes seconds then.
 func TestObjectLockReadsDoNotQueryNTP(t *testing.T) {
-	const env = "_GRANARY_TEST_NTP_CHILD"
-	if os.Getenv(env) == "" {
-		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		var queries atomic.Int32
-		go func() {
-			buf := make([]byte, 512)
-			for {
-				if _, _, err := conn.ReadFrom(buf); err != nil {
-					return
-				}
-				queries.Add(1)
-			}
-		}()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
-		cmd.Env = append(os.Environ(), env+"=1", "MINIO_NTP_SERVER="+conn.LocalAddr().String())
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Errorf("%v\n%s", err, out)
-		}
+	if os.Getenv(staleChildEnv) == "" {
+		addr, queries := staleNTPServer(t, 0)
+		staleChild(t, "MINIO_NTP_SERVER="+addr)
 		if n := queries.Load(); n != 0 {
 			t.Errorf("%d NTP queries", n)
 		}
@@ -1131,14 +1053,10 @@ func TestObjectLockReadsDoNotQueryNTP(t *testing.T) {
 	versionID := f.put(t, "object", "data", nil)
 	f.update(t, "object", versionID, staleRetention("COMPLIANCE", time.Hour, ""), 0, 1)
 	f.update(t, "object", versionID, staleRetention("GOVERNANCE", 48*time.Hour, ""), 2, 3)
-	start := time.Now()
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		if got := f.must(t, method, "object", "?versionId="+versionID, "", nil).Header().Get(xhttp.AmzObjectLockMode); got != "COMPLIANCE" {
-			t.Errorf("%s: mode %q", method, got)
+		if got := f.must(t, method, "object", "?versionId="+versionID, "", nil).Header().Get(xhttp.AmzObjectLockMode); got != "GOVERNANCE" {
+			t.Errorf("%s: mode %q, want the one that ends last", method, got)
 		}
-	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("GET and HEAD took %v", d)
 	}
 }
 
@@ -1282,9 +1200,9 @@ func TestStaleLockStateDifferentDataDir(t *testing.T) {
 	}
 }
 
-// Transitioned and restored versions keep their remote object, and get their
-// lock state corrected without their data being touched.
-func TestHealStaleLockStateTransitioned(t *testing.T) {
+// Transitioned and restored versions stay protected, and keep their remote
+// object.
+func TestStaleLockStateTransitioned(t *testing.T) {
 	for _, restored := range []bool{false, true} {
 		for drive := range 4 {
 			t.Run(fmt.Sprintf("restored=%t/drive-%d", restored, drive), func(t *testing.T) {
@@ -1332,14 +1250,12 @@ func TestHealStaleLockStateTransitioned(t *testing.T) {
 					}
 				}
 				check("before heal")
-				for i := range 2 {
-					res, err := f.obj.HealObject(t.Context(), oi.Bucket, oi.Name, oi.VersionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
-					if err != nil {
-						t.Fatal(err)
-					}
-					if stale := slices.Contains(staleDriveStates(res.Before.Drives), madmin.DriveStateMissing); stale != (i == 0) {
-						t.Errorf("heal %d: %v", i, staleDriveStates(res.Before.Drives))
-					}
+				res, err := f.obj.HealObject(t.Context(), oi.Bucket, oi.Name, oi.VersionID, madmin.HealOpts{ScanMode: madmin.HealNormalScan})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := staleDriveStates(res.Before.Drives); slices.Contains(got, madmin.DriveStateMissing) {
+					t.Errorf("heal: %v", got)
 				}
 				check("after heal")
 			})
