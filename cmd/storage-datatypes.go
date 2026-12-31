@@ -242,6 +242,10 @@ type FileInfo struct {
 	// File metadata
 	Metadata map[string]string `msg:"meta"`
 
+	// Metadata of a copy with a COMPLIANCE retention that ends before the
+	// GOVERNANCE one in Metadata, see applyLockState. Not stored or sent.
+	compliance map[string]string `msg:"-"`
+
 	// All the parts per object.
 	Parts []ObjectPartInfo `msg:"parts"`
 

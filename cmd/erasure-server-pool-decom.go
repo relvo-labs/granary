@@ -604,6 +604,7 @@ func (z *erasureServerPools) IsDecommissionRunning() bool {
 
 func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bucket string, gr *GetObjectReader) (err error) {
 	objInfo := gr.ObjInfo
+	objInfo.UserDefined = strictestMetadata(objInfo.UserDefined, objInfo.compliance)
 
 	defer func() {
 		gr.Close()

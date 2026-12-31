@@ -154,6 +154,7 @@ func (fi FileInfo) ToObjectInfo(bucket, object string, versioned bool) ObjectInf
 	// response headers. e.g, X-Minio-* or X-Amz-*.
 	// Tags have also been extracted, we remove that as well.
 	objInfo.UserDefined = cleanMetadata(fi.Metadata)
+	objInfo.compliance = fi.compliance
 
 	// All the parts per object.
 	objInfo.Parts = fi.Parts
@@ -288,198 +289,105 @@ func (fi FileInfo) ObjectToPartOffset(ctx context.Context, offset int64) (partIn
 	return 0, 0, InvalidRange{}
 }
 
-// metadataKey is a stored metadata key. Object Lock keys are also accepted in
-// the alt spelling, see objectlock.GetObjectRetentionMeta.
-type metadataKey struct {
-	name, alt string
-}
+// lockKeys are the metadata keys of the retention or the legal hold of a
+// version, in both spellings that are accepted.
+type lockKeys []string
 
-func (k metadataKey) lookup(m map[string]string) (string, bool) {
-	v, ok := m[k.name]
-	if !ok && k.alt != "" {
-		v, ok = m[k.alt]
-	}
-	return v, ok
-}
-
-// inPlaceState is state of an object version that is updated in place. Such an
-// update leaves the ModTime of the version as is, so a copy on a drive that
-// missed it looks as current as the others.
-type inPlaceState struct {
-	keys []metadataKey
-	// updated is the key with the time of the last update. Clocks differ and
-	// updates may fail, so it tells nothing about which copy is current.
-	updated metadataKey
-	// stricter returns whether a protects the version more than b does. It is
-	// nil if there is no such order.
-	stricter func(a, b map[string]string, now time.Time) bool
-}
-
-// Only state that decides about access is listed. Other metadata may differ
-// between drives for good reasons, or without harm.
 var (
-	retentionState = inPlaceState{
-		keys: []metadataKey{
-			{strings.ToLower(xhttp.AmzObjectLockMode), xhttp.AmzObjectLockMode},
-			{strings.ToLower(xhttp.AmzObjectLockRetainUntilDate), xhttp.AmzObjectLockRetainUntilDate},
-		},
-		updated:  metadataKey{name: ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp},
-		stricter: stricterRetention,
+	retentionKeys = lockKeys{
+		strings.ToLower(xhttp.AmzObjectLockMode), xhttp.AmzObjectLockMode,
+		strings.ToLower(xhttp.AmzObjectLockRetainUntilDate), xhttp.AmzObjectLockRetainUntilDate,
+		ReservedMetadataPrefixLower + ObjectLockRetentionTimestamp,
 	}
-	legalHoldState = inPlaceState{
-		keys:     []metadataKey{{strings.ToLower(xhttp.AmzObjectLockLegalHold), xhttp.AmzObjectLockLegalHold}},
-		updated:  metadataKey{name: ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp},
-		stricter: stricterLegalHold,
+	legalHoldKeys = lockKeys{
+		strings.ToLower(xhttp.AmzObjectLockLegalHold), xhttp.AmzObjectLockLegalHold,
+		ReservedMetadataPrefixLower + ObjectLockLegalHoldTimestamp,
 	}
-	taggingState = inPlaceState{
-		keys:    []metadataKey{{name: xhttp.AmzObjectTagging}},
-		updated: metadataKey{name: ReservedMetadataPrefixLower + TaggingTimestamp},
-	}
-	inPlaceStates = [...]*inPlaceState{&retentionState, &legalHoldState, &taggingState}
 )
 
-func stricterLegalHold(a, b map[string]string, _ time.Time) bool {
-	return objectlock.GetObjectLegalHoldMeta(a).Status == objectlock.LegalHoldOn &&
-		objectlock.GetObjectLegalHoldMeta(b).Status != objectlock.LegalHoldOn
-}
-
-func stricterRetention(a, b map[string]string, now time.Time) bool {
-	// COMPLIANCE can't be bypassed, but only protects until it expires.
-	level := func(r objectlock.ObjectRetention) int {
-		switch {
-		case !r.Mode.Valid():
-			return 0
-		case r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(now):
-			return 2
-		}
-		return 1
-	}
-	ra, rb := objectlock.GetObjectRetentionMeta(a), objectlock.GetObjectRetentionMeta(b)
-	if la, lb := level(ra), level(rb); la != lb {
-		return la > lb
-	}
-	return ra.RetainUntilDate.After(rb.RetainUntilDate.Time)
-}
-
-// equal returns whether a and b have the same state. A missing key and an
-// empty value both mean that it isn't set.
-func (s *inPlaceState) equal(a, b map[string]string) bool {
-	for _, k := range s.keys {
-		va, _ := k.lookup(a)
-		vb, _ := k.lookup(b)
-		if va != vb {
-			return false
-		}
-	}
-	return true
-}
-
-// copyTo replaces the state in dst with the one of src, or removes it if src is
-// nil.
-func (s *inPlaceState) copyTo(dst, src map[string]string) {
-	for _, k := range append(slices.Clone(s.keys), s.updated) {
-		v, ok := k.lookup(src)
-		delete(dst, k.name)
-		delete(dst, k.alt)
-		if ok {
-			dst[k.name] = v
+// replace replaces the keys in dst with those of src, which may be nil.
+func (keys lockKeys) replace(dst, src map[string]string) {
+	for _, k := range keys {
+		delete(dst, k)
+		if v, ok := src[k]; ok {
+			dst[k] = v
 		}
 	}
 }
 
-// current returns a copy with the current state, and whether it is known to be.
-// It is if as many copies have it as an update must reach to succeed. Otherwise
-// the update may have failed, or drives with a later one may be missing. Then
-// it is the copy that protects the version the most, or else the first one.
-func (s *inPlaceState) current(copies []map[string]string, writeQuorum int, now time.Time) (current map[string]string, known bool) {
-	current = copies[0]
-	for _, m := range copies {
-		count := 0
-		for _, other := range copies {
-			if s.equal(m, other) {
-				count++
-			}
+// applyLockState sets the retention and legal hold of a version in fi, which is
+// the first of its copies. They are updated in place, which a drive may miss
+// without its copy looking outdated. So a version is protected if any copy says
+// so.
+//
+// Of retentions in both modes the one that ends last is set. If that is
+// GOVERNANCE, it doesn't cover a COMPLIANCE that ends before, see
+// ObjectInfo.retentions.
+func applyLockState(fi *FileInfo, copies []map[string]string) {
+	held := func(m map[string]string) bool {
+		return objectlock.GetObjectLegalHoldMeta(m).Status == objectlock.LegalHoldOn
+	}
+	later := func(a, b objectlock.ObjectRetention) bool {
+		return a.Mode.Valid() && (!b.Mode.Valid() || a.RetainUntilDate.After(b.RetainUntilDate.Time) ||
+			a.RetainUntilDate.Equal(b.RetainUntilDate.Time) && a.Mode == objectlock.RetCompliance && b.Mode != a.Mode)
+	}
+	hold, retained := 0, 0
+	last := objectlock.GetObjectRetentionMeta(copies[0])
+	var lastCompliance objectlock.ObjectRetention
+	for i, m := range copies {
+		if held(m) && !held(copies[hold]) {
+			hold = i
 		}
-		// There is nothing to decide if all copies agree.
-		if count >= writeQuorum || count == len(copies) {
-			return m, true
+		ret := objectlock.GetObjectRetentionMeta(m)
+		if later(ret, last) {
+			retained, last = i, ret
 		}
-		if s.stricter != nil && s.stricter(m, current, now) {
-			current = m
+		if ret.Mode == objectlock.RetCompliance && later(ret, lastCompliance) {
+			fi.compliance, lastCompliance = m, ret
 		}
 	}
-	return current, false
-}
-
-// applyCurrentState sets the current Object Lock state and tags in fi, which is
-// the first of the copies. It returns those that aren't known to be current.
-// These must not be written to other drives.
-func applyCurrentState(fi *FileInfo, copies []map[string]string) (unknown []*inPlaceState) {
-	now := UTCNow()
-	cloned := false
-	for _, s := range inPlaceStates {
-		current, known := s.current(copies, fi.WriteQuorum(0), now)
-		if !known {
-			unknown = append(unknown, s)
-		}
-		if s.equal(fi.Metadata, current) {
-			continue
-		}
-		if !cloned {
-			fi.Metadata = cloneMSS(fi.Metadata)
-			cloned = true
-		}
-		s.copyTo(fi.Metadata, current)
+	if last.Mode == objectlock.RetCompliance {
+		fi.compliance = nil
 	}
-	return unknown
+	if hold > 0 || retained > 0 {
+		fi.Metadata = cloneMSS(fi.Metadata)
+		legalHoldKeys.replace(fi.Metadata, copies[hold])
+		retentionKeys.replace(fi.Metadata, copies[retained])
+	}
 }
 
-// withoutStates returns a copy of metadata without the given states. Drives
-// keep the ones they have if they are updated with it.
-func withoutStates(metadata map[string]string, states []*inPlaceState) map[string]string {
+// withoutLockState returns what to update all copies of a version with, to
+// change previous to metadata. An update that doesn't set the retention or legal
+// hold leaves each copy its own. One that does changes at least the time.
+func withoutLockState(metadata, previous map[string]string) map[string]string {
 	metadata = cloneMSS(metadata)
-	for _, s := range states {
-		s.copyTo(metadata, nil)
+	for _, keys := range []lockKeys{retentionKeys, legalHoldKeys} {
+		if !slices.ContainsFunc(keys, func(k string) bool { return metadata[k] != previous[k] }) {
+			keys.replace(metadata, nil)
+		}
 	}
 	return metadata
 }
 
-// missedUpdate returns the metadata to update a copy with to have the same state
-// as latest, or nil. States that aren't known to be current are left alone.
-//
-// An update can't remove keys. An empty value means the same, except for a time,
-// for which replication uses the ModTime if it is missing.
-func missedUpdate(latest FileInfo, unknown []*inPlaceState, metadata map[string]string) (update map[string]string) {
-	for _, s := range inPlaceStates {
-		if slices.Contains(unknown, s) || s.equal(latest.Metadata, metadata) {
-			continue
-		}
-		if update == nil {
-			update = make(map[string]string)
-		}
-		for _, k := range s.keys {
-			update[k.name], _ = k.lookup(latest.Metadata)
-		}
-		if updated, ok := s.updated.lookup(latest.Metadata); ok {
-			update[s.updated.name] = updated
-		} else if _, ok = s.updated.lookup(metadata); ok {
-			update[s.updated.name] = latest.ModTime.UTC().Format(time.RFC3339Nano)
-		}
+// strictestMetadata returns the metadata for a new copy of a version, which can
+// have only one retention: COMPLIANCE until it ends, as it can't be bypassed.
+func strictestMetadata(metadata, compliance map[string]string) map[string]string {
+	if compliance == nil {
+		return metadata
 	}
-	return update
+	t, err := objectlock.UTCNowNTP()
+	if err == nil && objectlock.GetObjectRetentionMeta(compliance).RetainUntilDate.Before(t) {
+		return metadata
+	}
+	metadata = cloneMSS(metadata)
+	retentionKeys.replace(metadata, compliance)
+	return metadata
 }
 
 func findFileInfoInQuorum(ctx context.Context, metaArr []FileInfo, modTime time.Time, etag string, quorum int) (FileInfo, error) {
-	fi, _, err := findFileInfoAndState(ctx, metaArr, modTime, etag, quorum)
-	return fi, err
-}
-
-// findFileInfoAndState returns the FileInfo that a quorum of metaArr agrees on,
-// with the Object Lock state and tags that apply, see applyCurrentState.
-func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.Time, etag string, quorum int) (fi FileInfo, unknown []*inPlaceState, err error) {
 	// with less quorum return error.
 	if quorum < 1 {
-		return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
+		return FileInfo{}, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInsufficientOnlineDrives}
 	}
 	metaHashes := make([]string, len(metaArr))
 	h := sha256.New()
@@ -546,7 +454,7 @@ func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.
 	}
 
 	if maxCount < quorum {
-		return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+		return FileInfo{}, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
 	}
 
 	// objProps represents properties that go beyond a single version
@@ -559,7 +467,7 @@ func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.
 	otherPropsMap := make(counterMap[objProps])
 	var candidate FileInfo
 	var found bool
-	copies := make([]map[string]string, 0, len(metaArr))
+	var lockStates []map[string]string
 	for i, hash := range metaHashes {
 		if hash == maxHash {
 			if metaArr[i].IsValid() {
@@ -568,7 +476,7 @@ func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.
 					found = true
 				}
 				if metaArr[i].VersionID == candidate.VersionID {
-					copies = append(copies, metaArr[i].Metadata)
+					lockStates = append(lockStates, metaArr[i].Metadata)
 				}
 				props := objProps{
 					succModTime: metaArr[i].SuccessorModTime,
@@ -580,18 +488,16 @@ func findFileInfoAndState(ctx context.Context, metaArr []FileInfo, modTime time.
 	}
 
 	if found {
-		if !candidate.Deleted {
-			unknown = applyCurrentState(&candidate, copies)
-		}
+		applyLockState(&candidate, lockStates)
 		// Update candidate FileInfo with succModTime and numVersions in quorum when available
 		if props, ok := otherPropsMap.GetValueWithQuorum(quorum); ok {
 			candidate.SuccessorModTime = props.succModTime
 			candidate.IsLatest = props.succModTime.IsZero()
 			candidate.NumVersions = props.numVersions
 		}
-		return candidate, unknown, nil
+		return candidate, nil
 	}
-	return FileInfo{}, nil, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+	return FileInfo{}, InsufficientReadQuorum{Err: errErasureReadQuorum, Type: RQInconsistentMeta}
 }
 
 // pickValidFileInfo - picks one valid FileInfo content and returns from a

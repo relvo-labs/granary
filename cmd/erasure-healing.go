@@ -369,7 +369,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	// Latest FileInfo for reference. If a valid metadata is not
 	// present, it is as good as object not found.
-	latestMeta, unknownStates, err := findFileInfoAndState(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
+	latestMeta, err := pickValidFileInfo(ctx, partsMetadata, quorumModTime, quorumETag, readQuorum)
 	if err != nil {
 		return result, err
 	}
@@ -400,18 +400,8 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// to be healed.
 	outDatedDisks := make([]StorageAPI, len(storageDisks))
 	disksToHealCount, xlMetaToHealCount := 0, 0
-	// Updates of the Object Lock state or tags that drives with intact data
-	// missed. These are not counted above, since they are no reason to consider
-	// the object damaged or dangling.
-	missedUpdates := make(map[int]map[string]string)
 	for i := range onlineDisks {
 		yes, isMeta, reason := shouldHealObjectOnDisk(errs[i], dataErrsByDisk[i], partsMetadata[i], latestMeta)
-		if !yes && reason == nil && onlineDisks[i] != nil {
-			if update := missedUpdate(latestMeta, unknownStates, partsMetadata[i].Metadata); update != nil {
-				missedUpdates[i] = update
-				reason = errOutdatedXLMeta
-			}
-		}
 		if yes {
 			outDatedDisks[i] = storageDisks[i]
 			disksToHealCount++
@@ -434,7 +424,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		})
 	}
 
-	if disksToHealCount == 0 && len(missedUpdates) == 0 {
+	if disksToHealCount == 0 {
 		// Nothing to heal!
 		return result, nil
 	}
@@ -443,21 +433,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	// return if it is a dry-run
 	if dryRun {
 		return result, nil
-	}
-
-	// Drives that fail here don't keep the others from being healed. xl.meta is
-	// replaced atomically, as it has other versions of the object as well.
-	var updateErr error
-	for i, update := range missedUpdates {
-		fi := FileInfo{VersionID: latestMeta.VersionID, Metadata: update}
-		if err := onlineDisks[i].UpdateMetadata(ctx, bucket, object, fi, UpdateMetadataOpts{}); err != nil {
-			updateErr = err
-			continue
-		}
-		result.After.Drives[i].State = madmin.DriveStateOk
-	}
-	if disksToHealCount == 0 {
-		return result, updateErr
 	}
 
 	cannotHeal := !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
@@ -553,21 +528,14 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		copyPartsMetadata[i] = partsMetadata[i]
 	}
 
+	latestMeta.Metadata = strictestMetadata(latestMeta.Metadata, latestMeta.compliance)
 	for i := range outDatedDisks {
 		if outDatedDisks[i] == nil {
 			continue
 		}
 		// Make sure to write the FileInfo information
 		// that is expected to be in quorum.
-		own := partsMetadata[i]
 		partsMetadata[i] = cleanFileInfo(latestMeta)
-		if len(unknownStates) > 0 && own.IsValid() && own.ModTime.Equal(latestMeta.ModTime) {
-			// Keep the state of the drive, it may be the current one.
-			partsMetadata[i].Metadata = cloneMSS(latestMeta.Metadata)
-			for _, s := range unknownStates {
-				s.copyTo(partsMetadata[i].Metadata, own.Metadata)
-			}
-		}
 	}
 
 	// source data dir shall be empty in case of XLV1
@@ -713,7 +681,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 	}
 
-	return result, updateErr
+	return result, nil
 }
 
 // checkAbandonedParts will check if an object has abandoned parts,

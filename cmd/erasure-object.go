@@ -122,7 +122,7 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	onlineDisks, modTime, etag := listOnlineDisks(storageDisks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
+	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return oi, toObjectErr(err, srcBucket, srcObject)
 	}
@@ -177,13 +177,12 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 				metaArr[index].Data = nil
 			}
 			metadata := srcInfo.UserDefined
-			// Only replication sets the state of an existing version here. Other
-			// updates of it leave drives what they have if it isn't known.
-			if len(unknownStates) > 0 && !srcInfo.versionOnly && !dstOpts.ReplicationRequest {
+			if !srcInfo.versionOnly && !dstOpts.ReplicationRequest {
+				// Only replication sets the lock state of an existing version
+				// here, others don't change it.
 				metadata = cloneMSS(metadata)
-				for _, s := range unknownStates {
-					s.copyTo(metadata, metaArr[index].Metadata)
-				}
+				retentionKeys.replace(metadata, metaArr[index].Metadata)
+				legalHoldKeys.replace(metadata, metaArr[index].Metadata)
 			}
 			metaArr[index].Metadata = metadata
 			// Preserve existing values
@@ -713,6 +712,11 @@ func readAllXL(ctx context.Context, disks []StorageAPI, bucket, object string, r
 }
 
 func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object string, opts ObjectOptions, readData bool) (FileInfo, []FileInfo, []StorageAPI, error) {
+	if opts.FastGetObjInfo {
+		// Any copy may be the one that protects the version.
+		cfg, err := globalBucketObjectLockSys.Get(bucket)
+		opts.FastGetObjInfo = err == nil && !cfg.LockEnabled
+	}
 	rawArr := make([]RawFileInfo, er.setDriveCount)
 	metaArr := make([]FileInfo, er.setDriveCount)
 	errs := make([]error, er.setDriveCount)
@@ -843,9 +847,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		minDisks++
 	}
 
-	// Object Lock state and tags that more responses may tell.
-	var unknownStates []*inPlaceState
-	calcQuorum := func(metaArr []FileInfo, errs []error) (fi FileInfo, _ []FileInfo, _ []StorageAPI, _ time.Time, _ string, err error) {
+	calcQuorum := func(metaArr []FileInfo, errs []error) (FileInfo, []FileInfo, []StorageAPI, time.Time, string, error) {
 		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
 		if err != nil {
 			return FileInfo{}, nil, nil, time.Time{}, "", err
@@ -854,7 +856,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			return FileInfo{}, nil, nil, time.Time{}, "", err
 		}
 		onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
-		fi, unknownStates, err = findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
+		fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
 		if err != nil {
 			return FileInfo{}, nil, nil, time.Time{}, "", err
 		}
@@ -916,7 +918,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 			fi, onlineMeta, onlineDisks, modTime, etag, err = calcQuorum(metaArr, errs)
 		}
 		rw.Unlock()
-		if err == nil && len(unknownStates) == 0 && (fi.InlineData() || len(fi.Data) > 0) {
+		if err == nil && (fi.InlineData() || len(fi.Data) > 0) {
 			break
 		}
 	}
@@ -2212,7 +2214,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 	onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
+	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2240,11 +2242,8 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 	fi.ModTime = opts.MTime
 	fi.VersionID = opts.VersionID
 
-	// Setting a state again changes at least its time.
 	update := fi
-	update.Metadata = withoutStates(fi.Metadata, slices.DeleteFunc(unknownStates, func(s *inPlaceState) bool {
-		return !s.equal(fi.Metadata, previous) || fi.Metadata[s.updated.name] != previous[s.updated.name]
-	}))
+	update.Metadata = withoutLockState(fi.Metadata, previous)
 	if err = er.updateObjectMeta(ctx, bucket, object, update, onlineDisks); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2296,7 +2295,7 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 	onlineDisks, modTime, etag := listOnlineDisks(disks, metaArr, errs, readQuorum)
 
 	// Pick latest valid metadata.
-	fi, unknownStates, err := findFileInfoAndState(ctx, metaArr, modTime, etag, readQuorum)
+	fi, err := pickValidFileInfo(ctx, metaArr, modTime, etag, readQuorum)
 	if err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2309,14 +2308,12 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 
 	filterOnlineDisksInplace(fi, metaArr, onlineDisks)
 
+	fi.Metadata[xhttp.AmzObjectTagging] = tags
 	fi.ReplicationState = opts.PutReplicationState()
-	update := fi
-	update.Metadata = withoutStates(fi.Metadata, unknownStates)
-	for _, metadata := range []map[string]string{fi.Metadata, update.Metadata} {
-		metadata[xhttp.AmzObjectTagging] = tags
-		maps.Copy(metadata, opts.UserDefined)
-	}
+	maps.Copy(fi.Metadata, opts.UserDefined)
 
+	update := fi
+	update.Metadata = withoutLockState(fi.Metadata, fi.Metadata)
 	if err = er.updateObjectMeta(ctx, bucket, object, update, onlineDisks); err != nil {
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
@@ -2522,6 +2519,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	}
 
 	oi = actualfi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+	oi.UserDefined = strictestMetadata(oi.UserDefined, oi.compliance)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
 	if len(oi.Parts) == 1 {
 		var rs *HTTPRangeSpec

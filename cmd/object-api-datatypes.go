@@ -197,6 +197,8 @@ type ObjectInfo struct {
 	versionOnly  bool // adds a new version, only used by CopyObject
 	keyRotation  bool
 
+	compliance map[string]string // see FileInfo
+
 	// Date and time when the object was last accessed.
 	AccTime time.Time
 
@@ -282,6 +284,7 @@ func (o *ObjectInfo) Clone() (cinfo ObjectInfo) {
 		metadataOnly:               o.metadataOnly,
 		versionOnly:                o.versionOnly,
 		keyRotation:                o.keyRotation,
+		compliance:                 o.compliance,
 		AccTime:                    o.AccTime,
 		Legacy:                     o.Legacy,
 		VersionPurgeStatus:         o.VersionPurgeStatus,

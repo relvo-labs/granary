@@ -188,39 +188,35 @@ Turning root access off only through the stored `api` setting `root_access`
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
 
-## Object Lock state and tags after a drive missed an update
+## Object Lock state after a drive missed an update
 
-Since [issue #246](https://github.com/relvo-labs/granary/issues/246), reads
-use the current retention, legal hold and tags of a version if a drive missed
-their last update, for example because it was offline. Earlier releases used
-the first matching copy, and healing did not correct it. The storage format,
-the storage RPC and the quorum and error rules are unchanged.
+Since [issue #246](https://github.com/relvo-labs/granary/issues/246), a version
+is protected if any readable copy of its metadata says so. Earlier releases used
+the first matching copy, so protection could be missed if that drive was offline
+when a retention or legal hold was set. The storage format, the storage RPC and
+the quorum and error rules are unchanged, and nothing changes for versions whose
+copies agree.
 
-- A state is known to be current if as many readable copies have it as an
-  update must reach to succeed (the write quorum of the object, 3 of 4 drives
-  with EC 2+2). Stored update times are not used, as clocks may differ.
-- Otherwise the strictest retention and legal hold of the readable copies
-  apply. After a legal hold or retention was removed, the version may hence
-  still be protected while drives are offline or have not been healed. The
-  same goes for an update that returned an error: a removal may not take
-  effect, and new protection may. Repeat the update once the drives are back.
-- Tags have no strictest value. If it isn't known which ones are current, those
-  of the first matching copy are used, as before.
-- Normal and deep healing, including the scanner's, correct the other copies
-  only if the state is known. Only `xl.meta` is replaced, not object data that
-  is stored in part files. The drive is reported as `missing` before and `ok`
-  after the heal. Other metadata, such as the replication status, is not
-  compared.
-- Unrelated updates of a version, such as its tags or a restore request, leave
-  each drive the state it has if it isn't known which one is current.
-- Operations that write whole copies use the state that applies: healing a
-  drive whose copy is lost or outdated otherwise, storing the data of a
-  restored version, and moving a version to another pool. A removed legal hold
-  or retention may be back for good afterwards if it wasn't known to be
-  removed. Remove it again then.
-- Servers of an earlier release in the same cluster keep reading the first
-  copy. Upgrade all servers, then heal affected buckets instead of waiting for
-  the scanner, which checks an object only once in many cycles.
-- A state that an earlier release already wrote back to all drives, by updating
-  the version based on an outdated copy, can't be recovered. Check retention
-  and legal hold of versions that were changed while drives were offline.
+- **After removing a legal hold or retention, or shortening a retention, while a
+  drive was offline, repeat it once the drive is back.** The drive still has the
+  protection, so the version is protected again as soon as it can be read.
+  The same goes for a removal that returned an error. An update that
+  returned an error may have set protection.
+- Healing does not change the lock state of intact copies, and doesn't report
+  that copies differ.
+- If copies have retentions in both modes, a change must be allowed by both, at
+  the same time of the NTP server, if configured. Responses show the retention
+  that ends last, or COMPLIANCE if both end at the same time.
+- Updates that are not about the lock state, such as tags, replication status, a
+  restore request or key rotation, leave each copy its own.
+- Whole copies can have only one state: when healing a lost, damaged or older
+  copy, storing the data of a restored version, or moving a version to another
+  pool. They get the legal hold if any copy has it, and the retention that ends
+  last, or COMPLIANCE as long as it is in force.
+- GET and HEAD in buckets with Object Lock wait for all available drives. For
+  small objects they didn't before.
+- Tags of a version are read from the first matching copy, as before.
+- Servers of an earlier release in the same cluster keep using the first copy.
+  Upgrade all servers. Protection that an earlier release already overwrote on
+  all drives can't be recovered. Check retention and legal hold of versions that
+  were changed while drives were offline.

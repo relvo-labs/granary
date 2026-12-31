@@ -22,6 +22,8 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/minio/pkg/v3/policy"
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -50,6 +52,16 @@ func (sys *BucketObjectLockSys) Get(bucketName string) (r objectlock.Retention, 
 	return config.ToRetention(), nil
 }
 
+// retentions returns the retentions of a version that must all allow a change, see
+// applyLockState. The first one is what the version is said to have, if any.
+func (o ObjectInfo) retentions() []objectlock.ObjectRetention {
+	rets := []objectlock.ObjectRetention{objectlock.GetObjectRetentionMeta(o.UserDefined)}
+	if o.compliance != nil {
+		rets = append(rets, objectlock.GetObjectRetentionMeta(o.compliance))
+	}
+	return rets
+}
+
 // enforceRetentionForDeletion checks if it is appropriate to remove an
 // object according to locking configuration when this is lifecycle/ bucket quota asking.
 func enforceRetentionForDeletion(ctx context.Context, objInfo ObjectInfo) (locked bool) {
@@ -62,15 +74,17 @@ func enforceRetentionForDeletion(ctx context.Context, objInfo ObjectInfo) (locke
 		return true
 	}
 
-	ret := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
-	if ret.Mode.Valid() && (ret.Mode == objectlock.RetCompliance || ret.Mode == objectlock.RetGovernance) {
-		t, err := objectlock.UTCNowNTP()
-		if err != nil {
-			internalLogIf(ctx, err, logger.WarningKind)
-			return true
-		}
-		if ret.RetainUntilDate.After(t) {
-			return true
+	now := sync.OnceValues(objectlock.UTCNowNTP)
+	for _, ret := range objInfo.retentions() {
+		if ret.Mode.Valid() && (ret.Mode == objectlock.RetCompliance || ret.Mode == objectlock.RetGovernance) {
+			t, err := now()
+			if err != nil {
+				internalLogIf(ctx, err, logger.WarningKind)
+				return true
+			}
+			if ret.RetainUntilDate.After(t) {
+				return true
+			}
 		}
 	}
 	return false
@@ -102,7 +116,16 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 		return ObjectLocked{}
 	}
 
-	ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
+	now := sync.OnceValues(objectlock.UTCNowNTP)
+	for _, ret := range oi.retentions() {
+		if err := enforceRetentionBypassForDeleteMode(ctx, r, bucket, object, ret, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enforceRetentionBypassForDeleteMode(ctx context.Context, r *http.Request, bucket string, object ObjectToDelete, ret objectlock.ObjectRetention, now func() (time.Time, error)) error {
 	if ret.Mode.Valid() {
 		switch ret.Mode {
 		case objectlock.RetCompliance:
@@ -112,7 +135,7 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 			// be changed, and its retention period can't be shortened. Compliance mode
 			// ensures that an object version can't be overwritten or deleted for the
 			// duration of the retention period.
-			t, err := objectlock.UTCNowNTP()
+			t, err := now()
 			if err != nil {
 				internalLogIf(ctx, err, logger.WarningKind)
 				return ObjectLocked{}
@@ -138,7 +161,7 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 			//
 			byPassSet := objectlock.IsObjectLockGovernanceBypassSet(r.Header)
 			if !byPassSet {
-				t, err := objectlock.UTCNowNTP()
+				t, err := now()
 				if err != nil {
 					internalLogIf(ctx, err, logger.WarningKind)
 					return ObjectLocked{}
@@ -178,7 +201,15 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 	// to verify "object-lock-remaining-retention-days" policy if any.
 	days := int(math.Ceil(math.Abs(objRetention.RetainUntilDate.Sub(t).Hours()) / 24))
 
-	ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
+	for _, ret := range oi.retentions() {
+		if err := enforceRetentionBypassForPutMode(r, oi, ret, objRetention, days, t, byPassSet, cred, owner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enforceRetentionBypassForPutMode(r *http.Request, oi ObjectInfo, ret objectlock.ObjectRetention, objRetention *objectlock.ObjectRetention, days int, t time.Time, byPassSet bool, cred auth.Credentials, owner bool) error {
 	if ret.Mode.Valid() {
 		// Retention has expired you may change whatever you like.
 		if ret.RetainUntilDate.Before(t) {
@@ -313,25 +344,27 @@ func checkPutObjectLockAllowedForVersion(ctx context.Context, rq *http.Request, 
 
 	if opts.VersionID != "" && (strictVersionLock || !replica) {
 		if objInfo, err := getObjectInfoFn(ctx, bucket, object, opts); err == nil {
-			r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
 			t, err := objectlock.UTCNowNTP()
 			if err != nil {
 				internalLogIf(ctx, err, logger.WarningKind)
 				return mode, retainDate, legalHold, ErrObjectLocked
 			}
-			if r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(t) {
-				return mode, retainDate, legalHold, ErrObjectLocked
-			}
-			if strictVersionLock && r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
-				if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
+			rets := objInfo.retentions()
+			for _, r := range rets {
+				if r.Mode == objectlock.RetCompliance && r.RetainUntilDate.After(t) {
 					return mode, retainDate, legalHold, ErrObjectLocked
 				}
-				if code := isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction); code != ErrNone {
-					return mode, retainDate, legalHold, code
+				if strictVersionLock && r.Mode == objectlock.RetGovernance && r.RetainUntilDate.After(t) {
+					if !objectlock.IsObjectLockGovernanceBypassSet(rq.Header) {
+						return mode, retainDate, legalHold, ErrObjectLocked
+					}
+					if code := isPutActionAllowed(ctx, getRequestAuthType(rq), bucket, object, rq, policy.BypassGovernanceRetentionAction); code != ErrNone {
+						return mode, retainDate, legalHold, code
+					}
 				}
 			}
-			mode = r.Mode
-			retainDate = r.RetainUntilDate
+			mode = rets[0].Mode
+			retainDate = rets[0].RetainUntilDate
 			legalHold = objectlock.GetObjectLegalHoldMeta(objInfo.UserDefined)
 			// Disallow overwriting an object on legal hold
 			if legalHold.Status == objectlock.LegalHoldOn {

@@ -788,6 +788,75 @@ func TestAPIObjectLockRemoval(t *testing.T) {
 	}
 }
 
+// Copies that are all the same behave as they did when only the first one was
+// used.
+func TestAPIObjectLockSameCopies(t *testing.T) {
+	f := newStaleMetaFixture(t)
+	bypass := map[string]string{xhttp.AmzObjectLockBypassGovernance: "true"}
+	now := UTCNow().Truncate(time.Second)
+	retained := func(mode string) map[string]string {
+		return map[string]string{xhttp.AmzObjectLockMode: mode, xhttp.AmzObjectLockRetainUntilDate: amztime.ISO8601Format(now.Add(24 * time.Hour))}
+	}
+	const denied = http.StatusBadRequest
+	for i, tc := range []struct {
+		headers map[string]string
+		// Status of PutObjectRetention with GOVERNANCE for a shorter time and
+		// COMPLIANCE for a longer one, and of DeleteObject, each without and with
+		// bypass. Expected copies are those of the last one that succeeded.
+		shorten, extend, remove [2]int
+	}{
+		{nil, [2]int{200, 200}, [2]int{200, 200}, [2]int{204, 0}},
+		{retained("GOVERNANCE"), [2]int{denied, 200}, [2]int{denied, 200}, [2]int{denied, 204}},
+		{retained("COMPLIANCE"), [2]int{denied, denied}, [2]int{200, 200}, [2]int{denied, denied}},
+		{map[string]string{xhttp.AmzObjectLockLegalHold: "ON"}, [2]int{200, 200}, [2]int{200, 200}, [2]int{denied, denied}},
+	} {
+		for j, headers := range []map[string]string{nil, bypass} {
+			for op, want := range map[string]int{"shorten": tc.shorten[j], "extend": tc.extend[j], "remove": tc.remove[j]} {
+				if want == 0 {
+					continue
+				}
+				object := fmt.Sprintf("object-%d-%d-%s", i, j, op)
+				versionID := f.put(t, object, "data", tc.headers)
+				query := "?versionId=" + versionID
+				state := f.copies(t, object, versionID)[0]
+				var got int
+				switch op {
+				case "shorten":
+					got = f.do(t, http.MethodPut, object, query+"&retention", staleRetentionXML("GOVERNANCE", now.Add(time.Hour)), headers).Code
+					if got == http.StatusOK {
+						state = staleMerge(state, map[string]string{staleModeKey: "GOVERNANCE", staleUntilKey: amztime.ISO8601Format(now.Add(time.Hour))})
+					}
+				case "extend":
+					got = f.do(t, http.MethodPut, object, query+"&retention", staleRetentionXML("COMPLIANCE", now.Add(48*time.Hour)), headers).Code
+					if got == http.StatusOK {
+						state = staleMerge(state, map[string]string{staleModeKey: "COMPLIANCE", staleUntilKey: amztime.ISO8601Format(now.Add(48 * time.Hour))})
+					}
+				case "remove":
+					got = f.do(t, http.MethodDelete, object, query, "", headers).Code
+				}
+				if got != want {
+					t.Errorf("%s: HTTP %d, want %d", object, got, want)
+				}
+				if got == http.StatusNoContent {
+					continue
+				}
+				f.must(t, http.MethodPut, object, query+"&tagging", staleTaggingXML, nil)
+				state[xhttp.AmzObjectTagging] = "a=b"
+				for d, c := range f.copies(t, object, versionID) {
+					delete(c, staleRetentionKey)
+					if !maps.Equal(c, state) {
+						t.Errorf("%s: drive %d has %v, want %v", object, d, c, state)
+					}
+				}
+				h := f.must(t, http.MethodHead, object, query, "", nil).Header()
+				if h.Get(xhttp.AmzObjectLockMode) != state[staleModeKey] || h.Get(xhttp.AmzObjectLockRetainUntilDate) != state[staleUntilKey] || h.Get(xhttp.AmzObjectLockLegalHold) != state[staleHoldKey] {
+					t.Errorf("%s: HEAD %v, want %v", object, h, state)
+				}
+			}
+		}
+	}
+}
+
 // staleUpdateOps are updates that aren't meant to change the lock state. Each is
 // based on what was read before, without the lock for writing.
 func staleUpdateOps(t *testing.T, f *staleMetaFixture) map[string]func(oi ObjectInfo) {
