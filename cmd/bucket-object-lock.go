@@ -20,6 +20,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"strings"
@@ -265,6 +266,10 @@ type objectLockWrite struct {
 	// the check that the bucket has Object Lock enabled.
 	opts *ObjectOptions
 
+	// marker decides about ordinary writes of folder markers. If nil, they
+	// are rejected while the marker is protected.
+	marker *folderMarkerWrite
+
 	// replica is set if the write is stored as a replica although neither the
 	// request headers nor opts say so.
 	replica bool
@@ -277,6 +282,81 @@ type objectLockWrite struct {
 	// governanceBypass decides whether the caller may bypass GOVERNANCE
 	// retention. If nil, the request credentials are checked.
 	governanceBypass func() APIErrorCode
+}
+
+// folderMarkerWrite is an ordinary write, that is not replication, of a
+// directory object (`foo/`). It always replaces the null version. While that is
+// protected, the write leaves it as it is: clients create the same folders again
+// and again, so an empty write succeeds, but writing content is rejected (#177).
+type folderMarkerWrite struct {
+	// empty is set if the plaintext is known to be empty.
+	empty bool
+
+	// kept is the protected version found by check, or under the lock of the
+	// write.
+	kept *ObjectInfo
+
+	precond CheckPreconditionFn // of the request
+}
+
+// check looks for a protected version. If there is none, it sets a precondition
+// in opts that looks again under the lock of the write. A nil m rejects every
+// write. An error means that it is not known whether the marker is protected.
+func (m *folderMarkerWrite) check(ctx context.Context, bucket, object string, getObjectInfoFn GetObjectInfoFn, opts *ObjectOptions) error {
+	oi, err := getObjectInfoFn(ctx, bucket, object, ObjectOptions{
+		VersionID:        nullVersionID,
+		Versioned:        opts.Versioned,
+		VersionSuspended: opts.VersionSuspended,
+	})
+	switch {
+	case err == nil && enforceRetentionForDeletion(ctx, oi):
+		if m == nil || !m.empty {
+			return ObjectLocked{Bucket: bucket, Object: object, VersionID: nullVersionID}
+		}
+		m.kept, m.precond = &oi, opts.CheckPrecondFn
+		return nil
+	case err != nil && oi.DeleteMarker && isErrMethodNotAllowed(err):
+		// Nothing to protect. The object layer cannot evaluate preconditions
+		// for a delete marker.
+		return nil
+	case err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err):
+		return err
+	}
+	if m != nil {
+		m.precond = opts.CheckPrecondFn
+		opts.CheckPrecondFn = func(oi ObjectInfo) bool {
+			if enforceRetentionForDeletion(ctx, oi) {
+				m.kept = &oi
+				return true
+			}
+			return m.precond != nil && m.precond(oi)
+		}
+	}
+	return nil
+}
+
+// put calls write, unless there is a protected version. In that case, kept is
+// set and oi is the unchanged version, or an error is returned. content is the
+// body of the request, if any. It is read to verify its size, digests and
+// signatures, like a write does.
+func (m *folderMarkerWrite) put(content io.Reader, write func() (ObjectInfo, error)) (oi ObjectInfo, kept bool, err error) {
+	if m.kept == nil {
+		if oi, err = write(); m.kept == nil {
+			return oi, false, err
+		}
+	}
+	if !m.empty {
+		return ObjectInfo{}, false, ObjectLocked{Bucket: m.kept.Bucket, Object: m.kept.Name, VersionID: nullVersionID}
+	}
+	if m.precond != nil && m.precond(*m.kept) {
+		return ObjectInfo{}, false, PreConditionFailed{}
+	}
+	if content != nil {
+		if _, err = io.Copy(io.Discard, content); err != nil {
+			return ObjectInfo{}, false, err
+		}
+	}
+	return *m.kept, true, nil
 }
 
 // checkObjectLockWriteAllowed is checkPutObjectLockAllowed for a write whose
@@ -305,14 +385,14 @@ func checkObjectLockWriteAllowed(ctx context.Context, rq *http.Request, bucket, 
 		return mode, retainDate, legalHold, ErrNone
 	}
 
-	var opts ObjectOptions
-	if write.opts != nil {
-		opts = *write.opts
-	} else {
-		if opts, err = getOpts(ctx, rq, bucket, object); err != nil {
+	opts := write.opts
+	if opts == nil {
+		reqOpts, err := getOpts(ctx, rq, bucket, object)
+		if err != nil {
 			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 		}
-		opts.VersionID = putVersionID(object, opts.VersionID)
+		reqOpts.VersionID = putVersionID(object, reqOpts.VersionID)
+		opts = &reqOpts
 	}
 
 	// Only authorized replicas may inherit retention from the source instead of
@@ -323,8 +403,12 @@ func checkObjectLockWriteAllowed(ctx context.Context, rq *http.Request, bucket, 
 	versionID := opts.VersionID
 	if isDirObject(object) && versionID == nullVersionID && !replica && !write.replica && !opts.ReplicationRequest {
 		// Only replication can name a version, so this is the null version
-		// implied for a directory object. Whether ordinary writes may replace
-		// a protected one is tracked in #177.
+		// implied for a directory object. Unlike for other versions, there is
+		// no governance bypass. The checks below apply to the request even if
+		// the marker is kept.
+		if err := write.marker.check(ctx, bucket, object, getObjectInfoFn, opts); err != nil {
+			return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
+		}
 		versionID = ""
 	}
 	if versionID != "" && (!replica || !write.metadataOnly) {

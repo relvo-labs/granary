@@ -159,7 +159,8 @@ check covers every request that writes to an existing version, not only those
 marked `REPLICA`: replication requests without that status, such as batch
 replication, and multipart completion are checked too. The check uses the
 version actually written, including the null version of a directory object
-(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
+(`prefix/`). Ordinary writes of directory objects have their own rules, see
+[below](#protected-folder-markers-are-kept).
 
 Only metadata-only CopyObject replication within the same bucket, object and
 version may synchronize tags, retention, legal hold and other metadata.
@@ -611,3 +612,27 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Protected folder markers are kept
+
+A folder marker is an object whose name ends with `/`. Writing one always
+replaces its `null` version, also in a versioned bucket. Since
+[issue #177](https://github.com/relvo-labs/granary/issues/177), this no longer
+replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold:
+
+- Creating the folder again, which is a write without content, still succeeds, so
+  repeated `mc mirror` runs and archive extractions keep working. The stored
+  marker does not change: metadata, tags, retention and legal hold of the request
+  are ignored, although they still have to be valid and permitted. The response
+  has the ETag of the stored marker. There is no event and no replication.
+- Writing content is rejected with the usual error for protected objects (HTTP
+  400, `InvalidRequest`). This includes copying a marker that has content onto
+  itself to change its metadata. `X-Amz-Bypass-Governance-Retention` has no
+  effect on ordinary writes of a marker.
+- If the stored marker cannot be read, nothing is written and the request fails.
+
+To change the marker, use the retention, legal hold and tagging requests, or wait
+until it is no longer protected. Markers without protection are written as before.
+The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,
+FTP, SFTP and batch replication from a remote source. For replicated writes, see
+[above](#replication-into-object-lock-protected-versions).

@@ -1390,7 +1390,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			lockReq := authReq.Clone(r.Context())
 			lockReq.Header = lockHeaders
 			lockReq.Form = nil
-			mode, date, hold, code := checkPutObjectLockAllowed(ctx, lockReq, bucket, target.Key, objectAPI.GetObjectInfo, retPerms, holdPerms)
+			// Without versioning, which imported settings can exclude folders
+			// from, it replaces the null version of a folder marker.
+			var lockOpts ObjectOptions
+			if !globalBucketVersioningSys.PrefixEnabled(bucket, target.Key) {
+				lockOpts.VersionID = putVersionID(target.Key, "")
+			}
+			mode, date, hold, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, target.Key, objectAPI.GetObjectInfo, retPerms, holdPerms, objectLockWrite{opts: &lockOpts})
 			if code != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 				return
@@ -1491,6 +1497,8 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
 	}
+	// actualSize is -1 if the content is too large to be buffered.
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	if len(fanOutEntries) == 0 {
 		// Ordinary POST is a content write to opts.VersionID. Outer lock
 		// metadata headers are not stored by POST; only its bypass header
@@ -1502,6 +1510,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
 			opts:             &opts,
+			marker:           marker,
 			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
 			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
 		}); code != ErrNone {
@@ -1726,7 +1735,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		delete(opts.UserDefined, xhttp.AmzObjectTagging)
 	}
 
-	objInfo, err := objectAPI.PutObject(ctx, bucket, object, pReader, opts)
+	objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+		return objectAPI.PutObject(ctx, bucket, object, pReader, opts)
+	})
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -1749,17 +1760,19 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	// Notify object created event.
-	defer sendEvent(eventArgs{
-		EventName:    event.ObjectCreatedPost,
-		BucketName:   objInfo.Bucket,
-		Object:       objInfo,
-		ReqParams:    extractReqParams(r),
-		RespElements: extractRespElements(w),
-		UserAgent:    r.UserAgent(),
-		Host:         handlers.GetSourceIP(r),
-	})
+	if !markerKept {
+		defer sendEvent(eventArgs{
+			EventName:    event.ObjectCreatedPost,
+			BucketName:   objInfo.Bucket,
+			Object:       objInfo,
+			ReqParams:    extractReqParams(r),
+			RespElements: extractRespElements(w),
+			UserAgent:    r.UserAgent(),
+			Host:         handlers.GetSourceIP(r),
+		})
+	}
 
-	if objInfo.NumVersions > int(scannerExcessObjectVersions.Load()) {
+	if !markerKept && objInfo.NumVersions > int(scannerExcessObjectVersions.Load()) {
 		defer sendEvent(eventArgs{
 			EventName:    event.ObjectManyVersions,
 			BucketName:   objInfo.Bucket,
@@ -1791,7 +1804,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	// Add checksum header.
-	if checksum != nil && checksum.Valid() {
+	if !markerKept && checksum != nil && checksum.Valid() {
 		hash.AddChecksumHeader(w, checksum.AsMap())
 	}
 

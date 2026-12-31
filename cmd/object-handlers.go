@@ -1816,8 +1816,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	// apply default bucket configuration/governance headers for dest side.
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 		opts:         &dstOpts,
+		marker:       marker,
 		metadataOnly: metadataReplication && srcInfo.metadataOnly,
 	})
 	if s3Err != ErrNone {
@@ -1891,6 +1893,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	var objInfo ObjectInfo
+	var markerKept bool
 	var os *objSweeper
 	if remoteCallRequired {
 		var dstRecords []dns.SrvRecord
@@ -1961,7 +1964,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 		// Copy source object to destination, if source and destination
 		// object is same then only metadata is updated.
-		objInfo, err = copyObjectFn(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		objInfo, markerKept, err = marker.put(nil, func() (ObjectInfo, error) {
+			return copyObjectFn(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		})
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
@@ -1973,8 +1978,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	response := generateCopyObjectResponse(objInfo.ETag, objInfo.ModTime)
 	encodedSuccessResponse := encodeResponse(response)
 
-	if dsc := mustReplicate(ctx, dstBucket, dstObject, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, dstOpts)); dsc.ReplicateAny() {
-		scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
+	if !markerKept {
+		if dsc := mustReplicate(ctx, dstBucket, dstObject, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, dstOpts)); dsc.ReplicateAny() {
+			scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
+		}
 	}
 
 	setPutObjHeaders(w, objInfo, false, r.Header)
@@ -1987,6 +1994,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Write success response.
 	writeSuccessResponseXML(w, encodedSuccessResponse)
+
+	if markerKept {
+		return // nothing was created
+	}
 
 	// Notify object created event.
 	sendEvent(eventArgs{
@@ -2285,8 +2296,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 		opts:    &opts,
+		marker:  marker,
 		replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
 	})
 	if s3Err == ErrNone && retentionMode.Valid() {
@@ -2363,9 +2376,26 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Create the object..
-	objInfo, err := putObject(ctx, bucket, object, pReader, opts)
+	objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+		return putObject(ctx, bucket, object, pReader, opts)
+	})
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if markerKept {
+		// Describe the stored marker. Nothing was created, so there is no
+		// event and nothing to replicate.
+		switch kind, _ := crypto.IsEncrypted(objInfo.UserDefined); kind {
+		case crypto.S3:
+			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+		case crypto.S3KMS:
+			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+			w.Header().Set(xhttp.AmzServerSideEncryptionKmsID, objInfo.KMSKeyID())
+		}
+		objInfo.ETag = getDecryptedETag(r.Header, objInfo, false)
+		setPutObjHeaders(w, objInfo, false, r.Header)
+		writeSuccessResponseHeadersOnly(w)
 		return
 	}
 
@@ -2827,8 +2857,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
+		marker := &folderMarkerWrite{empty: actualSize == 0}
 		retentionMode, retentionDate, legalHold, s3err := checkObjectLockWriteAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 			opts:    &opts,
+			marker:  marker,
 			replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
 		})
 		if s3err == ErrNone && retentionMode.Valid() {
@@ -2894,8 +2926,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		// Create the object..
-		objInfo, err := putObject(ctx, bucket, object, pReader, opts)
-		if err != nil {
+		objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+			return putObject(ctx, bucket, object, pReader, opts)
+		})
+		if err != nil || markerKept {
 			return err
 		}
 

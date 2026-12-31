@@ -258,7 +258,22 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		return err
 	}
 	pReader := NewPutObjReader(hr)
-	_, err = api.PutObject(ctx, tgtBucket, tgtObject, pReader, opts)
+	marker := &folderMarkerWrite{empty: objInfo.Size == 0}
+	if isDirObject(tgtObject) && (opts.VersionID == "" || opts.VersionID == nullVersionID) {
+		lockCfg, err := globalBucketObjectLockSys.Get(tgtBucket)
+		if err != nil {
+			return err
+		}
+		if lockCfg.LockEnabled {
+			opts.VersionID = nullVersionID
+			if err = marker.check(ctx, tgtBucket, tgtObject, api.GetObjectInfo, &opts); err != nil {
+				return err
+			}
+		}
+	}
+	_, _, err = marker.put(pReader, func() (ObjectInfo, error) {
+		return api.PutObject(ctx, tgtBucket, tgtObject, pReader, opts)
+	})
 	return err
 }
 

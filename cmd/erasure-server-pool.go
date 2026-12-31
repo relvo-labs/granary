@@ -1472,6 +1472,21 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		dstOpts.NoLock = true
 	}
 
+	if dstOpts.CheckPrecondFn != nil {
+		dstInfo, _, err := z.getLatestObjectInfoWithIdx(ctx, dstBucket, dstObject, ObjectOptions{
+			VersionID:        dstOpts.VersionID,
+			Versioned:        dstOpts.Versioned,
+			VersionSuspended: dstOpts.VersionSuspended,
+			NoLock:           true,
+		})
+		if err == nil && dstOpts.CheckPrecondFn(dstInfo) {
+			return ObjectInfo{}, PreConditionFailed{}
+		}
+		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+			return ObjectInfo{}, err
+		}
+	}
+
 	poolIdx, err := z.getPoolIdxNoLock(ctx, dstBucket, dstObject, srcInfo.Size)
 	if err != nil {
 		return objInfo, err
