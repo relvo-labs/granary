@@ -11,6 +11,82 @@ requests carrying unsigned `x-amz-*` headers, such as CloudFront's injected
 header at the proxy or use a configuration that does not inject it. This
 behavior is not relaxed by an allowlist.
 
+## Unsigned MinIO extension headers
+
+Since [issue #244](https://github.com/relvo-labs/granary/issues/244), SigV4
+requests (Authorization header, presigned and streaming) are rejected with
+HTTP 400 if they carry an `x-minio-*` header that changes a write, a delete or
+an authorization decision and is not listed in `SignedHeaders`:
+`x-minio-force-delete`, `x-minio-force-create`, `x-minio-source-*`,
+`x-minio-replication-*` and `x-minio-meta-*`. The header's presence counts,
+even with an empty value. Presigned V2 URLs can't cover these headers, so
+requests using one together with any of them are always rejected.
+
+`x-minio-extract` follows the same rules on uploads (PUT and POST), where it
+also stores an index of the archive. Reads (GET, HEAD and listings) accept it
+unsigned, for example next to a presigned URL.
+
+minio-go, and therefore replication and the built-in options of `mc`, signs
+these headers. Clients that build their own requests must sign them too. The
+`mc --custom-header` option adds headers after signing, so it can't be used to
+send them, including `x-minio-extract` on uploads. Requests with a V2
+Authorization header and anonymous requests are unchanged.
+
+## Presigned V2 query parameters
+
+Since [issue #248](https://github.com/relvo-labs/granary/issues/248),
+presigned V2 URLs are rejected with HTTP 403 (`SignatureDoesNotMatch`) if their
+query contains something the signature doesn't cover:
+
+- On requests other than GET and HEAD, parameters stored as object metadata:
+  `x-amz-meta-*`, `x-minio-meta-*`, `x-amz-storage-class`, `x-amz-tagging`,
+  `x-amz-replication-status`, `content-type`, `cache-control`,
+  `content-language`, `content-encoding` and `content-disposition`, in any
+  letter case. Also the `object-lock`, `replication`, `replication-reset` and
+  `restore` subresources, which V2 doesn't sign.
+
+  `content-type` and `x-amz-*` parameters are accepted if they repeat a signed
+  header, as in URLs created by AWS SDKs: once, and with exactly the value of
+  the header, which must be sent once too.
+- On all requests, a parameter V2 does sign, such as `versionId`, that is
+  repeated or encoded so that the signed value isn't the one used. The same
+  applies to the authentication parameters `AWSAccessKeyId`, `Signature` and
+  `Expires`; see the next section.
+
+Send metadata as `x-amz-*` headers when signing, or use SigV4, which signs the
+whole query. The metadata of a presigned V2 upload now comes only from its
+headers; the expiry of the URL is no longer stored as the object's `Expires`
+metadata. Other parameters, SigV4, V2 Authorization headers and anonymous
+requests are unchanged.
+
+## One verified identity per request
+
+The account whose signature was verified is the one used for authorization,
+audit records, bucket notifications and requests to other servers of a
+federation. Ambiguous authentication parameters are rejected. **Upgrade as soon
+as possible.**
+
+- Presigned V2 URLs must contain `AWSAccessKeyId`, `Signature` and `Expires`
+  exactly once each, spelled like this. A repeated parameter, also in another
+  letter case, fails with HTTP 403 (`SignatureDoesNotMatch`). A missing or empty
+  `Signature` or `Expires`, or an empty `AWSAccessKeyId`, fails with HTTP 400
+  (`AuthorizationQueryParametersError`). Without `AWSAccessKeyId` the request is
+  anonymous, as before. A name only present in another letter case counts as
+  missing.
+- Credentials in the query never replace those of an Authorization header.
+  Requests with both were already rejected with HTTP 400.
+- A session token sent with a service account that has an expiry must be its
+  own, as for temporary credentials. Service accounts don't need a token; remove
+  a leftover `x-amz-security-token` or `AWS_SESSION_TOKEN`.
+- Bucket notifications of anonymous requests have an empty `principalId`. For
+  POST policy uploads, audit records and bucket notifications now name the
+  signing account, which was empty before.
+- Audit records contain the claims of a session token only if the token belongs
+  to the account signing the request.
+
+Presigned V2 URLs created by minio-go and by botocore, the core of the AWS SDK
+for Python, aren't affected.
+
 ## Proxied DeleteObjectTagging
 
 Since [PR #51](https://github.com/relvo-labs/granary/pull/51), a

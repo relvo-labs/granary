@@ -49,21 +49,29 @@ func (c credentialHeader) getScope() string {
 	}, SlashSeparator)
 }
 
+// getReqAccessKeyV4 returns the credentials of the account whose signature
+// reqSignatureV4Verify and the streaming readers verify.
 func getReqAccessKeyV4(r *http.Request, region string, stype serviceType) (auth.Credentials, bool, APIErrorCode) {
-	ch, s3Err := parseCredentialHeader("Credential="+r.Form.Get(xhttp.AmzCredential), region, stype)
+	accessKey, s3Err := parseReqAccessKeyV4(r, region, stype)
 	if s3Err != ErrNone {
-		// Strip off the Algorithm prefix.
-		v4Auth := strings.TrimPrefix(r.Header.Get("Authorization"), signV4Algorithm)
-		authFields := strings.Split(strings.TrimSpace(v4Auth), ",")
-		if len(authFields) != 3 {
-			return auth.Credentials{}, false, ErrMissingFields
-		}
-		ch, s3Err = parseCredentialHeader(authFields[0], region, stype)
-		if s3Err != ErrNone {
-			return auth.Credentials{}, false, s3Err
-		}
+		return auth.Credentials{}, false, s3Err
 	}
-	return checkKeyValid(r, ch.accessKey)
+	return checkKeyValid(r, accessKey)
+}
+
+// parseReqAccessKeyV4 returns the access key of a V4 request. As in
+// reqSignatureV4Verify, only the query of a request without a V4 Authorization
+// header names the account.
+func parseReqAccessKeyV4(r *http.Request, region string, stype serviceType) (string, APIErrorCode) {
+	if isRequestSignatureV4(r) {
+		values, s3Err := parseSignV4(r.Header.Get(xhttp.Authorization), region, stype)
+		return values.Credential.accessKey, s3Err
+	}
+	if !isRequestPresignedSignatureV4(r) {
+		return "", ErrMissingFields
+	}
+	ch, s3Err := parseCredentialHeader("Credential="+r.Form.Get(xhttp.AmzCredential), region, stype)
+	return ch.accessKey, s3Err
 }
 
 // parse credentialHeader string into its structured form.

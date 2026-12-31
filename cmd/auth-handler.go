@@ -234,10 +234,37 @@ func getSessionToken(r *http.Request) (token string) {
 
 // Fetch claims in the security token returned by the client, doesn't return
 // errors - upon errors the returned claims map will be empty.
+// Claims of a token that doesn't belong to the account signing the request are
+// not returned.
 func mustGetClaimsFromToken(r *http.Request) map[string]any {
 	claims, _ := getClaimsFromToken(getSessionToken(r))
+	if len(claims) == 0 {
+		return claims
+	}
+	if accessKey := getReqAccessKey(r, ""); accessKey == "" || claims["accessKey"] != accessKey {
+		return nil
+	}
 	return claims
 }
+
+// getReqAccessKey returns the access key that signs r, from the same place as
+// the verification of its authentication type. It returns "" if r isn't signed
+// or is signed by a POST policy, whose account isn't known from r. The signature
+// isn't verified.
+func getReqAccessKey(r *http.Request, region string) (accessKey string) {
+	req := *r // getRequestAuthType sets the form
+	switch getRequestAuthType(&req) {
+	case authTypeSignedV2, authTypePresignedV2:
+		accessKey, _ = parseReqAccessKeyV2(&req)
+	case authTypeSigned, authTypePresigned, authTypeStreamingSigned, authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
+		accessKey, _ = parseReqAccessKeyV4(&req, region, serviceS3)
+	}
+	return accessKey
+}
+
+// postPolicyCredKey holds the credentials that a POST policy was verified with.
+// They are in the form, not in the request itself.
+type postPolicyCredKey struct{}
 
 func getClaimsFromTokenWithSecret(token, secret string) (*xjwt.MapClaims, error) {
 	// JWT token for x-amz-security-token is signed with admin
@@ -310,8 +337,9 @@ func checkClaimsFromToken(r *http.Request, cred auth.Credentials) (map[string]an
 		return nil, ErrInvalidToken
 	}
 
-	if !cred.IsServiceAccount() && cred.IsTemp() && subtle.ConstantTimeCompare([]byte(token), []byte(cred.SessionToken)) != 1 {
-		// validate token for temporary credentials only.
+	if token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(cred.SessionToken)) != 1 {
+		// The token must be the one issued with these credentials. Service
+		// accounts that expire may omit it.
 		return nil, ErrInvalidToken
 	}
 
@@ -765,9 +793,14 @@ func isPutActionAllowed(ctx context.Context, atype authType, bucketName, objectN
 		return s3Err
 	}
 
-	logger.GetReqInfo(ctx).Cred = cred
-	logger.GetReqInfo(ctx).Owner = owner
-	logger.GetReqInfo(ctx).Region = region
+	reqInfo := logger.GetReqInfo(ctx)
+	// The account of a verified POST policy stays the one of the request, even
+	// though its headers are authorized as anonymous here.
+	if r.Context().Value(postPolicyCredKey{}) == nil {
+		reqInfo.Cred = cred
+		reqInfo.Owner = owner
+	}
+	reqInfo.Region = region
 
 	// Do not check for PutObjectRetentionAction permission,
 	// if mode and retain until date are not set.
