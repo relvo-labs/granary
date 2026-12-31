@@ -611,3 +611,35 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Deleting a bucket with Object Lock on several sites
+
+With site replication, a bucket that is deleted on one site is also deleted on
+the others. Since [issue #213](https://github.com/relvo-labs/granary/issues/213),
+a site keeps such a bucket if Object Lock is enabled and the bucket has any
+version or delete marker, protected or not. It also keeps it if it cannot read
+the bucket settings. Earlier releases deleted the bucket with all its versions,
+for example if it was still empty on the site where it was deleted. They still
+do so when asked by a newer release, so upgrade all sites. Buckets without
+Object Lock are deleted as before.
+
+The sites then differ until this is resolved. `mc admin replicate status`
+reports a mismatch for the bucket: one site has it, the other has marked it as
+deleted. The deletion is tried again about every 30 seconds. The site that
+deleted the bucket logs `unable to delete bucket` with the name of the site that
+kept it, and the latter logs `Bucket not empty`. Other buckets are not affected.
+
+First find out which site is right, then:
+
+1. Save the bucket policy, default retention and other settings of the bucket
+   that was kept.
+2. Create the bucket again, with Object Lock, on the site that deleted it. This
+   is also needed to delete the bucket everywhere: versions deleted before that
+   are no longer listed, but wait for the other site and keep the bucket from
+   becoming empty.
+3. Wait until the objects are replicated, and check the settings on all sites.
+   Creating the bucket can reset settings of the bucket that was kept, such as
+   the policy and the default retention. The protection of existing versions does
+   not change. Apply the saved settings again if necessary.
+4. To delete the bucket after all, delete all versions once their protection
+   allows it, then delete the empty bucket.
