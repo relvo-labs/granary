@@ -52,6 +52,7 @@ type expireAllFixture struct {
 	*delAllFixture
 	state  versioning.State
 	queue  chan expiryOp
+	task   expiryOp // the last one
 	events chan event.Event
 	traces chan madmin.TraceInfo
 }
@@ -172,7 +173,15 @@ func (f *expireAllFixture) scan(t *testing.T, pool int, name string, want lifecy
 	if task.event.Action != want {
 		t.Fatalf("expected action %v, got %v", want, task.event.Action)
 	}
+	f.task = task
 	f.queue <- task
+}
+
+// requeue queues again what the last scan has queued.
+func (f *expireAllFixture) requeue(t *testing.T) {
+	t.Helper()
+	f.queue = make(chan expiryOp, 1)
+	f.queue <- f.task
 }
 
 // run executes what scan has queued.
@@ -933,8 +942,9 @@ func TestExpireAllVersionsTagsDifferByPool(t *testing.T) {
 	}
 }
 
-// TestExpireAllVersionsHealsOnlyRemains verifies that no heal is requested for
-// a state that healing doesn't change, or that will change by itself.
+// TestExpireAllVersionsHealsOnlyRemains verifies that a heal of the latest
+// version is requested if some drives don't have it, but not for a state that
+// healing doesn't change, or if a drive didn't answer.
 func TestExpireAllVersionsHealsOnlyRemains(t *testing.T) {
 	// restoreHalf runs change and undoes it on two of the four drives.
 	restoreHalf := func(t *testing.T, f *expireAllFixture, change func()) {
@@ -955,55 +965,90 @@ func TestExpireAllVersionsHealsOnlyRemains(t *testing.T) {
 			}
 		}
 	}
-	for name, change := range map[string]func(t *testing.T, f *expireAllFixture, version ObjectInfo) (restore func()){
-		"tags differ": func(t *testing.T, f *expireAllFixture, version ObjectInfo) func() {
+	newer := func(t *testing.T, f *expireAllFixture) (version ObjectInfo) {
+		restoreHalf(t, f, func() { version = f.put(t, 0, delAllObject, expireAllAge-time.Hour) })
+		return version
+	}
+	// These change version and return the one to heal, if any.
+	for name, change := range map[string]func(t *testing.T, f *expireAllFixture, version ObjectInfo) (restore func(), heal string){
+		"tags differ": func(t *testing.T, f *expireAllFixture, version ObjectInfo) (func(), string) {
 			restoreHalf(t, f, func() {
 				if _, err := f.obj.PutObjectTags(t.Context(), delAllBucket, delAllObject, "", ObjectOptions{VersionID: version.VersionID, Versioned: true}); err != nil {
 					t.Fatal(err)
 				}
 			})
-			return func() {}
+			return func() {}, ""
 		},
-		"versions differ": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
-			restoreHalf(t, f, func() { f.put(t, 0, delAllObject, expireAllAge-time.Hour) })
-			return func() {}
+		"tags differ and copy missing": func(t *testing.T, f *expireAllFixture, version ObjectInfo) (func(), string) {
+			restoreHalf(t, f, func() {
+				if _, err := f.obj.PutObjectTags(t.Context(), delAllBucket, delAllObject, "", ObjectOptions{VersionID: version.VersionID, Versioned: true}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			f.removeFrom(t, 0, 3)
+			return func() {}, version.VersionID
 		},
-		"drives offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+		"versions differ": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
+			return func() {}, newer(t, f).VersionID
+		},
+		"versions differ and drive offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
+			newer(t, f)
+			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i == 0 {
+					return nil
+				}
+				return disk
+			}), ""
+		},
+		"versions differ and drive fails": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
+			newer(t, f)
+			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i == 0 {
+					return expireAllFailingDisk{disk, errFaultyDisk}
+				}
+				return disk
+			}), ""
+		},
+		"drives offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
 			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
 				if i < 2 {
 					return nil
 				}
 				return disk
-			})
+			}), ""
 		},
-		"copy missing and drive offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+		"copy missing and drive offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
 			f.removeFrom(t, 0, 3)
 			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
 				if i == 0 {
 					return nil
 				}
 				return disk
-			})
+			}), ""
 		},
-		"drives fail": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+		"drives fail": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) (func(), string) {
 			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
 				if i < 2 {
 					return expireAllFailingDisk{disk, errFaultyDisk}
 				}
 				return disk
-			})
+			}), ""
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4)
 			version := f.put(t, 0, delAllObject, expireAllAge)
 			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
-			restore := change(t, f, version)
+			restore, heal := change(t, f, version)
 			before := f.tree(t)
+			var want []string
+			if heal != "" {
+				want = []string{delAllObject + " " + heal}
+			}
 			holdHeals()
 			f.run()
-			if heals := queuedHeals(); len(heals) != 0 {
-				t.Errorf("unexpected queued heals %v", heals)
+			if heals := queuedHeals(); !slices.Equal(heals, want) {
+				t.Errorf("expected queued heals %v, got %v", want, heals)
 			}
 			restore()
 			requireSameTree(t, before, f.tree(t))
@@ -1012,6 +1057,132 @@ func TestExpireAllVersionsHealsOnlyRemains(t *testing.T) {
 				t.Errorf("expected one error, got %v", failed)
 			}
 		})
+	}
+}
+
+// keepAndHeal runs what is queued. It must keep the object with an error, and
+// request a heal of version only. That is then done like in the background.
+func (f *expireAllFixture) keepAndHeal(t *testing.T, version ObjectInfo) error {
+	t.Helper()
+	before := f.tree(t)
+	holdHeals()
+	f.run()
+	heals := queuedHeals() // before anything is read, which can request some, too
+	requireSameTree(t, before, f.tree(t))
+	if failed := f.requireNotified(t); len(failed) != 1 {
+		t.Errorf("expected one error, got %v", failed)
+	}
+	versionID := version.VersionID
+	if versionID == nullVersionID {
+		versionID = ""
+	}
+	if want := []string{delAllObject + " " + versionID}; !slices.Equal(heals, want) {
+		t.Errorf("expected queued heals %q, got %q", want, heals)
+	}
+	_, err := f.obj.HealObject(t.Context(), delAllBucket, delAllObject, versionID, newBgHealSequence().settings)
+	return err
+}
+
+// offline takes a drive of the first pool offline.
+func (f *expireAllFixture) offline(t *testing.T, drive int) (restore func()) {
+	t.Helper()
+	return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+		if i == drive {
+			return nil
+		}
+		return disk
+	})
+}
+
+// TestExpireAllVersionsDeletedWhileOffline deletes the latest version while a
+// drive is offline, which still has it when it returns. The object is kept until
+// the heal that this requests has removed that version.
+func TestExpireAllVersionsDeletedWhileOffline(t *testing.T) {
+	for _, state := range []versioning.State{versioning.Enabled, versioning.Suspended} {
+		for _, stale := range []int{0, 3} {
+			t.Run(fmt.Sprintf("%s, drive %d", state, stale), func(t *testing.T) {
+				f := newExpireAllFixture(t, state, expireAllConfig("", expireAllRule), 4)
+				opts := f.opts(expireAllAge + time.Hour)
+				opts.Versioned, opts.VersionSuspended = true, false
+				old := delAllPut(t, f.obj, delAllObject, delAllLarge, opts)
+				latest := f.put(t, 0, delAllObject, expireAllAge)
+
+				restore := f.offline(t, stale)
+				opts = f.opts(0)
+				if opts.VersionID = latest.VersionID; opts.VersionID == "" {
+					opts.VersionID = nullVersionID
+				}
+				holdHeals()
+				if _, err := f.obj.DeleteObject(t.Context(), delAllBucket, delAllObject, opts); err != nil {
+					t.Fatal(err)
+				}
+				queuedHeals() // it can ask for one, too, but the drive is offline
+				restore()
+				f.requireNotified(t)
+
+				f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+				if err := f.keepAndHeal(t, latest); !isErrVersionNotFound(err) && !isErrObjectNotFound(err) {
+					t.Errorf("expected the heal to remove the version, got %v", err)
+				}
+				f.requireContent(t, delAllObject, old)
+				f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+				f.run()
+				f.requireGone(t, delAllObject)
+				f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+			})
+		}
+	}
+}
+
+// TestExpireAllVersionsHealKeepsUpload has a valid upload that a drive missed.
+// The others can decide. If one of them has lost it, too, it takes a heal, which
+// must restore the version and not remove it.
+func TestExpireAllVersionsHealKeepsUpload(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		for _, due := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lost on another drive %v, due %v", lost, due), func(t *testing.T) {
+				f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4)
+				old := f.put(t, 0, delAllObject, expireAllAge+time.Hour)
+				f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+				opts := f.opts(expireAllAge)
+				if !due {
+					opts.UserDefined = nil
+				}
+				restore := f.offline(t, 3)
+				holdHeals()
+				latest := delAllPut(t, f.obj, delAllObject, delAllLarge, opts)
+				queuedHeals() // it can ask for one, too, but the drive is offline
+				restore()
+				requireHealed := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Errorf("heal: %v", err)
+					}
+					for i, disk := range f.set().getDisks() {
+						if _, err := disk.ReadVersion(t.Context(), "", delAllBucket, delAllObject, latest.VersionID, ReadOptions{}); err != nil {
+							t.Errorf("version is not on drive %d: %v", i, err)
+						}
+					}
+				}
+				if lost {
+					f.removeFrom(t, 0, 2)
+					requireHealed(f.keepAndHeal(t, latest))
+					f.requeue(t)
+				}
+				if !due {
+					if failed := f.requireKept(t, delAllObject, old, latest); len(failed) != 0 {
+						t.Errorf("unexpected errors %v", failed)
+					}
+					_, err := f.obj.HealObject(t.Context(), delAllBucket, delAllObject, latest.VersionID, newBgHealSequence().settings)
+					requireHealed(err)
+					f.requireContent(t, delAllObject, old, latest)
+					return
+				}
+				f.run()
+				f.requireGone(t, delAllObject)
+				f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+			})
+		}
 	}
 }
 
