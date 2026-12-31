@@ -917,7 +917,14 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 		return wrapSRErr(c.annotateErr(makeBucketWithVersion, errBucketSettingsUnreadable))
 	}
 
+	created := meta.Created
 	meta.SetCreatedAt(opts.CreatedAt)
+	// The same applies to Object Lock without a default retention. If the
+	// bucket was created without it, keep the time so that it is healed there.
+	if opts.LockEnabled && meta.ObjectLockConfigUpdatedAt.Equal(created) &&
+		(len(meta.ObjectLockConfigXML) == 0 || bytes.Equal(meta.ObjectLockConfigXML, enabledBucketObjectLockConfig)) {
+		meta.ObjectLockConfigUpdatedAt = meta.Created
+	}
 
 	// Keep excluded prefixes and a default retention.
 	if !meta.versioningConfig.Enabled() {
@@ -1724,16 +1731,22 @@ func (c *SiteReplicationSys) PeerBucketTaggingHandler(ctx context.Context, bucke
 // PeerBucketObjectLockConfigHandler - sets object lock on local bucket.
 func (c *SiteReplicationSys) PeerBucketObjectLockConfigHandler(ctx context.Context, bucket string, objectLockData *string, updatedAt time.Time) error {
 	if objectLockData != nil {
-		// skip overwrite if local update is newer than peer update.
+		// skip overwrite if local update is newer than peer update. The time of
+		// a setting that was not changed since the bucket was created is not an update.
 		if !updatedAt.IsZero() {
 			if _, updateTm, err := globalBucketMetadataSys.GetObjectLockConfig(bucket); err == nil && updateTm.After(updatedAt) {
-				return nil
+				if createdAt, err := globalBucketMetadataSys.CreatedAt(bucket); err != nil || !updateTm.Equal(createdAt) {
+					return nil
+				}
 			}
 		}
 
 		configData, err := base64.StdEncoding.DecodeString(*objectLockData)
 		if err != nil {
 			return wrapSRErr(err)
+		}
+		if len(configData) == 0 {
+			return nil // Object Lock cannot be removed
 		}
 		_, err = globalBucketMetadataSys.Update(ctx, bucket, objectLockConfig, configData)
 		if err != nil {
@@ -3701,6 +3714,21 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 				return info, errSRBackendIssue(err)
 			}
 
+			// The time in bucketInfo is that of the volume if the settings are
+			// not in memory. Settings that were never changed have this time.
+			if !meta.Created.IsZero() {
+				bms.CreatedAt = meta.Created.UTC()
+			}
+			// Report when a setting was removed, so that this is healed too. Do
+			// not report a time if it was never made: older releases may prefer
+			// a bucket that was just created.
+			removedAt := func(updatedAt time.Time) time.Time {
+				if updatedAt.Equal(meta.Created) {
+					return time.Time{}
+				}
+				return updatedAt
+			}
+
 			bms.Policy = meta.PolicyConfigJSON
 			bms.PolicyUpdatedAt = meta.PolicyConfigUpdatedAt
 
@@ -3708,6 +3736,8 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 				tagCfgStr := base64.StdEncoding.EncodeToString(meta.TaggingConfigXML)
 				bms.Tags = &tagCfgStr
 				bms.TagConfigUpdatedAt = meta.TaggingConfigUpdatedAt
+			} else {
+				bms.TagConfigUpdatedAt = removedAt(meta.TaggingConfigUpdatedAt)
 			}
 
 			if len(meta.VersioningConfigXML) > 0 {
@@ -3726,12 +3756,16 @@ func (c *SiteReplicationSys) SiteReplicationMetaInfo(ctx context.Context, objAPI
 				quotaConfigStr := base64.StdEncoding.EncodeToString(meta.QuotaConfigJSON)
 				bms.QuotaConfig = &quotaConfigStr
 				bms.QuotaConfigUpdatedAt = meta.QuotaConfigUpdatedAt
+			} else {
+				bms.QuotaConfigUpdatedAt = removedAt(meta.QuotaConfigUpdatedAt)
 			}
 
 			if len(meta.EncryptionConfigXML) > 0 {
 				sseConfigStr := base64.StdEncoding.EncodeToString(meta.EncryptionConfigXML)
 				bms.SSEConfig = &sseConfigStr
 				bms.SSEConfigUpdatedAt = meta.EncryptionConfigUpdatedAt
+			} else {
+				bms.SSEConfigUpdatedAt = removedAt(meta.EncryptionConfigUpdatedAt)
 			}
 
 			if len(meta.ReplicationConfigXML) > 0 {
@@ -4501,6 +4535,33 @@ func (c *SiteReplicationSys) healBuckets(ctx context.Context, objAPI ObjectLayer
 	return nil
 }
 
+// latestBucketSetting returns the site that changed a setting of a bucket last,
+// and when. It returns no site if none has changed it since the bucket was
+// created. A site where the bucket was just created must not win, it has yet to
+// be synced. The time of a removed setting counts like any other change.
+//
+// All sites have to come to the same result, regardless of the map order. With
+// equal times a site that has the setting is preferred, then the lowest ID.
+func latestBucketSetting(bs map[string]srBucketStatsSummary, setting func(srBucketMetaInfo) (isSet bool, updatedAt time.Time)) (latestID string, lastUpdate time.Time) {
+	var latestIsSet bool
+	for dID, ss := range bs {
+		isSet, updatedAt := setting(ss.meta)
+		if updatedAt.IsZero() || updatedAt.Equal(ss.meta.CreatedAt) {
+			continue
+		}
+		if latestID != "" {
+			if updatedAt.Before(lastUpdate) {
+				continue
+			}
+			if updatedAt.Equal(lastUpdate) && (latestIsSet && !isSet || latestIsSet == isSet && latestID < dID) {
+				continue
+			}
+		}
+		latestID, lastUpdate, latestIsSet = dID, updatedAt, isSet
+	}
+	return latestID, lastUpdate
+}
+
 func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI ObjectLayer, bucket string, info srStatusInfo) error {
 	bs := info.BucketStats[bucket]
 
@@ -4510,30 +4571,14 @@ func (c *SiteReplicationSys) healBucketILMExpiry(ctx context.Context, objAPI Obj
 		return nil
 	}
 
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestExpLCConfig        *string
-	)
-
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.ExpiryLCConfigUpdatedAt
-			latestID = dID
-			latestExpLCConfig = ss.meta.ExpiryLCConfig
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.ExpiryLCConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.ExpiryLCConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.ExpiryLCConfigUpdatedAt
-			latestID = dID
-			latestExpLCConfig = ss.meta.ExpiryLCConfig
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return m.ExpiryLCConfig != nil, m.ExpiryLCConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-	latestPeerName = info.Sites[latestID].Name
+	latestExpLCConfig := bs[latestID].meta.ExpiryLCConfig
+	latestPeerName := info.Sites[latestID].Name
 	var err error
 	if latestExpLCConfig != nil {
 		_, err = base64.StdEncoding.DecodeString(*latestExpLCConfig)
@@ -4586,30 +4631,14 @@ func (c *SiteReplicationSys) healTagMetadata(ctx context.Context, objAPI ObjectL
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestTaggingConfig      *string
-	)
-
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.TagConfigUpdatedAt
-			latestID = dID
-			latestTaggingConfig = ss.meta.Tags
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.TagConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.TagConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.TagConfigUpdatedAt
-			latestID = dID
-			latestTaggingConfig = ss.meta.Tags
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return m.Tags != nil, m.TagConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-	latestPeerName = info.Sites[latestID].Name
+	latestTaggingConfig := bs[latestID].meta.Tags
+	latestPeerName := info.Sites[latestID].Name
 	var latestTaggingConfigBytes []byte
 	var err error
 	if latestTaggingConfig != nil {
@@ -4638,9 +4667,10 @@ func (c *SiteReplicationSys) healTagMetadata(ctx context.Context, objAPI ObjectL
 		}
 		peerName := info.Sites[dID].Name
 		err = admClient.SRPeerReplicateBucketMeta(ctx, madmin.SRBucketMeta{
-			Type:   madmin.SRBucketMetaTypeTags,
-			Bucket: bucket,
-			Tags:   latestTaggingConfig,
+			Type:      madmin.SRBucketMetaTypeTags,
+			Bucket:    bucket,
+			Tags:      latestTaggingConfig,
+			UpdatedAt: lastUpdate,
 		})
 		if err != nil {
 			replLogIf(ctx, c.annotatePeerErr(peerName, replicateBucketMetadata,
@@ -4658,30 +4688,14 @@ func (c *SiteReplicationSys) healBucketPolicies(ctx context.Context, objAPI Obje
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestIAMPolicy          json.RawMessage
-	)
-
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.PolicyUpdatedAt
-			latestID = dID
-			latestIAMPolicy = ss.meta.Policy
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.PolicyUpdatedAt) {
-			continue
-		}
-		if ss.meta.PolicyUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.PolicyUpdatedAt
-			latestID = dID
-			latestIAMPolicy = ss.meta.Policy
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return len(m.Policy) > 0, m.PolicyUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-	latestPeerName = info.Sites[latestID].Name
+	latestIAMPolicy := bs[latestID].meta.Policy
+	latestPeerName := info.Sites[latestID].Name
 	for dID, bStatus := range bs {
 		if !bStatus.PolicyMismatch {
 			continue
@@ -4723,31 +4737,14 @@ func (c *SiteReplicationSys) healBucketQuotaConfig(ctx context.Context, objAPI O
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestQuotaConfig        *string
-		latestQuotaConfigBytes   []byte
-	)
-
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.QuotaConfigUpdatedAt
-			latestID = dID
-			latestQuotaConfig = ss.meta.QuotaConfig
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.QuotaConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.QuotaConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.QuotaConfigUpdatedAt
-			latestID = dID
-			latestQuotaConfig = ss.meta.QuotaConfig
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return m.QuotaConfig != nil, m.QuotaConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-
+	latestQuotaConfig := bs[latestID].meta.QuotaConfig
+	var latestQuotaConfigBytes []byte
 	var err error
 	if latestQuotaConfig != nil {
 		latestQuotaConfigBytes, err = base64.StdEncoding.DecodeString(*latestQuotaConfig)
@@ -4756,7 +4753,7 @@ func (c *SiteReplicationSys) healBucketQuotaConfig(ctx context.Context, objAPI O
 		}
 	}
 
-	latestPeerName = info.Sites[latestID].Name
+	latestPeerName := info.Sites[latestID].Name
 	for dID, bStatus := range bs {
 		if !bStatus.QuotaCfgMismatch {
 			continue
@@ -4797,32 +4794,15 @@ func (c *SiteReplicationSys) healVersioningMetadata(ctx context.Context, objAPI 
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestVersioningConfig   *string
-	)
-
 	bs := info.BucketStats[bucket]
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.VersioningConfigUpdatedAt
-			latestID = dID
-			latestVersioningConfig = ss.meta.Versioning
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.VersioningConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.VersioningConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.VersioningConfigUpdatedAt
-			latestID = dID
-			latestVersioningConfig = ss.meta.Versioning
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return m.Versioning != nil, m.VersioningConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-
-	latestPeerName = info.Sites[latestID].Name
+	latestVersioningConfig := bs[latestID].meta.Versioning
+	latestPeerName := info.Sites[latestID].Name
 	var latestVersioningConfigBytes []byte
 	var err error
 	if latestVersioningConfig != nil {
@@ -4872,32 +4852,15 @@ func (c *SiteReplicationSys) healSSEMetadata(ctx context.Context, objAPI ObjectL
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestSSEConfig          *string
-	)
-
 	bs := info.BucketStats[bucket]
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.SSEConfigUpdatedAt
-			latestID = dID
-			latestSSEConfig = ss.meta.SSEConfig
-		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.SSEConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.SSEConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.SSEConfigUpdatedAt
-			latestID = dID
-			latestSSEConfig = ss.meta.SSEConfig
-		}
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		return m.SSEConfig != nil, m.SSEConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-
-	latestPeerName = info.Sites[latestID].Name
+	latestSSEConfig := bs[latestID].meta.SSEConfig
+	latestPeerName := info.Sites[latestID].Name
 	var latestSSEConfigBytes []byte
 	var err error
 	if latestSSEConfig != nil {
@@ -4949,30 +4912,17 @@ func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, objAPI
 	if !c.enabled {
 		return nil
 	}
-	var (
-		latestID, latestPeerName string
-		lastUpdate               time.Time
-		latestObjLockConfig      *string
-	)
-
-	for dID, ss := range bs {
-		if lastUpdate.IsZero() {
-			lastUpdate = ss.meta.ObjectLockConfigUpdatedAt
-			latestID = dID
-			latestObjLockConfig = ss.meta.ObjectLockConfig
+	latestID, lastUpdate := latestBucketSetting(bs, func(m srBucketMetaInfo) (bool, time.Time) {
+		if m.ObjectLockConfig == nil || *m.ObjectLockConfig == "" {
+			return false, time.Time{} // Object Lock cannot be removed
 		}
-		// avoid considering just created buckets as latest. Perhaps this site
-		// just joined cluster replication and yet to be sync'd
-		if ss.meta.CreatedAt.Equal(ss.meta.ObjectLockConfigUpdatedAt) {
-			continue
-		}
-		if ss.meta.ObjectLockConfig != nil && ss.meta.ObjectLockConfigUpdatedAt.After(lastUpdate) {
-			lastUpdate = ss.meta.ObjectLockConfigUpdatedAt
-			latestID = dID
-			latestObjLockConfig = ss.meta.ObjectLockConfig
-		}
+		return true, m.ObjectLockConfigUpdatedAt
+	})
+	if latestID == "" {
+		return nil
 	}
-	latestPeerName = info.Sites[latestID].Name
+	latestObjLockConfig := bs[latestID].meta.ObjectLockConfig
+	latestPeerName := info.Sites[latestID].Name
 	var latestObjLockConfigBytes []byte
 	var err error
 	if latestObjLockConfig != nil {
@@ -5002,10 +4952,10 @@ func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, objAPI
 		}
 		peerName := info.Sites[dID].Name
 		err = admClient.SRPeerReplicateBucketMeta(ctx, madmin.SRBucketMeta{
-			Type:      madmin.SRBucketMetaTypeObjectLockConfig,
-			Bucket:    bucket,
-			Tags:      latestObjLockConfig,
-			UpdatedAt: lastUpdate,
+			Type:             madmin.SRBucketMetaTypeObjectLockConfig,
+			Bucket:           bucket,
+			ObjectLockConfig: latestObjLockConfig,
+			UpdatedAt:        lastUpdate,
 		})
 		if err != nil {
 			replLogIf(ctx, c.annotatePeerErr(peerName, replicateBucketMetadata,
