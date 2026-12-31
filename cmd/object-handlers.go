@@ -3039,10 +3039,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		authOpts.KeepDangling = lerr != nil || lcfg.LockEnabled
 	}
 	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, authOpts)
-	if authOpts.KeepDangling && isErrReadQuorum(err) {
-		// Can be a dangling version. DeleteObject checks this again.
-		err = nil
-	}
 	// Keep the authenticated headers available for retention-bypass checks.
 	authReq := r.Clone(r.Context())
 	if err == nil {

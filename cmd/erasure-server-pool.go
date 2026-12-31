@@ -1237,10 +1237,13 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 			opts.EvalRetentionBypassFn = nil // done for all copies
 			if opts.VersionID != "" {
 				for _, poolIdx := range foundIn {
-					// Removes the version if it is dangling, the caller has kept it.
+					// If the version is dangling, this removes what is left of it. It would
+					// not be found below, and stay there although it is reported as deleted.
 					z.serverPools[poolIdx].GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true})
 				}
 			}
+			// The reads below include other versions, which were not checked.
+			opts.KeepDangling = true
 		}
 	}
 
