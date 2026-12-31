@@ -731,6 +731,27 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 		}
 	}
 
+	// createBucket creates a bucket, ignoring if it already exists, and takes the
+	// settings to import into from disk as those in memory may be outdated. If
+	// they cannot be read the bucket is left alone for the rest of the import.
+	unreadable := make(map[string]bool)
+	createBucket := func(bucket string, opts MakeBucketOptions) error {
+		if unreadable[bucket] {
+			return errBucketSettingsUnreadable
+		}
+		opts.ForceCreate = true
+		if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
+			return err
+		}
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+		if err != nil {
+			unreadable[bucket] = true
+			return errBucketSettingsUnreadable
+		}
+		bucketMap[bucket] = &meta
+		return nil
+	}
+
 	// import object lock config if any - order of import matters here.
 	for _, file := range zr.File {
 		slc := strings.Split(file.Name, slashSeparator)
@@ -757,21 +778,19 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 				continue
 			}
 			if _, ok := bucketMap[bucket]; !ok {
-				opts := MakeBucketOptions{
-					LockEnabled: config.Enabled(),
-					ForceCreate: true, // ignore if it already exists
-				}
-				err = objectAPI.MakeBucket(ctx, bucket, opts)
-				if err != nil {
+				if err = createBucket(bucket, MakeBucketOptions{LockEnabled: config.Enabled()}); err != nil {
 					rpt.SetStatus(bucket, fileName, err)
 					continue
 				}
-				v, _ := globalBucketMetadataSys.Get(bucket)
-				bucketMap[bucket] = &v
 			}
 
 			bucketMap[bucket].ObjectLockConfigXML = configData
 			bucketMap[bucket].ObjectLockConfigUpdatedAt = updatedAt
+			// Object lock needs versioning.
+			if v, err := versioning.ParseConfig(bytes.NewReader(bucketMap[bucket].VersioningConfigXML)); err != nil || !v.Enabled() {
+				bucketMap[bucket].VersioningConfigXML = enabledBucketVersioningConfig
+				bucketMap[bucket].VersioningConfigUpdatedAt = updatedAt
+			}
 			rpt.SetStatus(bucket, fileName, nil)
 		}
 	}
@@ -796,14 +815,10 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 				continue
 			}
 			if _, ok := bucketMap[bucket]; !ok {
-				if err = objectAPI.MakeBucket(ctx, bucket, MakeBucketOptions{
-					ForceCreate: true, // ignore if it already exists
-				}); err != nil {
+				if err = createBucket(bucket, MakeBucketOptions{}); err != nil {
 					rpt.SetStatus(bucket, fileName, err)
 					continue
 				}
-				v, _ := globalBucketMetadataSys.Get(bucket)
-				bucketMap[bucket] = &v
 			}
 
 			if globalSiteReplicationSys.isEnabled() && v.Suspended() {
@@ -811,7 +826,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 				continue
 			}
 
-			if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled && v.Suspended() {
+			// The lock may come from this archive.
+			if rcfg, _ := globalBucketObjectLockSys.Get(bucket); (rcfg.LockEnabled || len(bucketMap[bucket].ObjectLockConfigXML) > 0) && v.Suspended() {
 				rpt.SetStatus(bucket, fileName, fmt.Errorf("An Object Lock configuration is present on this bucket, so the versioning state cannot be suspended."))
 				continue
 			}
@@ -848,15 +864,10 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 
 		// create bucket if it does not exist yet.
 		if _, ok := bucketMap[bucket]; !ok {
-			err = objectAPI.MakeBucket(ctx, bucket, MakeBucketOptions{
-				ForceCreate: true, // ignore if it already exists
-			})
-			if err != nil {
+			if err = createBucket(bucket, MakeBucketOptions{}); err != nil {
 				rpt.SetStatus(bucket, "", err)
 				continue
 			}
-			v, _ := globalBucketMetadataSys.Get(bucket)
-			bucketMap[bucket] = &v
 		}
 		if _, ok := bucketMap[bucket]; !ok {
 			continue

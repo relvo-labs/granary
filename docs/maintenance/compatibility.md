@@ -579,3 +579,35 @@ with abandoned data of the same name. Earlier releases always removed it.
 Objects in the early `xl.json` format are not covered. Deleting or overwriting
 one can still remove objects nested below its name; see
 [issue #255](https://github.com/relvo-labs/granary/issues/255).
+
+## Repeated bucket creation keeps existing settings
+
+Since [issue #205](https://github.com/relvo-labs/granary/issues/205), `PUT`
+bucket requests with `x-minio-force-create: true` no longer reset an existing
+bucket to default settings. They still return HTTP 200 and create missing
+volumes, but keep the stored settings and ignore an object lock request. To
+get default settings, delete and recreate the bucket.
+
+- Only a bucket without any stored settings, such as one from a very old
+  release that was never configured, is initialized as requested.
+- If the stored settings cannot be read before the creation, the request fails
+  with HTTP 500. No volumes have been created then and the settings keep their
+  values, but settings in legacy files may already have been migrated to the
+  current format.
+- If the drives of several pools disagree about whether there are settings, the
+  request can fail with HTTP 503 instead of replacing any. Volumes may have been
+  created by then. Repeat the request.
+- With site replication, creating a bucket again sends the peers its stored
+  object lock state, not the requested one. An existing default retention and
+  excluded versioning prefixes are kept. As before, peers take over the
+  creation time and enable versioning.
+- With site replication, a force create reads the settings a second time after
+  the creation. If that fails it returns HTTP 503 and does not contact the
+  peers. Missing volumes may have been created by then; the settings are
+  unchanged. Repeat the request to complete it.
+- Metadata import skips a bucket, and reports it as failed, if its settings
+  cannot be read after it was created or found to exist.
+- Importing an object lock configuration also enables versioning if the bucket
+  does not have it. An archive cannot suspend versioning together with it.
+- With bucket federation, a failed DNS update after a force create no longer
+  deletes the bucket. Repeat the request with the header to register it.
