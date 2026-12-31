@@ -224,10 +224,10 @@ func TestPostPolicyFanOutCheckedBeforeDecoding(t *testing.T) {
 			}{
 				{"expired", -time.Minute, allowAnyFanOutList(), "", "AccessDenied"},
 				{"expired-env-on", -time.Minute, nil, "on", "AccessDenied"},
-				{"no-condition", time.Minute, nil, "", "AccessDenied"},
-				{"invalid-policy", time.Minute, []any{"invalid"}, "", "PostPolicyInvalidKeyName"},
-				{"valid", time.Minute, allowAnyFanOutList(), "", "MalformedPOSTRequest"},
-				{"valid-env-on", time.Minute, nil, "on", "MalformedPOSTRequest"},
+				{"no-condition", 5 * time.Minute, nil, "", "AccessDenied"},
+				{"invalid-policy", 5 * time.Minute, []any{"invalid"}, "", "PostPolicyInvalidKeyName"},
+				{"valid", 5 * time.Minute, allowAnyFanOutList(), "", "MalformedPOSTRequest"},
+				{"valid-env-on", 5 * time.Minute, nil, "on", "MalformedPOSTRequest"},
 			} {
 				t.Run(instance+"/"+signature+"/"+tc.name, func(t *testing.T) {
 					t.Setenv(fanOutWithoutPolicyEnv, tc.env)
@@ -456,11 +456,17 @@ func TestPostPolicyFanOutEntryBoundaries(t *testing.T) {
 	}})
 }
 
-// Decoding a large list needs a multiple of its size. A form that is going to be
-// rejected must not cost more than one with a bad signature, which is not decoded.
+// Decoding a large list needs a multiple of its size, so a form that is going to
+// be rejected must not be decoded. Reading such a form takes up to 90 MiB, with
+// or without a valid signature, depending on whether the buffer pool has a large
+// buffer. Decoding the list as well took more than 500 MiB. A fixed limit between
+// them doesn't depend on the state of the pool.
 func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(_ ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
-		const size = 19 << 20
+		const (
+			size  = 19 << 20
+			limit = 128 << 20
+		)
 		entry := func(size int) string {
 			var b strings.Builder
 			b.Grow(size)
@@ -479,8 +485,18 @@ func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
 		denied := newTaggingTestUser(t)
 		setTaggingTestPolicy(t, bucket, denied, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject*","Resource":"arn:aws:s3:::%s/other/*"}`, bucket))
 
-		measure := func(name, list, want string, cred auth.Credentials, expiry time.Duration) uint64 {
-			req := fanOutPolicyRequest(t, bucket, "allocation", "v4", cred, expiry, allowAnyFanOutList(), []fanOutAuthField{{fanOutListField, list}})
+		for _, tc := range []struct {
+			name, list, want string
+			cred             auth.Credentials
+			expiry           time.Duration
+		}{
+			{"bad-signature", single, "SignatureDoesNotMatch", invalid, 5 * time.Minute},
+			{"expired", single, "AccessDenied", cred, -time.Minute},
+			{"expired-many", many, "AccessDenied", cred, -time.Minute},
+			{"single-entry", single, "MalformedPOSTRequest", cred, 5 * time.Minute},
+			{"denied-many", many, "AccessDenied", denied, 5 * time.Minute},
+		} {
+			req := fanOutPolicyRequest(t, bucket, "allocation", "v4", tc.cred, tc.expiry, allowAnyFanOutList(), []fanOutAuthField{{fanOutListField, tc.list}})
 			body, err := io.ReadAll(req.Body)
 			if err != nil {
 				t.Fatal(err)
@@ -498,22 +514,13 @@ func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
 				runtime.ReadMemStats(&after)
 				least = min(least, after.TotalAlloc-before.TotalAlloc)
 				var response APIErrorResponse
-				if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Code != want {
-					t.Errorf("%s: HTTP %d / %s, want %s", name, rec.Code, response.Code, want)
+				if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Code != tc.want {
+					t.Errorf("%s/%s: HTTP %d / %s, want %s", instance, tc.name, rec.Code, response.Code, tc.want)
 				}
 			}
-			t.Logf("%s/%s: %d MiB allocated for a list of %d MiB", instance, name, least>>20, len(list)>>20)
-			return least
-		}
-		baseline := measure("bad-signature", single, "SignatureDoesNotMatch", invalid, time.Minute)
-		for name, got := range map[string]uint64{
-			"expired":      measure("expired", single, "AccessDenied", cred, -time.Minute),
-			"expired-many": measure("expired-many", many, "AccessDenied", cred, -time.Minute),
-			"single-entry": measure("single-entry", single, "MalformedPOSTRequest", cred, time.Minute),
-			"denied-many":  measure("denied-many", many, "AccessDenied", denied, time.Minute),
-		} {
-			if got > baseline+32<<20 {
-				t.Errorf("%s/%s: %d MiB allocated, a form with a bad signature needs %d MiB", instance, name, got>>20, baseline>>20)
+			t.Logf("%s/%s: %d MiB allocated for a list of %d MiB", instance, tc.name, least>>20, len(tc.list)>>20)
+			if least > limit {
+				t.Errorf("%s/%s: %d MiB allocated, want at most %d MiB", instance, tc.name, least>>20, limit>>20)
 			}
 		}
 	}})
@@ -577,7 +584,7 @@ func TestPostPolicyFanOutClients(t *testing.T) {
 			})
 		}
 		t.Run(instance+"/own-policy", func(t *testing.T) {
-			form := fanOutPolicyRequest(t, bucket, "own", "v4", cred, time.Minute, allowAnyFanOutList(),
+			form := fanOutPolicyRequest(t, bucket, "own", "v4", cred, 5*time.Minute, allowAnyFanOutList(),
 				[]fanOutAuthField{{fanOutListField, `{"key":"own/a"}` + "\n"}})
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/"+bucket, form.Body)
 			if err != nil {

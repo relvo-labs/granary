@@ -58,8 +58,14 @@ func fanOutPolicyRequest(t *testing.T, bucket, prefix, signature string, cred au
 	t.Helper()
 	now := UTCNow()
 	document := newPostPolicyBytesV2(bucket, prefix, now.Add(expiry))
-	if signature == "v4" {
+	// The V4 policy reads the clock itself. Repeat it if the second changed in
+	// between, or its date condition doesn't match the form.
+	for signature == "v4" {
 		document = newPostPolicyBytesV4(getCredentialString(cred.AccessKey, "us-east-1", now), bucket, prefix, now.Add(expiry))
+		if bytes.Contains(document, []byte(now.Format(iso8601DateFormat))) {
+			break
+		}
+		now = UTCNow()
 	}
 	if len(conditions) > 0 {
 		var policyDocument map[string]any
