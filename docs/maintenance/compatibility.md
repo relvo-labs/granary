@@ -412,3 +412,34 @@ an existing object with the same name is kept. Upload larger files through the
 S3 API, whose limits are unchanged. SFTP uploads larger than 64 MiB are now
 stored in more parts, so their multipart ETags differ from those of earlier
 releases. Existing objects are not affected.
+
+## Version IDs in s3:versionid conditions
+
+Since [issue #238](https://github.com/relvo-labs/granary/issues/238),
+`s3:versionid` treats all forms of a version ID alike. Its value is the standard
+form of the ID that the request selects: a lowercase UUID with hyphens, or
+`null`. Requests may still write the ID in other forms, such as uppercase, with
+braces or surrounding spaces, or the all-zero UUID for the `null` version.
+Earlier releases compared the text of the request, so these forms did not match
+a condition for the same version. Identity claims named `versionid` no longer
+replace the value.
+
+Without a version ID, the value is still empty, with one exception that already
+existed: listing the members of a ZIP archive checks `s3:GetObject` with the
+version of the archive that the server reads.
+
+In a few cases, a request with replication permission can write a version other
+than the one in the condition value. Earlier releases do the same; see
+[issue #237](https://github.com/relvo-labs/granary/issues/237).
+
+When upgrading, check that policies use the standard form. With another form,
+such as an uppercase ID, `StringEquals` no longer matches any request, so a Deny
+that uses it has no effect, and `StringNotEquals` always matches. Copy the ID
+from a version listing, a `HeadObject` response, or the response to a
+`PutObject` for which the server generated the ID. Responses to `DeleteObject`,
+`DeleteObjects` and `GetObjectTagging`, and to a replicated `PutObject`, which
+selects its own version ID, can repeat the form used in the request.
+
+`DeleteObjects` does not remove spaces around a version ID, unlike the other
+operations. It still rejects IDs such as `" null "` with `NoSuchVersion`, or
+with `AccessDenied` if the policy does not allow deleting that version.
