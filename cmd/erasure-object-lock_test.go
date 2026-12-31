@@ -1428,7 +1428,7 @@ func TestObjectWritesWithNodesDown(t *testing.T) {
 // TestObjectWritesConcurrently runs all kinds of operations on a few objects at
 // the same time. Every one has to finish, and no lock may be left.
 func TestObjectWritesConcurrently(t *testing.T) {
-	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
+	run := func(t *testing.T, f *objectLockFixture) {
 		useMemTier(t, newMemTier(&opRecorder{}))
 		size := lockNodesLargeObject
 		if !f.z.SinglePool() {
@@ -1579,5 +1579,10 @@ func TestObjectWritesConcurrently(t *testing.T) {
 				t.Errorf("operation %d never succeeded", n)
 			}
 		}
+	}
+	forEachObjectLockDeployment(t, run)
+	// A bulk delete takes the locks of three sets at the same time.
+	t.Run("two pools with two sets", func(t *testing.T) {
+		run(t, newObjectLockFixture(t, [][][]int{{{0, 1, 2, 3}, {4, 5, 6, 7}}, {{8, 9, 10, 11}, {12, 13, 14, 15}}}))
 	})
 }
