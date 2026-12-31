@@ -319,3 +319,85 @@ To resubmit a job from describe output, put the credentials back first. Do not
 rely on an export as a backup of replication target secrets; keep them
 separately. Do not copy a redacted endpoint from a response into a new
 configuration.
+
+## PutObjectRetention requires its own permission
+
+Since [issue #187](https://github.com/relvo-labs/granary/issues/187), every
+`PutObjectRetention` request requires `s3:PutObjectRetention`, as on AWS.
+Accounts that hold only `s3:BypassGovernanceRetention` can no longer change
+retention.
+
+Removing or shortening an active GOVERNANCE retention, or changing its mode,
+requires the `x-amz-bypass-governance-retention: true` header,
+`s3:BypassGovernanceRetention` and `s3:PutObjectRetention`. Extending a
+GOVERNANCE retention requires only `s3:PutObjectRetention`; the header is then
+ignored.
+
+When upgrading, add `s3:PutObjectRetention` to policies of accounts that
+change retention but hold only `s3:BypassGovernanceRetention`, and
+`s3:BypassGovernanceRetention` to those that weaken GOVERNANCE retention but
+hold only `s3:PutObjectRetention`. Deny statements and conditions on either
+action now also apply to requests with the header.
+
+For a request that removes the retention,
+`s3:object-lock-remaining-retention-days` is now 0. Earlier releases evaluated
+a very large number of days. Check policies that use this key:
+
+- Minimum days: a Deny with `NumericLessThan` now also denies removing a
+  retention, including an expired one, and an Allow with
+  `NumericGreaterThanEquals` no longer allows it.
+- Maximum days: a Deny with `NumericGreaterThan` no longer denies removing a
+  retention, and an Allow with `NumericLessThanEquals` now allows it. An
+  active GOVERNANCE retention still also requires the header and
+  `s3:BypassGovernanceRetention`. To deny every removal, add a Deny with
+  `NumericEquals` 0.
+
+Such a request has no mode and no date. Conditions on `s3:object-lock-mode`
+and `s3:object-lock-retain-until-date` are evaluated twice for it, for each
+required action: with the empty mode and zero date (`0001-01-01T00:00:00.000Z`)
+that earlier releases used, and with both keys absent. Both evaluations must
+allow the request:
+
+- A Deny that matches either form denies removing a retention, for example
+  `Null` true or `DateLessThan` a past date.
+- Each form must be matched by an Allow. `Null` false, `StringEquals` with an empty
+  mode, or `DateLessThan` alone no longer allows it. An Allow with
+  `NumericEquals` 0 on `s3:object-lock-remaining-retention-days` matches
+  removals. It also matches a new date that expires while the request is
+  processed, so it is not limited to removals.
+
+The number of days is calculated from the retain-until date in milliseconds,
+as it is stored, and has no upper limit. Earlier releases never evaluated more
+than 106752 days (about 292 years), so a higher maximum had no effect. Identity claims with the name of an Object Lock condition key
+do not affect `PutObjectRetention`, and `s3:object-lock-legal-hold` has no
+value for it, because the request does not change the legal hold.
+
+## Retain-until dates must be storable
+
+Since [issue #193](https://github.com/relvo-labs/granary/issues/193), a
+retain-until date is converted to UTC with millisecond precision when it is
+parsed, and is rejected with HTTP 400 if the stored form could not be read
+back. The latest accepted date is `9999-12-31T23:59:59.999Z`. Earlier releases
+accepted a few dates outside this range, and the retention then counted as
+expired. This applies to `PutObjectRetention` and to the Object Lock headers of
+S3 API writes, including replicas. Dates with a four-digit year in UTC behave as
+before, with one exception: the date is cut to milliseconds before the check
+that it is in the future, so a date less than one millisecond ahead can now be
+rejected with HTTP 400.
+
+An Extract (Snowball) request that ignores errors
+(`X-Amz-Meta-Minio-Snowball-Ignore-Errors: true`) can still return HTTP 200
+with such a date: every entry is skipped and logged, and none is written.
+Check that the objects exist before you delete the source.
+
+Retention that an earlier release stored with such a date is not repaired: it
+still counts as expired. Set a new retain-until date on affected versions.
+
+The same applies to a multipart upload that was started with such a date before
+the upgrade. Completing it is not rejected, and the retention of the new
+version counts as expired. After the upgrade, abort these uploads and start
+them again.
+
+A `PutObjectRetention` body with a date but no mode is always rejected with
+HTTP 400. Earlier releases took the date `0001-01-01T00:00:00Z` without a mode
+as a request to remove the retention.

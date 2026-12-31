@@ -375,6 +375,27 @@ type RetentionDate struct {
 	time.Time
 }
 
+// ParseRetentionDate parses a retain-until date from a request. It returns the
+// date as it is stored and read back: in UTC with millisecond precision. A date
+// that the storage format cannot represent, such as one whose year in UTC does
+// not have four digits, is rejected. Reading it back would fail, and the
+// retention would count as expired (issue #193).
+func ParseRetentionDate(value string) (RetentionDate, error) {
+	// While AWS documentation mentions that the date specified
+	// must be present in ISO 8601 format, in reality they allow
+	// users to provide RFC 3339 compliant dates.
+	parsed, err := amztime.ISO8601Parse(value)
+	if err != nil {
+		return RetentionDate{}, ErrInvalidRetentionDate
+	}
+	date := parsed.UTC().Truncate(time.Millisecond)
+	stored, err := amztime.ISO8601Parse(amztime.ISO8601Format(date))
+	if err != nil || !stored.Equal(date) {
+		return RetentionDate{}, ErrInvalidRetentionDate
+	}
+	return RetentionDate{date}, nil
+}
+
 // UnmarshalXML parses date from Retention and validates date format
 func (rDate *RetentionDate) UnmarshalXML(d *xml.Decoder, startElement xml.StartElement) error {
 	var dateStr string
@@ -382,15 +403,12 @@ func (rDate *RetentionDate) UnmarshalXML(d *xml.Decoder, startElement xml.StartE
 	if err != nil {
 		return err
 	}
-	// While AWS documentation mentions that the date specified
-	// must be present in ISO 8601 format, in reality they allow
-	// users to provide RFC 3339 compliant dates.
-	retDate, err := amztime.ISO8601Parse(dateStr)
+	retDate, err := ParseRetentionDate(dateStr)
 	if err != nil {
-		return ErrInvalidRetentionDate
+		return err
 	}
 
-	*rDate = RetentionDate{retDate}
+	*rDate = retDate
 	return nil
 }
 
@@ -421,19 +439,27 @@ const maxObjectRetentionSize = 1 << 12
 
 // ParseObjectRetention constructs ObjectRetention struct from xml input
 func ParseObjectRetention(reader io.Reader) (*ObjectRetention, error) {
-	ret := ObjectRetention{}
-	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectRetentionSize)).Decode(&ret); err != nil {
+	// A date can be the zero time once it is cut to milliseconds. Use a pointer
+	// to tell it from a missing one, which removes the retention.
+	var body struct {
+		XMLNS           string         `xml:"xmlns,attr"`
+		XMLName         xml.Name       `xml:"Retention"`
+		Mode            RetMode        `xml:"Mode"`
+		RetainUntilDate *RetentionDate `xml:"RetainUntilDate"`
+	}
+	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectRetentionSize)).Decode(&body); err != nil {
 		return nil, err
+	}
+	ret := ObjectRetention{XMLNS: body.XMLNS, XMLName: body.XMLName, Mode: body.Mode}
+	hasDate := body.RetainUntilDate != nil
+	if hasDate {
+		ret.RetainUntilDate = *body.RetainUntilDate
 	}
 	if ret.Mode != "" && !ret.Mode.Valid() {
 		return &ret, ErrUnknownWORMModeDirective
 	}
 
-	if ret.Mode.Valid() && ret.RetainUntilDate.IsZero() {
-		return &ret, ErrMalformedXML
-	}
-
-	if !ret.Mode.Valid() && !ret.RetainUntilDate.IsZero() {
+	if ret.Mode.Valid() != hasDate {
 		return &ret, ErrMalformedXML
 	}
 
@@ -443,7 +469,7 @@ func ParseObjectRetention(reader io.Reader) (*ObjectRetention, error) {
 		return &ret, ErrPastObjectLockRetainDate
 	}
 
-	if !ret.RetainUntilDate.IsZero() && ret.RetainUntilDate.Before(t) {
+	if hasDate && ret.RetainUntilDate.Before(t) {
 		return &ret, ErrPastObjectLockRetainDate
 	}
 
@@ -490,13 +516,9 @@ func ParseObjectLockRetentionHeaders(h http.Header) (rmode RetMode, r RetentionD
 		return rmode, r, ErrUnknownWORMModeDirective
 	}
 
-	var retDate time.Time
-	// While AWS documentation mentions that the date specified
-	// must be present in ISO 8601 format, in reality they allow
-	// users to provide RFC 3339 compliant dates.
-	retDate, err = amztime.ISO8601Parse(dateStr)
+	retDate, err := ParseRetentionDate(dateStr)
 	if err != nil {
-		return rmode, r, ErrInvalidRetentionDate
+		return rmode, r, err
 	}
 	_, replReq := h[textproto.CanonicalMIMEHeaderKey(xhttp.MinIOSourceReplicationRequest)]
 
@@ -510,7 +532,7 @@ func ParseObjectLockRetentionHeaders(h http.Header) (rmode RetMode, r RetentionD
 		return rmode, r, ErrPastObjectLockRetainDate
 	}
 
-	return rmode, RetentionDate{retDate}, nil
+	return rmode, retDate, nil
 }
 
 // GetObjectRetentionMeta constructs ObjectRetention from metadata

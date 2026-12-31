@@ -352,6 +352,10 @@ func TestAPIRepairRetentionAndBypassTags(t *testing.T) {
 		user := newTaggingTestUser(t)
 		for _, operation := range []string{"retention", "retention-bypass", "legal-hold", "bypass", "bulk-bypass"} {
 			statements := fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject*","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"old"}}}`, bucket)
+			if operation == "retention-bypass" {
+				// Shortening GOVERNANCE also needs the bypass permission (issue #187).
+				statements += fmt.Sprintf(`,{"Effect":"Allow","Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::%s/*"}`, bucket)
+			}
 			if operation == "bypass" || operation == "bulk-bypass" {
 				statements = fmt.Sprintf(`{"Effect":"Allow","Action":"s3:DeleteObject*","Resource":"arn:aws:s3:::%s/*"},
 				{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/test":"old"}}}`, bucket, bucket)

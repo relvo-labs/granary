@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -727,47 +728,56 @@ func setAuthMiddleware(h http.Handler) http.Handler {
 	})
 }
 
-func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate time.Time, retMode objectlock.RetMode, byPassSet bool, r *http.Request, cred auth.Credentials, owner bool) (s3Err APIErrorCode) {
-	var retSet bool
+// isPutRetentionAllowed checks that cred may store the given retention on an
+// object. s3:PutObjectRetention is always required. If bypassGovernance is set,
+// the change weakens an active GOVERNANCE retention and also requires
+// s3:BypassGovernanceRetention. Callers must derive bypassGovernance from the
+// stored retention: the bypass header alone grants nothing (issue #187).
+func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate time.Time, retMode objectlock.RetMode, bypassGovernance bool, r *http.Request, cred auth.Credentials, owner bool) (s3Err APIErrorCode) {
 	if cred.AccessKey == "" {
 		return ErrAccessDenied
 	}
 
+	// Always set or clear every Object Lock condition: getConditionValues also
+	// imports request headers and identity claims under these names.
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(retMode)}
 	// Keep the precision the retention is stored with (milliseconds).
 	conditions["object-lock-retain-until-date"] = []string{amztime.ISO8601Format(retDate.UTC())}
-	if retDays > 0 {
-		conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
+	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(retDays)}
+	delete(conditions, "object-lock-legal-hold") // this request applies no legal hold
+	evaluations := []map[string][]string{conditions}
+	if !retMode.Valid() {
+		// Removing the retention applies no mode and no date, so Null conditions
+		// must see both as absent. Date conditions never match an absent key,
+		// though: a Deny with DateLessThan matches only the zero date that
+		// earlier releases evaluated. Require both forms to be allowed.
+		absent := maps.Clone(conditions)
+		delete(absent, "object-lock-mode")
+		delete(absent, "object-lock-retain-until-date")
+		evaluations = append(evaluations, absent)
 	}
-	if retMode == objectlock.RetGovernance && byPassSet {
-		byPassSet = globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.BypassGovernanceRetentionAction,
-			BucketName:      bucketName,
-			ObjectName:      objectName,
-			ConditionValues: conditions,
-			IsOwner:         owner,
-			Claims:          cred.Claims,
-		})
+	actions := []policy.Action{policy.PutObjectRetentionAction}
+	if bypassGovernance {
+		actions = append(actions, policy.BypassGovernanceRetentionAction)
 	}
-	if globalIAMSys.IsAllowed(policy.Args{
-		AccountName:     cred.AccessKey,
-		Groups:          cred.Groups,
-		Action:          policy.PutObjectRetentionAction,
-		BucketName:      bucketName,
-		ConditionValues: conditions,
-		ObjectName:      objectName,
-		IsOwner:         owner,
-		Claims:          cred.Claims,
-	}) {
-		retSet = true
+	for _, values := range evaluations {
+		for _, action := range actions {
+			if !globalIAMSys.IsAllowed(policy.Args{
+				AccountName:     cred.AccessKey,
+				Groups:          cred.Groups,
+				Action:          action,
+				BucketName:      bucketName,
+				ConditionValues: values,
+				ObjectName:      objectName,
+				IsOwner:         owner,
+				Claims:          cred.Claims,
+			}) {
+				return ErrAccessDenied
+			}
+		}
 	}
-	if byPassSet || retSet {
-		return ErrNone
-	}
-	return ErrAccessDenied
+	return ErrNone
 }
 
 // isPutActionAllowed - check if PUT operation is allowed on the resource, this
