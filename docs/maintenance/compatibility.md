@@ -561,3 +561,21 @@ handled as before. This has some consequences:
   rebalance can end as completed while `a/b` remains in the source pool. It
   stays readable, and the next rebalance considers it again. This is tracked
   in [issue #222](https://github.com/relvo-labs/granary/issues/222).
+
+## Background cleanup keeps nested objects
+
+S3 allows an object `a` next to `a/<uuid>`. On the drives, the latter is stored
+below the directory of `a`, where the data directories of `a` also have UUID
+names. Since [issue #251](https://github.com/relvo-labs/granary/issues/251), the
+cleanup of abandoned data, which is part of scanning and healing, no longer
+removes such objects. A directory is only removed if it has nothing but object
+data in it. If it has anything else, such as a symbolic link, or can't be read,
+it is kept, so some abandoned data may continue to take up space.
+
+One gap remains: an object that is written to `a/<uuid>` just between this check
+and the removal, which is usually a very short time, can still be removed along
+with abandoned data of the same name. Earlier releases always removed it.
+
+Objects in the early `xl.json` format are not covered. Deleting or overwriting
+one can still remove objects nested below its name; see
+[issue #255](https://github.com/relvo-labs/granary/issues/255).
