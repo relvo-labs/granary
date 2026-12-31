@@ -1165,6 +1165,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	logger.GetReqInfo(ctx).Owner = globalActiveCred.AccessKey == cred.AccessKey
 	r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if _, err := validatedStorageClass(r.Header, r.URL.Query(), formValues); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
 	// Bound decoded entries across all list parts, including repeated names.
@@ -1179,8 +1185,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				writeErrorResponse(ctx, w, apiErr, r.URL)
 				return
 			}
-			var entry minio.PutObjectFanOutEntry
-			if err := dec.Decode(&entry); err != nil {
+			entry, err := decodeStorageClassFanOutEntry(dec)
+			if errors.Is(err, errInvalidStorageClass) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+				return
+			}
+			if err != nil {
 				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
 				writeErrorResponse(ctx, w, apiErr, r.URL)

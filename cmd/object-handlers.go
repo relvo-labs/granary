@@ -1238,6 +1238,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	setStorageClassCondition(r, copyObjectStorageClassCondition)
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -1307,11 +1313,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Validate storage class metadata if present
-	dstSc := r.Header.Get(xhttp.AmzStorageClass)
-	if dstSc != "" && !storageclass.IsValid(dstSc) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-		return
+	// Use the class that was authorized and will be recorded, which can come
+	// from the query, so that changing it in place also rewrites the data (#147).
+	var dstSc string
+	if class := copyObjectStorageClassCondition(r); len(class) > 0 {
+		dstSc = class[0]
 	}
 
 	// Check if bucket encryption is enabled
@@ -1940,12 +1946,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Validate storage class metadata if present
-	if sc := r.Header.Get(xhttp.AmzStorageClass); sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
 	}
 
 	clientETag, err := etag.FromContentMD5(r.Header)
@@ -2435,13 +2439,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Validate storage class metadata if present
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
 	sc := r.Header.Get(xhttp.AmzStorageClass)
 	if sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
 		requested := []string{sc}
 		setStorageClassCondition(r, func(*http.Request) []string { return requested })
 	} else {
@@ -2576,6 +2580,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	// First entry denied s3:PutObject. It decides the response even if entry
 	// errors are ignored.
 	var putDenied atomic.Pointer[extractEntryError]
+	// Set when an entry has several or an invalid storage class (#147). Like
+	// putDenied, it decides the response even if entry errors are ignored.
+	var invalidStorageClass atomic.Bool
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		r := entryReq.Clone(entryReq.Context())
@@ -2626,6 +2633,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
 			versionID = tarHdrs.PAXRecords["minio.versionId"]
 			hdrs = make(http.Header)
+			// archive/tar collapses identical PAX keys within one header to the last
+			// value, and consecutive extended headers replace the earlier PAX map.
+			// Records lost before this map is returned do not cause a 400 solely
+			// for repetition (owner-accepted #147 exception b; no raw PAX scanner).
+			// We validate and write the surviving value and pass that same value
+			// to policy conditions, so this does not bypass authorization. Only
+			// distinct storage-class keys within the surviving map, including case
+			// aliases, can be preserved by Add for multi-value rejection here.
 			for k, v := range tarHdrs.PAXRecords {
 				if strings.EqualFold(k, "minio.versionId") {
 					versionSet = true
@@ -2633,8 +2648,18 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 				}
 				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
 					k = after
-					hdrs.Set(k, v)
+					if strings.EqualFold(k, xhttp.AmzStorageClass) {
+						hdrs.Add(k, v)
+					} else {
+						hdrs.Set(k, v)
+					}
 				}
+			}
+			// Outer headers and PAX are sources for the same entry. Even empty
+			// or identical values in both sources are multiple values, not overrides.
+			if _, err := validatedStorageClass(r.Header, hdrs); err != nil {
+				invalidStorageClass.Store(true)
+				return newExtractEntryError(ErrInvalidStorageClass)
 			}
 			m, err := extractMetadata(ctx, textproto.MIMEHeader(hdrs))
 			if err != nil {
@@ -2807,8 +2832,12 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	}
 
 	err = untar(ctx, hreader, putObjectTar, opts)
-	if denied := putDenied.Load(); opts.ignoreErrs && denied != nil {
-		err = denied
+	if opts.ignoreErrs {
+		if invalidStorageClass.Load() {
+			err = newExtractEntryError(ErrInvalidStorageClass)
+		} else if denied := putDenied.Load(); denied != nil {
+			err = denied
+		}
 	}
 	if err != nil {
 		var (
