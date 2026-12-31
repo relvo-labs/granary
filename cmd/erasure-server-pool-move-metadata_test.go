@@ -341,3 +341,24 @@ func TestMoveKeepsTagRules(t *testing.T) {
 		})
 	}
 }
+
+// TestDataMovementMetadata verifies that the metadata of the source isn't
+// changed, and that nothing is added without tags and expiry.
+func TestDataMovementMetadata(t *testing.T) {
+	meta := map[string]string{"x-amz-meta-a": "b"}
+	oi := ObjectInfo{UserDefined: meta}
+	if got := dataMovementMetadata(oi); !maps.Equal(got, meta) {
+		t.Errorf("got %q", got)
+	}
+	oi.UserTags, oi.Expires = "a=b", time.Date(2033, 12, 1, 16, 0, 0, 0, time.UTC)
+	want := map[string]string{"x-amz-meta-a": "b", xhttp.AmzObjectTagging: "a=b", "expires": "Thu, 01 Dec 2033 16:00:00 GMT"}
+	if got := dataMovementMetadata(oi); !maps.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if len(meta) != 1 {
+		t.Errorf("the metadata of the source was changed: %q", meta)
+	}
+	if got := dataMovementMetadata(ObjectInfo{UserTags: "a=b"}); len(got) != 1 {
+		t.Errorf("got %q", got)
+	}
+}
