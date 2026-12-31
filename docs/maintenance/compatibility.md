@@ -708,3 +708,62 @@ relied on the metadata directive to set tags have to add the tagging directive.
 Tags that are already stored do not change, nor do those of multipart uploads
 started before the upgrade. If policies or lifecycle rules depend on tags, check
 the tags of existing objects.
+
+## POST policies must allow the fan-out list
+
+Since [issue #196](https://github.com/relvo-labs/granary/issues/196), a form with
+an `x-minio-fanout-list` field, even an empty one, is rejected with HTTP 403
+(`AccessDenied`) unless its signed policy has a condition for that field, as for
+other form fields. Earlier releases ignored the policy for this list, so a form
+limited to one key prefix could write any key that its signer may write. The
+field can appear only once. Forms without it are not affected.
+
+To allow fan-out, add a condition to the policy before signing it:
+
+```json
+["starts-with", "$x-minio-fanout-list", ""]
+```
+
+- This allows **any list, and therefore any key**. The conditions for `$key`,
+  `$content-type`, metadata and so on apply only to the form fields, not to the
+  entries. What remains are the permissions of the signer:
+  `s3:PutObjectFanOut` and `s3:PutObject` for every key. Do not give such a form
+  to someone who may not use all of them.
+- Use `eq` with the complete list to allow only certain keys. It is compared byte
+  by byte, including line breaks. `starts-with` with a longer value is not a
+  restriction, because more entries can follow it.
+
+`PutObjectFanOut` of minio-go signs its own policy without this condition, and
+its `PostPolicy` type has no method to add it. For such clients, set
+`MINIO_API_POST_FANOUT_WITHOUT_POLICY=on` on every server and restart. Any other
+value means off. **With this setting, everyone who has a signed form can again
+write all keys that its signer may write with fan-out**, even if the policy has a
+condition for the list. If you use it, deny `s3:PutObjectFanOut` to accounts that
+sign forms for others. minio-go also sends no `Content-Length`. As in earlier
+releases, the server rejects this with HTTP 400 (`EmptyRequestBody`), so the
+function only works through a proxy that buffers requests.
+
+Two more changes apply with and without the setting
+([issue #175](https://github.com/relvo-labs/granary/issues/175)):
+
+- One entry of the list can have at most 32 KiB of JSON. This is enough for the
+  longest key, ten of the longest tags and 2 KiB of metadata with the escaping
+  that JSON encoders commonly use. A larger entry is rejected with HTTP 400
+  (`MalformedPOSTRequest`). The limits of 1000 entries and 20 MiB for the form
+  fields are unchanged.
+- Expired forms are rejected before the list is read, so an expired form with an
+  invalid list now fails with `AccessDenied`.
+
+## Encryption conditions of POST uploads include the bucket default
+
+For form uploads, conditions on `s3:x-amz-server-side-encryption` and
+`s3:x-amz-server-side-encryption-aws-kms-key-id` are evaluated against the
+encryption that is used: the form fields or, if there are none, the default
+encryption of the bucket or server. AWS looks only at the request. HTTP headers
+and query parameters do not count. In a bucket with default encryption:
+
+- A `Deny` with `Null` true for `s3:x-amz-server-side-encryption`, which is meant
+  to enforce the form field, does not match, and the upload is stored with the
+  default encryption.
+- A `Deny` on the value `aws:kms` also rejects forms without encryption fields if
+  the default is SSE-KMS.
