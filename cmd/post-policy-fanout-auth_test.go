@@ -32,18 +32,22 @@ import (
 type fanOutAuthField struct{ name, value string }
 
 // fanOutAuthRequest signs a policy that allows the encryption fields and any
-// fan-out list among the given fields.
+// fan-out list among the given fields. A policy can't allow a repeated list.
 func fanOutAuthRequest(t *testing.T, bucket, prefix, signature string, cred auth.Credentials, fields []fanOutAuthField) *http.Request {
 	t.Helper()
 	var conditions []any
-	listed := false
+	lists := 0
 	for _, field := range fields {
 		name := strings.ToLower(field.name)
-		isList := name == "x-minio-fanout-list"
-		if strings.HasPrefix(name, "x-amz-server-side-encryption") || (isList && !listed) {
+		if strings.HasPrefix(name, "x-amz-server-side-encryption") {
 			conditions = append(conditions, []string{"starts-with", "$" + name, ""})
 		}
-		listed = listed || isList
+		if name == "x-minio-fanout-list" {
+			lists++
+		}
+	}
+	if lists == 1 {
+		conditions = append(conditions, []string{"starts-with", "$x-minio-fanout-list", ""})
 	}
 	return fanOutPolicyRequest(t, bucket, prefix, signature, cred, 5*time.Minute, conditions, fields)
 }

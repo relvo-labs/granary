@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -137,9 +138,21 @@ func TestPostPolicyFanOutListCondition(t *testing.T) {
 				{name: "env-on/repeated", env: "on", fields: func(list string) []fanOutAuthField {
 					return []fanOutAuthField{{fanOutListField, list}, {"X-Minio-Fanout-List", list}}
 				}, want: 200},
-				{name: "env-on/condition-not-evaluated", env: "on", conditions: func(string) []any {
-					return []any{[]string{"eq", "$" + fanOutListField, "other"}}
+				// The setting only replaces a missing condition.
+				{name: "env-on/condition-match", env: "on", conditions: func(list string) []any {
+					return []any{[]string{"eq", "$" + fanOutListField, list}}
 				}, want: 200},
+				{name: "env-on/condition-mismatch", env: "on", conditions: func(string) []any {
+					return []any{[]string{"eq", "$X-Minio-Fanout-List", "other"}}
+				}, want: 403},
+				{name: "env-on/condition-mismatch-empty-list", env: "on", conditions: func(list string) []any {
+					return []any{[]string{"eq", "$" + fanOutListField, list}}
+				}, fields: func(string) []fanOutAuthField {
+					return []fanOutAuthField{{fanOutListField, ""}}
+				}, want: 403},
+				{name: "env-on/condition-repeated", env: "on", conditions: func(string) []any { return allowAnyFanOutList() }, fields: func(list string) []fanOutAuthField {
+					return []fanOutAuthField{{fanOutListField, list}, {"X-Minio-Fanout-List", list}}
+				}, want: 403},
 				{name: "env-off", env: "off", want: 403},
 				{name: "env-invalid", env: "yes", want: 403},
 			} {
@@ -376,6 +389,73 @@ func TestPostPolicyFanOutEntryCount(t *testing.T) {
 	}})
 }
 
+// Entries are decoded one by one, each only if the ones before it are allowed.
+// Nothing is written unless all of them are.
+func TestPostPolicyFanOutEntryAuthorizationOrder(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		user := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject*","Resource":"arn:aws:s3:::%s/order/allowed/*"}`, bucket))
+		const (
+			allowed      = `{"key":"order/allowed/a"}`
+			other        = `{"key":"order/allowed/b"}`
+			denied       = `{"key":"order/denied"}`
+			invalid      = `{"key":order/allowed/c}`
+			invalidClass = `{"key":"order/allowed/d","metadata":{"x-amz-storage-class":"INVALID"}}`
+			tooLarge     = `{"key":"order/allowed/e","tags":{`
+		)
+		for _, tc := range []struct{ name, list, want string }{
+			{"denied-before-invalid", denied + invalid, "AccessDenied"},
+			{"denied-before-unterminated", denied + `{"key":"order/allowed/c`, "AccessDenied"},
+			{"denied-before-text", denied + "\ninvalid-json", "AccessDenied"},
+			{"denied-before-storage-class", denied + invalidClass, "AccessDenied"},
+			{"invalid-before-denied", allowed + invalid + denied, "MalformedPOSTRequest"},
+			{"unterminated-last", allowed + `{"key":"order/allowed/c`, "MalformedPOSTRequest"},
+			{"text-last", allowed + "\ninvalid-json", "MalformedPOSTRequest"},
+			{"array-last", allowed + "[" + other + "]", "MalformedPOSTRequest"},
+			{"storage-class-last", allowed + invalidClass, "InvalidStorageClass"},
+			{"partly-denied-last", allowed + other + denied, "AccessDenied"},
+			{"partly-denied-first", denied + allowed + other, "AccessDenied"},
+			// Sizes and the number of entries are checked first.
+			{"denied-before-too-large", denied + tooLarge + strings.Repeat(" ", fanOutTestEntryLimit) + "}}", "MalformedPOSTRequest"},
+			{"denied-before-too-many", strings.Repeat(denied, 1001), "MalformedPOSTRequest"},
+		} {
+			t.Run(instance+"/"+tc.name, func(t *testing.T) {
+				rec, response := fanOutPost(t, router, fanOutAuthRequest(t, bucket, "order", "v4", user, []fanOutAuthField{{fanOutListField, tc.list}}))
+				if response.Code != tc.want {
+					t.Errorf("HTTP %d / %s (%s), want %s", rec.Code, response.Code, response.Message, tc.want)
+				}
+				assertBucketEmpty(t, obj, bucket, "order")
+			})
+		}
+	}})
+}
+
+// The end of an entry must be found without mistaking the text of strings for it.
+func TestPostPolicyFanOutEntryBoundaries(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, endpoints: []string{"PostPolicy"}, objAPITest: func(_ ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+		list := `{"key":"a}{b"}{"key":"c\"}","ignored":[{"x":"]"},[1,{}],null]}` + "\r\n\t" +
+			`{ "key" : "d\\" }{"key":"\u007b\u0022e"}{"tags":{"t":"v"},"key":"f[","metadata":{"x-amz-meta-a":"}\\\"}"}}` +
+			// Earlier releases ignore what follows a closing bracket.
+			"\n]" + `{"key":"ignored"}`
+		rec, _ := fanOutPost(t, router, fanOutAuthRequest(t, bucket, "boundaries", "v4", cred, []fanOutAuthField{{fanOutListField, list}}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d: %s", instance, rec.Code, rec.Body)
+		}
+		var keys []string
+		for dec := json.NewDecoder(rec.Body); dec.More(); {
+			var result minio.PutObjectFanOutResponse
+			if err := dec.Decode(&result); err != nil || result.Error != "" {
+				t.Fatalf("%s: %+v, %v", instance, result, err)
+			}
+			keys = append(keys, result.Key)
+		}
+		if want := []string{"a}{b", `c"}`, `d\`, `{"e`, "f["}; !slices.Equal(keys, want) {
+			t.Errorf("%s: keys %q, want %q", instance, keys, want)
+		}
+	}})
+}
+
 // Decoding a large list needs a multiple of its size. A form that is going to be
 // rejected must not cost more than one with a bad signature, which is not decoded.
 func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
@@ -395,6 +475,9 @@ func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
 		many := strings.Repeat(entry(fanOutTestEntryLimit-8), size/fanOutTestEntryLimit)
 		invalid := cred
 		invalid.SecretKey += "incorrect"
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		denied := newTaggingTestUser(t)
+		setTaggingTestPolicy(t, bucket, denied, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject*","Resource":"arn:aws:s3:::%s/other/*"}`, bucket))
 
 		measure := func(name, list, want string, cred auth.Credentials, expiry time.Duration) uint64 {
 			req := fanOutPolicyRequest(t, bucket, "allocation", "v4", cred, expiry, allowAnyFanOutList(), []fanOutAuthField{{fanOutListField, list}})
@@ -427,6 +510,7 @@ func TestPostPolicyFanOutRejectedAllocation(t *testing.T) {
 			"expired":      measure("expired", single, "AccessDenied", cred, -time.Minute),
 			"expired-many": measure("expired-many", many, "AccessDenied", cred, -time.Minute),
 			"single-entry": measure("single-entry", single, "MalformedPOSTRequest", cred, time.Minute),
+			"denied-many":  measure("denied-many", many, "AccessDenied", denied, time.Minute),
 		} {
 			if got > baseline+32<<20 {
 				t.Errorf("%s/%s: %d MiB allocated, a form with a bad signature needs %d MiB", instance, name, got>>20, baseline>>20)
