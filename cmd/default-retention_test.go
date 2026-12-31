@@ -440,6 +440,20 @@ func TestAPIDefaultRetentionTimeUnavailable(t *testing.T) {
 	}
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
 		folderMarkerSources(t, obj, bucket)
+		t.Run(instance+"/complete", func(t *testing.T) {
+			// An upload got its retention when it was started.
+			setDefaultRetention(t, bucket, "COMPLIANCE")
+			const object = "time-complete"
+			until := replicaLockTime(24 * time.Hour)
+			upload, err := obj.NewMultipartUpload(t.Context(), bucket, object, ObjectOptions{Versioned: true, UserDefined: map[string]string{lockModeKey: "COMPLIANCE", lockDateKey: until}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			part := mpReplicaPart(t, router, bucket, object, upload.UploadID, []byte(defaultRetentionContent), nil, root)
+			replicaLockOK(t, part)
+			mpReplicaComplete(t, router, bucket, object, upload.UploadID, part, nil, root)
+			defaultRetentionAssert(t, obj, bucket, object, "COMPLIANCE", until, "")
+		})
 		for _, mode := range []string{"COMPLIANCE", ""} {
 			setDefaultRetention(t, bucket, mode)
 			for _, operation := range defaultRetentionOperations {

@@ -253,7 +253,8 @@ func replicaRetentionIncomplete(h http.Header, err error) bool {
 // returns an error. For objects in "Governance" mode, overwrite is allowed if the retention date has expired.
 // For objects in "Compliance" mode, retention date cannot be shortened, and mode cannot be altered.
 // For objects with legal hold header set, the s3:PutObjectLegalHold permission is expected to be set
-// Both legal hold and retention can be applied independently on an object
+// Both legal hold and retention can be applied independently on an object. Without explicit retention
+// headers, the default retention of the bucket is returned.
 func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, object string, getObjectInfoFn GetObjectInfoFn, retentionPermErr, legalHoldPermErr APIErrorCode) (objectlock.RetMode, objectlock.RetentionDate, objectlock.ObjectLegalHold, APIErrorCode) {
 	return checkObjectLockWriteAllowed(ctx, rq, bucket, object, getObjectInfoFn, retentionPermErr, legalHoldPermErr, objectLockWrite{})
 }
@@ -278,6 +279,10 @@ type objectLockWrite struct {
 	// and every option that can turn a self-copy into a content write.
 	// Request headers alone must never grant this exception (#178).
 	metadataOnly bool
+
+	// complete is set to complete a multipart upload. Its retention was set
+	// when it was started.
+	complete bool
 
 	// governanceBypass decides whether the caller may bypass GOVERNANCE
 	// retention. If nil, the request credentials are checked.
@@ -474,12 +479,18 @@ func checkObjectLockWriteAllowed(ctx context.Context, rq *http.Request, bucket, 
 		}
 		return rMode, rDate, legalHold, ErrNone
 	}
-	if replica { // replica inherits retention metadata only from source
+	if replica || write.complete { // replica inherits retention metadata only from source
 		return "", objectlock.RetentionDate{}, legalHold, ErrNone
 	}
-	if !retentionRequested && retentionCfg.Validity > 0 {
+	if retentionCfg.Mode.Valid() {
+		// The bucket has a default retention. It applies whether or not the
+		// request sets a legal hold (#198).
 		if retentionPermErr != ErrNone {
 			return mode, retainDate, legalHold, retentionPermErr
+		}
+		if retentionCfg.Validity <= 0 {
+			// Get could not determine the period without a trusted time.
+			return mode, retainDate, legalHold, ErrObjectLocked
 		}
 
 		t, err := objectlock.UTCNowNTP()
@@ -487,12 +498,7 @@ func checkObjectLockWriteAllowed(ctx context.Context, rq *http.Request, bucket, 
 			internalLogIf(ctx, err, logger.WarningKind)
 			return mode, retainDate, legalHold, ErrObjectLocked
 		}
-
-		if !legalHoldRequested && retentionCfg.LockEnabled {
-			// inherit retention from bucket configuration
-			return retentionCfg.Mode, objectlock.RetentionDate{Time: t.Add(retentionCfg.Validity)}, legalHold, ErrNone
-		}
-		return "", objectlock.RetentionDate{}, legalHold, ErrNone
+		return retentionCfg.Mode, objectlock.RetentionDate{Time: t.Add(retentionCfg.Validity)}, legalHold, ErrNone
 	}
 	return mode, retainDate, legalHold, ErrNone
 }

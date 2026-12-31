@@ -1500,22 +1500,30 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	// actualSize is -1 if the content is too large to be buffered.
 	marker := &folderMarkerWrite{empty: actualSize == 0}
 	if len(fanOutEntries) == 0 {
-		// Ordinary POST is a content write to opts.VersionID. Outer lock
-		// metadata headers are not stored by POST; only its bypass header
-		// participates in checking the existing destination version.
+		// Ordinary POST is a content write to opts.VersionID. It cannot ask
+		// for an Object Lock: only its bypass header participates in checking
+		// the existing destination version.
 		lockReq := r.Clone(r.Context())
 		lockReq.Header = make(http.Header)
 		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
 			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
 		}
-		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+		replica := metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String()
+		mode, date, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
 			opts:             &opts,
 			marker:           marker,
-			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			replica:          replica,
 			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
-		}); code != ErrNone {
+		})
+		if code != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 			return
+		}
+		// The default retention of the bucket (#144). Replicas, which were
+		// authorized above, only have the retention of their source.
+		if mode.Valid() && !replica {
+			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(mode)
+			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(date.UTC())
 		}
 	}
 	opts.WantChecksum = checksum

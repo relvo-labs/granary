@@ -1052,7 +1052,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		}
 		lockOpts.VersionID = upload.VersionID
 	}
-	if _, _, _, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{opts: &lockOpts}); s3Err != ErrNone {
+	if _, _, _, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{opts: &lockOpts, complete: true}); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}

@@ -641,3 +641,39 @@ until it is no longer protected. Markers without protection are written as befor
 The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,
 FTP, SFTP and batch replication from a remote source. For replicated writes, see
 [above](#replication-into-object-lock-protected-versions).
+
+## Default retention applies to uploads with legal hold and POST
+
+Since [issue #198](https://github.com/relvo-labs/granary/issues/198), an S3
+upload that does not name a retention gets the default retention of the bucket,
+as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
+
+- uploads with a legal hold, `ON` or `OFF`. The legal hold is stored in addition
+  to the default retention;
+- ordinary `POST` (form) uploads
+  ([issue #144](https://github.com/relvo-labs/granary/issues/144)). The form
+  still cannot set a retention or legal hold itself. Fan-out `POST` requests
+  follow the first rule;
+- any upload while the server set in `MINIO_NTP_SERVER` did not answer. If the
+  default retention applies, such uploads are now rejected with HTTP 400
+  (`InvalidRequest`), so repeat them later.
+
+No additional permission is required. An explicit retention still takes
+precedence, and replicas only have the lock of their source. Buckets without a
+default retention behave as before. Batch replication that pulls from a remote
+source is not covered; see
+[issue #208](https://github.com/relvo-labs/granary/issues/208).
+
+Consider this when upgrading:
+
+- Objects that are already stored do not get a retention. To protect them, use
+  `PutObjectRetention`. The same applies to a multipart upload that was started
+  with a legal hold before the upgrade and is completed afterwards.
+- Releasing the legal hold no longer makes such an object deletable: its version
+  is protected until the default retention ends. Jobs that upload with legal hold
+  `OFF` or by `POST` and then delete or replace that version, for example to clean
+  up temporary files, are now rejected. Use a bucket without a default retention
+  for them. Under GOVERNANCE, `s3:BypassGovernanceRetention` with the
+  `X-Amz-Bypass-Governance-Retention: true` header also allows it.
+- Folder markers created by `POST` are now protected, too. See
+  [above](#protected-folder-markers-are-kept).
