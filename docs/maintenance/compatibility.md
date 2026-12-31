@@ -665,11 +665,15 @@ Object Lock settings and replicated lifecycle expiry rules.
   them. A newer change of the default retention applies to all sites, including
   a shorter one or its removal. An empty or older setting does not replace one
   that was changed, and Object Lock itself is never disabled.
-- If no site has changed a setting since the bucket was created, it is not
-  repaired, even if the sites differ. For example, a bucket that has no
-  versioning because the server stopped while creating it no longer gets it from
-  the other sites. The site replication status still contains the mismatch.
-  Enable versioning on that site to resolve it.
+- If no site has changed a setting since the bucket was created, existing
+  settings are not replaced, even if the sites differ. A site that has no
+  versioning or Object Lock settings at all, for example because the server
+  stopped while creating the bucket, adds them from another site. It does not add
+  Object Lock if versioning is suspended or excludes prefixes there, and logs
+  this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
+  because it may have been removed.
+- Adding a site now also sends the Object Lock settings of existing buckets
+  immediately, not only with the next repair.
 - If two sites changed a setting at exactly the same time, all sites choose the
   same one.
 - Upgrade all sites. An older release still uses the old rules for its own
