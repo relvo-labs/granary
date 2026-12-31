@@ -258,6 +258,52 @@ func (f *expireAllFixture) setPoolDisks(t *testing.T, pool int, replace func(i i
 	}
 }
 
+// setParity sets the parity for uploads to erasure sets with that many drives.
+func (f *expireAllFixture) setParity(t *testing.T, drives, parity int) {
+	t.Helper()
+	sc, err := storageclass.LookupConfig(nil, drives)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.Standard.Parity = parity
+	globalStorageClass.Update(sc)
+}
+
+// removeFrom deletes the object from some drives in the first set of a pool, as
+// a deletion does that doesn't reach the others.
+func (f *expireAllFixture) removeFrom(t *testing.T, pool int, drives ...int) {
+	t.Helper()
+	disks := f.z.serverPools[pool].sets[0].getDisks()
+	for _, i := range drives {
+		if err := deleteAllVersionsOnDisk(t.Context(), disks[i], delAllBucket, delAllObject); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// holdHeals keeps queued heals from being processed for about a second. Every
+// object layer has a goroutine that takes one and waits that long, so keep them
+// busy.
+func holdHeals() {
+	for len(globalMRFState.opCh) < 5000 {
+		globalMRFState.addPartialOp(PartialOperation{Bucket: "no-such-bucket", Object: "object", Queued: time.Now()})
+	}
+}
+
+// queuedHeals returns the objects and versions queued since holdHeals.
+func queuedHeals() (heals []string) {
+	for {
+		select {
+		case op := <-globalMRFState.opCh:
+			if op.Bucket == delAllBucket {
+				heals = append(heals, op.Object+" "+op.VersionID)
+			}
+		default:
+			return heals
+		}
+	}
+}
+
 // TestExpireAllVersionsRechecksRules changes the object or the rules after the
 // expiration was queued. Every version has to be kept.
 func TestExpireAllVersionsRechecksRules(t *testing.T) {
@@ -612,33 +658,14 @@ func TestExpireAllVersionsRemains(t *testing.T) {
 			clean := f.tree(t)
 			remains := f.put(t, 0, delAllObject, expireAllAge)
 			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
-			for _, disk := range f.set().getDisks()[1:] {
-				if err := deleteAllVersionsOnDisk(t.Context(), disk, delAllBucket, delAllObject); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// Every object layer has a goroutine that takes queued heals and
-			// waits a second for each. Keep them busy to see what is queued.
-			for len(globalMRFState.opCh) < 5000 {
-				globalMRFState.addPartialOp(PartialOperation{Bucket: "no-such-bucket", Object: "object", Queued: time.Now()})
-			}
+			f.removeFrom(t, 0, 1, 2, 3)
+			holdHeals()
 			if failed := f.requireKept(t, delAllObject, versions...); len(failed) != 1 {
 				t.Errorf("expected one error, got %v", failed)
 			}
 
-			var heals []string
-			for done := false; !done; {
-				select {
-				case op := <-globalMRFState.opCh:
-					if op.Bucket == delAllBucket {
-						heals = append(heals, op.Object+" "+op.VersionID)
-					}
-				default:
-					done = true
-				}
-			}
-			if want := []string{delAllObject + " " + remains.VersionID}; !slices.Equal(heals, want) {
-				t.Errorf("expected queued heals %v, got %v", want, heals)
+			if want := []string{delAllObject + " " + remains.VersionID}; !slices.Equal(queuedHeals(), want) {
+				t.Errorf("expected queued heals %v", want)
 			}
 			f.obj.HealObject(t.Context(), delAllBucket, delAllObject, remains.VersionID, newBgHealSequence().settings)
 			requireSameTree(t, clean, f.tree(t))
@@ -655,12 +682,7 @@ func TestExpireAllVersionsOwnQuorum(t *testing.T) {
 	f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), drives)
 	put := func(parity int, opts ObjectOptions) ObjectInfo {
 		t.Helper()
-		sc, err := storageclass.LookupConfig(nil, drives)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sc.Standard.Parity = parity
-		globalStorageClass.Update(sc)
+		f.setParity(t, drives, parity)
 		return delAllPut(t, f.obj, delAllObject, delAllLarge, opts)
 	}
 	opts := f.opts(expireAllAge + time.Hour)
@@ -793,6 +815,207 @@ func TestExpireAllVersionsRulesChangeWhileReading(t *testing.T) {
 					t.Errorf("unexpected errors %v", failed)
 				}
 			})
+		}
+	}
+}
+
+// TestExpireAllVersionsHalfMissing has a pool that failed to delete a newer
+// version. It has it on two drives, which are offline, and no longer on the
+// others. That isn't enough to tell that the pool doesn't have the object.
+func TestExpireAllVersionsHalfMissing(t *testing.T) {
+	for _, old := range []int{0, 1} {
+		t.Run(fmt.Sprintf("old version in pool %d", old), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), 4, 4)
+			versions := []ObjectInfo{f.put(t, old, delAllObject, expireAllAge)}
+			f.scan(t, old, delAllObject, lifecycle.DeleteAllVersionsAction)
+			versions = append(versions, f.put(t, 1-old, delAllObject, 0))
+			f.removeFrom(t, 1-old, 0, 1)
+			restore := f.setPoolDisks(t, 1-old, func(i int, disk StorageAPI) StorageAPI {
+				if i >= 2 {
+					return nil
+				}
+				return disk
+			})
+			before := f.tree(t)
+			holdHeals()
+			f.run()
+			if heals := queuedHeals(); len(heals) != 0 {
+				t.Errorf("unexpected queued heals %v", heals)
+			}
+			restore()
+			requireSameTree(t, before, f.tree(t))
+			f.requireContent(t, delAllObject, versions...)
+			if failed := f.requireNotified(t); len(failed) != 1 {
+				t.Errorf("expected one error, got %v", failed)
+			}
+		})
+	}
+}
+
+// TestExpireAllVersionsEmptyObject verifies that an object without data needs as
+// many copies as its erasure coding demands, like any other. Reads need only
+// half of the drives for it.
+func TestExpireAllVersionsEmptyObject(t *testing.T) {
+	for _, remains := range []bool{true, false} {
+		t.Run(fmt.Sprintf("only on some drives %v", remains), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4, 4)
+			f.setParity(t, 4, 1)
+			opts := f.opts(expireAllAge + time.Hour)
+			opts.UserDefined = nil // not due
+			other := delAllPut(t, f.z.serverPools[1], delAllObject, delAllLarge, opts)
+			delAllPut(t, f.z.serverPools[0], delAllObject, 0, f.opts(expireAllAge))
+			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+			if remains {
+				f.removeFrom(t, 0, 2, 3)
+				if failed := f.requireKept(t, delAllObject, other); len(failed) != 1 {
+					t.Errorf("expected one error, got %v", failed)
+				}
+				return
+			}
+			f.run()
+			f.requireGone(t, delAllObject)
+			f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+		})
+	}
+}
+
+// TestExpireAllVersionsTagsDifferByPool has the same version in both pools, but
+// the tags were changed in one of them. It isn't known which are current.
+func TestExpireAllVersionsTagsDifferByPool(t *testing.T) {
+	for _, due := range []int{0, 1} {
+		for _, tags := range []string{"", "expire=no"} {
+			t.Run(fmt.Sprintf("due in pool %d, other tags %q", due, tags), func(t *testing.T) {
+				f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4, 4)
+				opts := f.opts(expireAllAge)
+				opts.VersionID = mustGetUUID()
+				version := delAllPut(t, f.z.serverPools[due], delAllObject, delAllLarge, opts)
+				f.scan(t, due, delAllObject, lifecycle.DeleteAllVersionsAction)
+				opts.UserDefined = map[string]string{xhttp.AmzObjectTagging: tags}
+				delAllPut(t, f.z.serverPools[1-due], delAllObject, delAllLarge, opts)
+				if failed := f.requireKept(t, delAllObject, version); len(failed) != 0 {
+					t.Errorf("unexpected errors %v", failed)
+				}
+			})
+		}
+	}
+}
+
+// TestExpireAllVersionsHealsOnlyRemains verifies that no heal is requested for
+// a state that healing doesn't change, or that will change by itself.
+func TestExpireAllVersionsHealsOnlyRemains(t *testing.T) {
+	// restoreHalf runs change and undoes it on two of the four drives.
+	restoreHalf := func(t *testing.T, f *expireAllFixture, change func()) {
+		t.Helper()
+		saved := make(map[string][]byte)
+		for _, dir := range f.dirs[:2] {
+			path := filepath.Join(dir, delAllBucket, delAllObject, xlStorageFormatFile)
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved[path] = b
+		}
+		change()
+		for path, b := range saved {
+			if err := os.WriteFile(path, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, change := range map[string]func(t *testing.T, f *expireAllFixture, version ObjectInfo) (restore func()){
+		"tags differ": func(t *testing.T, f *expireAllFixture, version ObjectInfo) func() {
+			restoreHalf(t, f, func() {
+				if _, err := f.obj.PutObjectTags(t.Context(), delAllBucket, delAllObject, "", ObjectOptions{VersionID: version.VersionID, Versioned: true}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			return func() {}
+		},
+		"versions differ": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+			restoreHalf(t, f, func() { f.put(t, 0, delAllObject, expireAllAge-time.Hour) })
+			return func() {}
+		},
+		"drives offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i < 2 {
+					return nil
+				}
+				return disk
+			})
+		},
+		"drives fail": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i < 2 {
+					return expireAllFailingDisk{disk, errFaultyDisk}
+				}
+				return disk
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4)
+			version := f.put(t, 0, delAllObject, expireAllAge)
+			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+			restore := change(t, f, version)
+			before := f.tree(t)
+			holdHeals()
+			f.run()
+			if heals := queuedHeals(); len(heals) != 0 {
+				t.Errorf("unexpected queued heals %v", heals)
+			}
+			restore()
+			requireSameTree(t, before, f.tree(t))
+			f.requireContent(t, delAllObject, version)
+			if failed := f.requireNotified(t); len(failed) != 1 {
+				t.Errorf("expected one error, got %v", failed)
+			}
+		})
+	}
+}
+
+// TestExpireAllVersionsSetSizes verifies that objects expire in erasure sets of
+// all kinds of sizes, with every parity, also if a drive is offline that isn't
+// needed for that.
+func TestExpireAllVersionsSetSizes(t *testing.T) {
+	config := expireAllConfig("", expireAllRule+expireMarkerRule)
+	for _, drives := range []int{1, 2, 3, 4, 5, 6} {
+		for parity := range drives/2 + 1 {
+			for _, offline := range []int{0, 1} {
+				if quorum := max(drives-parity, drives/2+1); drives-offline < quorum {
+					continue
+				}
+				t.Run(fmt.Sprintf("%d drives, EC:%d, %d offline", drives, parity, offline), func(t *testing.T) {
+					f := newExpireAllFixture(t, versioning.Enabled, config, drives)
+					f.setParity(t, drives, parity)
+					for _, kind := range []string{"data", "empty", "delete marker"} {
+						action, want := lifecycle.DeleteAllVersionsAction, event.ObjectRemovedDeleteAllVersions
+						switch kind {
+						case "data":
+							f.put(t, 0, delAllObject, expireAllAge)
+						case "empty":
+							delAllPut(t, f.obj, delAllObject, 0, f.opts(expireAllAge))
+						default:
+							f.put(t, 0, delAllObject, expireAllAge+time.Hour)
+							f.mark(t, 0, delAllObject, expireAllAge)
+							action, want = lifecycle.DelMarkerDeleteAllVersionsAction, event.ILMDelMarkerExpirationDelete
+						}
+						f.scan(t, 0, delAllObject, action)
+						restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+							if i < offline {
+								return nil
+							}
+							return disk
+						})
+						f.run()
+						restore()
+						if failed := f.requireNotified(t, want); len(failed) != 0 {
+							t.Errorf("%s: unexpected errors %v", kind, failed)
+						}
+						f.removeFrom(t, 0, 0) // what was offline
+						f.requireGone(t, delAllObject)
+					}
+				})
+			}
 		}
 	}
 }

@@ -1744,7 +1744,9 @@ func TestDeleteAllVersionsListingCanceled(t *testing.T) {
 }
 
 // TestDeleteAllVersionsUnrelatedDegradedPool verifies that a pool that doesn't
-// have the object, and lacks write quorum, doesn't make its expiration fail.
+// have the object, and lacks write quorum, doesn't make its batch expiration fail.
+// Lifecycle expiration keeps the object, two of four drives can't tell whether
+// the pool has a newer version.
 func TestDeleteAllVersionsUnrelatedDegradedPool(t *testing.T) {
 	setup := func(t *testing.T) *delAllFixture {
 		f := newDelAllFixture(t, 4, 4)
@@ -1778,10 +1780,12 @@ func TestDeleteAllVersionsUnrelatedDegradedPool(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !applyExpiryOnNonTransitionedObjects(t.Context(), f.obj, oi, lifecycle.Event{Action: lifecycle.DeleteAllVersionsAction}, lcEventSrc_Scanner) {
-			t.Error("expected the object to expire")
+		if applyExpiryOnNonTransitionedObjects(t.Context(), f.obj, oi, lifecycle.Event{Action: lifecycle.DeleteAllVersionsAction}, lcEventSrc_Scanner) {
+			t.Error("expected the object to be kept")
 		}
-		gone(t, f)
+		if _, err = f.z.serverPools[0].GetObjectInfo(t.Context(), delAllBucket, delAllObject, ObjectOptions{}); err != nil {
+			t.Error(err)
+		}
 	})
 }
 
