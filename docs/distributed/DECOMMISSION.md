@@ -2,11 +2,42 @@
 
 Decommissiong is a mechanism in MinIO to drain older pools (usually with old hardware) and migrate the content from such pools to a newer pools (usually better hardware). Decommissioning spreads the data across all pools - for example, if you decommission `pool1`, all the data from `pool1` spreads across `pool2` and `pool3`.
 
+> [!WARNING]
+> **Granary: don't decommission a pool in production yet.** Decommissioning can permanently lose data that should be kept, and still report the pool as complete. See [Known data loss risks](#known-data-loss-risks) first.
+
 ## Features
 
 - A pool in decommission still allows READ access to all its contents, newer WRITEs will automatically be scheduled to only pools not in decommission status.
 - All versioned buckets maintain the same order for "versions" for each object after being decommissioned to the other pools.
 - A pool interrupted during the decommission process, such as for a cluster restart, resumes from where it left off.
+
+## Known data loss risks
+
+This section applies to Granary, an unofficial fork derived from MinIO. The behavior comes from the code Granary is based on; it isn't new in Granary. A fix is in progress in [issue #204](https://github.com/relvo-labs/granary/issues/204).
+
+The content of the pool is removed as it is moved. After a loss, the drives of the old pool are not a backup.
+
+| What can be lost | When | Issue |
+|---|---|---|
+| Versions that a lifecycle rule considers expired but that should be kept, including versions protected by Object Lock. For example, expiring the current version in a versioned bucket should only add a delete marker, but the version isn't copied and is removed with the pool. | The bucket has lifecycle expiration rules | [#204](https://github.com/relvo-labs/granary/issues/204) |
+| An object uploaded while the pool is being decommissioned. The older content can be moved over it. | The bucket is unversioned, or its versioning is suspended | [#230](https://github.com/relvo-labs/granary/issues/230) |
+| Objects below the name of another object, such as `a/b` next to `a`, that have not been moved yet when `a` is removed from the pool | Both names exist in the same erasure set | [#209](https://github.com/relvo-labs/granary/issues/209) |
+| The versions of an object that have not been moved yet, if the scanner sees an older delete marker as the latest version and expires the whole object | The bucket has rules that expire delete markers or all versions, and no Object Lock | [#227](https://github.com/relvo-labs/granary/issues/227) |
+| Objects with unreadable metadata. The final check skips them, so the pool can be reported as complete. | Drives are damaged or missing | [#222](https://github.com/relvo-labs/granary/issues/222) |
+
+#204, #209 and #230 were reproduced in local tests. #222 and #227 were found by reading the code.
+
+`mc admin rebalance` moves objects in a similar way. #209 applies to it as well, and so does #230 according to the code.
+
+If you can't wait for the fix:
+
+1. Make an independent copy of the data on another deployment, and check that it can be read. Include all versions you need.
+2. Heal the pool first, and don't start while drives are offline or damaged.
+3. Remove or disable the lifecycle expiration rules of all buckets. Only enable them again after the pool is complete.
+4. Stop all writes, at least to buckets without versioning or with suspended versioning.
+5. Record a recursive listing with all versions before you start, for example with `mc ls --recursive --versions`, and compare it when the pool is complete. Keep the independent copy until then.
+
+These steps lower the risk. They don't prevent the loss of objects below the name of another object; only the independent copy helps with that.
 
 ## How to decommission a pool
 
