@@ -300,6 +300,9 @@ func storageClassPostRequest(t *testing.T, bucket, prefix string, cred auth.Cred
 		if strings.EqualFold(field.name, xhttp.AmzStorageClass) {
 			document["conditions"] = append(document["conditions"].([]any), []string{"starts-with", "$x-amz-storage-class", ""})
 		}
+		if field.name == "x-minio-fanout-list" {
+			document["conditions"] = append(document["conditions"].([]any), []string{"starts-with", "$x-minio-fanout-list", ""})
+		}
 	}
 	raw, err := json.Marshal(document)
 	if err != nil {

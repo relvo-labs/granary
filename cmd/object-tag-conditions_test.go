@@ -609,6 +609,9 @@ func TestAPIRepairPostTagConditions(t *testing.T) {
 					}
 					input := "<Tagging><TagSet><Tag><Key>test</Key><Value>new</Value></Tag></TagSet></Tagging>"
 					postPolicy["conditions"] = append(postPolicy["conditions"].([]any), map[string]string{"tagging": input})
+					if fanout {
+						postPolicy["conditions"] = append(postPolicy["conditions"].([]any), []string{"starts-with", "$x-minio-fanout-list", ""})
+					}
 					document, err := json.Marshal(postPolicy)
 					if err != nil {
 						t.Fatal(err)
