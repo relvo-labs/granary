@@ -627,13 +627,21 @@ whose tags or rules had been changed.
 - An object that is no longer due is kept, without an event or audit log entry.
 - A change of the rules in the short time between this evaluation and the
   deletion may still come too late. Uploads can't get in between.
-- Nothing is deleted if a pool can't be read reliably, for example because half
-  of the drives of the erasure set are offline. The error is logged, and a later
-  scan tries again. Earlier releases deleted what they could reach.
+- Nothing is deleted unless more than half of the drives of the object's erasure
+  set agree on its latest version and tags, or that there is no such object. This
+  goes for every pool. If exactly half of the drives are offline the object is
+  kept, even if only in a pool that doesn't have it. The latest version also needs
+  as many copies as it has data blocks. The error is logged, and a later scan
+  tries again. Earlier releases deleted what they could reach.
 - An upload or a deletion that has reached only some drives can leave copies that
-  are too few to be read. The object is then kept in all pools until healing has
-  removed them, so it can remain longer than the rules say. Healing is requested
-  each time, for the latest of these versions only.
+  are too few for that. The object is then kept in all pools, so it can remain
+  longer than the rules say. Healing is requested if all drives have answered, and
+  the only difference is that some don't have the object. Otherwise, for example
+  if a drive was offline while the latest version was deleted, the object is kept
+  until something else heals that version, or a newer one is written.
+- If several pools have the same latest version, which a move to another pool can
+  leave behind, the rules must apply to it in all of them. Changing its tags only
+  updates one pool, so the object can be kept because of its old tags in another.
 - A deletion is only complete if more than half of the drives of the erasure set
   have confirmed it. Offline drives don't count. Otherwise it is logged as an
   error, and no longer sends an event or writes an audit log entry as if the

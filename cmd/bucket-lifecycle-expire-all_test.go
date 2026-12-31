@@ -755,6 +755,18 @@ func TestExpireAllVersionsOfflineDriveIsNotDeleted(t *testing.T) {
 			}
 			f.requireContent(t, delAllObject, version)
 
+			// Two copies aren't enough to try again, so it asks for a heal.
+			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+			holdHeals()
+			if failed := f.requireKept(t, delAllObject, version); len(failed) != 1 {
+				t.Errorf("expected one error, got %v", failed)
+			}
+			if want := []string{delAllObject + " " + version.VersionID}; !slices.Equal(queuedHeals(), want) {
+				t.Errorf("expected queued heals %v", want)
+			}
+			if _, err := f.obj.HealObject(t.Context(), delAllBucket, delAllObject, version.VersionID, newBgHealSequence().settings); err != nil {
+				t.Error(err)
+			}
 			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
 			f.run()
 			f.requireGone(t, delAllObject)
@@ -879,6 +891,27 @@ func TestExpireAllVersionsEmptyObject(t *testing.T) {
 	}
 }
 
+// TestExpireAllVersionsNeedsDataBlocks verifies that more than half of the drives
+// aren't enough if the object can't be read from them. Healing removes it.
+func TestExpireAllVersionsNeedsDataBlocks(t *testing.T) {
+	const drives = 6
+	f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), drives)
+	f.setParity(t, drives, 1)
+	version := f.put(t, 0, delAllObject, expireAllAge)
+	f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+	f.removeFrom(t, 0, 4, 5)
+	before := f.tree(t)
+	holdHeals()
+	f.run()
+	if want := []string{delAllObject + " " + version.VersionID}; !slices.Equal(queuedHeals(), want) {
+		t.Errorf("expected queued heals %v", want)
+	}
+	requireSameTree(t, before, f.tree(t))
+	if failed := f.requireNotified(t); len(failed) != 1 {
+		t.Errorf("expected one error, got %v", failed)
+	}
+}
+
 // TestExpireAllVersionsTagsDifferByPool has the same version in both pools, but
 // the tags were changed in one of them. It isn't known which are current.
 func TestExpireAllVersionsTagsDifferByPool(t *testing.T) {
@@ -938,6 +971,15 @@ func TestExpireAllVersionsHealsOnlyRemains(t *testing.T) {
 		"drives offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
 			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
 				if i < 2 {
+					return nil
+				}
+				return disk
+			})
+		},
+		"copy missing and drive offline": func(t *testing.T, f *expireAllFixture, _ ObjectInfo) func() {
+			f.removeFrom(t, 0, 3)
+			return f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i == 0 {
 					return nil
 				}
 				return disk

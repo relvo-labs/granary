@@ -71,8 +71,6 @@ func (z *erasureServerPools) expireAllVersions(ctx context.Context, bucket, obje
 	slices.Reverse(found)
 	slices.SortStableFunc(found, func(a, b poolVersion) int { return a.oi.ModTime.Compare(b.oi.ModTime) })
 	latest := found[len(found)-1].oi
-	// Rules treat a delete marker differently if it is the only version.
-	latest.NumVersions = numVersions
 
 	// Reading the pools can take a while, so get the rules only now.
 	lc, err := globalLifecycleSys.Get(bucket)
@@ -86,9 +84,21 @@ func (z *erasureServerPools) expireAllVersions(ctx context.Context, bucket, obje
 	if err != nil {
 		return err
 	}
-	// The replication config only matters for the expiration of single versions.
-	if !evalActionFromLifecycle(ctx, *lc, lr, nil, latest).Action.DeleteAll() {
-		return notFound
+	for _, v := range found {
+		if !v.oi.ModTime.Equal(latest.ModTime) {
+			continue
+		}
+		// If pools have the same version its tags can differ, as they are only
+		// updated in one of them. It isn't known which are current, so all of
+		// them have to be due.
+		//
+		// Rules treat a delete marker differently if it is the only version, so
+		// count those in all pools. The replication config only matters for the
+		// expiration of single versions.
+		v.oi.NumVersions = numVersions
+		if !evalActionFromLifecycle(ctx, *lc, lr, nil, v.oi).Action.DeleteAll() {
+			return notFound
+		}
 	}
 
 	// Delete the latest version last. If a pool fails, no older version takes
@@ -107,70 +117,68 @@ func (z *erasureServerPools) expireAllVersions(ctx context.Context, bucket, obje
 // it has none, for deciding whether to delete all of them. The object must be
 // locked by the caller.
 //
-// Unlike getObjectFileInfo it never picks an older version than the latest one
-// on any drive: a read quorum of an even number of drives can have missed an
-// upload. The same goes for tags, which are updated in place. It also never
-// removes dangling versions, and doesn't take them for a missing object.
+// Either takes more than half of the drives, which have to agree. The version is
+// the latest one on any drive, and needs as many copies as it has data blocks.
+// Anything else is an error. That is stricter than getObjectFileInfo, which can
+// return an older version, or take dangling versions for a missing object.
 func (er erasureObjects) readLatestVersion(ctx context.Context, bucket, object string) (FileInfo, error) {
 	disks := er.getDisks()
+	quorum := len(disks)/2 + 1
 	rawArr, errs := readAllRawFileInfo(ctx, disks, bucket, object, false)
-	metaArr := make([]FileInfo, len(disks))
-	var latest FileInfo
+
+	// Tags are updated in place, so a drive can have missed that.
+	type copyState struct {
+		versionID, tags string
+		modTime         int64
+	}
+	copies := make(map[copyState][]FileInfo)
+	var latest time.Time
 	for i := range disks {
 		if errs[i] != nil {
 			continue
 		}
-		var xl xlMetaV2
+		var (
+			xl xlMetaV2
+			fi FileInfo
+		)
 		if errs[i] = xl.LoadOrConvert(rawArr[i].Buf); errs[i] == nil {
 			// This is errFileNotFound if there are only free versions.
-			metaArr[i], errs[i] = xl.ToFileInfo(bucket, object, "", false, true)
+			fi, errs[i] = xl.ToFileInfo(bucket, object, "", false, true)
 		}
-		if errs[i] == nil && metaArr[i].ModTime.After(latest.ModTime) {
-			latest = metaArr[i]
-		}
-	}
-
-	copies, missing := countErrs(errs, nil), countErrs(errs, errFileNotFound)
-	if copies == 0 && 2*missing >= len(disks) {
-		// Every write quorum is more than half of the drives.
-		return FileInfo{}, errFileNotFound
-	}
-
-	// Only count copies of the latest version, it may have another quorum than
-	// the ones before. Tags that were set or removed last are on a majority of
-	// the drives. If copies differ, only use those with such tags.
-	type copyState struct{ versionID, tags string }
-	stateOf := func(fi FileInfo) copyState {
-		return copyState{fi.VersionID, fi.Metadata[xhttp.AmzObjectTagging]}
-	}
-	states := make(map[copyState]int)
-	for i, fi := range metaArr {
-		if errs[i] == nil && fi.ModTime.Equal(latest.ModTime) {
-			states[stateOf(fi)]++
-		}
-	}
-	for i, fi := range metaArr {
-		if errs[i] != nil {
-			continue
-		}
-		if !fi.ModTime.Equal(latest.ModTime) || len(states) > 1 && states[stateOf(fi)] <= len(disks)/2 {
-			metaArr[i], errs[i] = FileInfo{}, errFileVersionNotFound
-		}
-	}
-
-	if copies+missing > len(disks)/2 { // otherwise it can't be deleted either
-		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
-		if err == nil {
-			var fi FileInfo
-			if fi, err = pickValidFileInfo(ctx, metaArr, latest.ModTime, "", readQuorum); err == nil {
-				return fi, nil
+		if errs[i] == nil {
+			state := copyState{fi.VersionID, fi.Metadata[xhttp.AmzObjectTagging], fi.ModTime.UnixNano()}
+			copies[state] = append(copies[state], fi)
+			if fi.ModTime.After(latest) {
+				latest = fi.ModTime
 			}
 		}
 	}
 
-	// These may be the remains of a deletion that has reached only some drives.
-	// The scanner doesn't heal an object that it expires, so ask for it here.
-	er.addPartial(bucket, object, latest.VersionID)
+	missing := countErrs(errs, errFileNotFound)
+	if len(copies) == 0 && missing >= quorum {
+		return FileInfo{}, errFileNotFound
+	}
+	for _, fis := range copies {
+		if len(fis) < quorum || !fis[0].ModTime.Equal(latest) {
+			continue
+		}
+		if !fis[0].Deleted {
+			quorum = max(quorum, fis[0].Erasure.DataBlocks)
+		}
+		if fi, err := pickValidFileInfo(ctx, fis, latest, "", quorum); err == nil {
+			return fi, nil
+		}
+		break
+	}
+
+	// If the only difference is that some drives don't have the object, these are
+	// the remains of a deletion that didn't reach all of them. The scanner doesn't
+	// heal an object that it expires, so ask for it here.
+	for state, fis := range copies {
+		if missing > 0 && len(fis)+missing == len(disks) {
+			er.addPartial(bucket, object, state.versionID)
+		}
+	}
 	return FileInfo{}, errErasureReadQuorum
 }
 
