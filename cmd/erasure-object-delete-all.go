@@ -132,7 +132,7 @@ func (er erasureObjects) readLatestVersion(ctx context.Context, bucket, object s
 		modTime         int64
 	}
 	copies := make(map[copyState][]FileInfo)
-	var latest time.Time
+	var latest FileInfo
 	for i := range disks {
 		if errs[i] != nil {
 			continue
@@ -148,8 +148,8 @@ func (er erasureObjects) readLatestVersion(ctx context.Context, bucket, object s
 		if errs[i] == nil {
 			state := copyState{fi.VersionID, fi.Metadata[xhttp.AmzObjectTagging], fi.ModTime.UnixNano()}
 			copies[state] = append(copies[state], fi)
-			if fi.ModTime.After(latest) {
-				latest = fi.ModTime
+			if fi.ModTime.After(latest.ModTime) {
+				latest = fi
 			}
 		}
 	}
@@ -159,25 +159,31 @@ func (er erasureObjects) readLatestVersion(ctx context.Context, bucket, object s
 		return FileInfo{}, errFileNotFound
 	}
 	for _, fis := range copies {
-		if len(fis) < quorum || !fis[0].ModTime.Equal(latest) {
+		if len(fis) < quorum || !fis[0].ModTime.Equal(latest.ModTime) {
 			continue
 		}
 		if !fis[0].Deleted {
 			quorum = max(quorum, fis[0].Erasure.DataBlocks)
 		}
-		if fi, err := pickValidFileInfo(ctx, fis, latest, "", quorum); err == nil {
+		if fi, err := pickValidFileInfo(ctx, fis, latest.ModTime, "", quorum); err == nil {
 			return fi, nil
 		}
 		break
 	}
 
-	// If the only difference is that some drives don't have the object, these are
-	// the remains of a deletion that didn't reach all of them. The scanner doesn't
-	// heal an object that it expires, so ask for it here.
+	// Some drives don't have the latest version. They missed the upload, or the
+	// others missed that it was deleted. Healing restores or removes it, but the
+	// scanner doesn't heal an object that it expires, so ask for it here. That
+	// needs an answer from all drives, and doesn't help if only tags differ.
+	answered, differs := missing, missing > 0
 	for state, fis := range copies {
-		if missing > 0 && len(fis)+missing == len(disks) {
-			er.addPartial(bucket, object, state.versionID)
+		answered += len(fis)
+		if state.versionID != latest.VersionID || state.modTime != latest.ModTime.UnixNano() {
+			differs = true
 		}
+	}
+	if differs && answered == len(disks) {
+		er.addPartial(bucket, object, latest.VersionID)
 	}
 	return FileInfo{}, errErasureReadQuorum
 }

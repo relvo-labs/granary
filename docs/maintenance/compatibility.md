@@ -635,13 +635,15 @@ whose tags or rules had been changed.
   tries again. Earlier releases deleted what they could reach.
 - An upload or a deletion that has reached only some drives can leave copies that
   are too few for that. The object is then kept in all pools, so it can remain
-  longer than the rules say. Healing is requested if all drives have answered, and
-  the only difference is that some don't have the object. Otherwise, for example
-  if a drive was offline while the latest version was deleted, the object is kept
-  until something else heals that version, or a newer one is written.
+  longer than the rules say. This also happens if a drive was offline while the
+  latest version was deleted, as it still has that version when it returns.
+  Healing of the latest version is requested if all drives have answered and some
+  don't have it, and a later scan tries again. Healing can't help if only the tags
+  differ.
 - If several pools have the same latest version, which a move to another pool can
   leave behind, the rules must apply to it in all of them. Changing its tags only
-  updates one pool, so the object can be kept because of its old tags in another.
+  updates one pool, so the object can be kept because of its old tags in another,
+  see [issue #227](https://github.com/relvo-labs/granary/issues/227).
 - A deletion is only complete if more than half of the drives of the erasure set
   have confirmed it. Offline drives don't count. Otherwise it is logged as an
   error, and no longer sends an event or writes an audit log entry as if the
