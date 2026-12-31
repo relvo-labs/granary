@@ -13,7 +13,7 @@ Decommissiong is a mechanism in MinIO to drain older pools (usually with old har
 
 ## Known data loss risks
 
-This section applies to Granary, an unofficial fork derived from MinIO. The behavior comes from the code Granary is based on; it isn't new in Granary. A fix is in progress in [issue #204](https://github.com/relvo-labs/granary/issues/204).
+This section applies to Granary, an unofficial fork derived from MinIO. The behavior comes from the code Granary is based on; it isn't new in Granary. There is no fix yet; progress is tracked in the issues below.
 
 The content of the pool is removed as it is moved. After a loss, the drives of the old pool are not a backup.
 
