@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -632,6 +633,11 @@ func (l *folderMarkerRaceLayer) CopyObject(ctx context.Context, srcBucket, srcOb
 	return l.ObjectLayer.CopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
 }
 
+func (l *folderMarkerRaceLayer) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []CompletePart, opts ObjectOptions) (ObjectInfo, error) {
+	l.race()
+	return l.ObjectLayer.CompleteMultipartUpload(ctx, bucket, object, uploadID, parts, opts)
+}
+
 // A marker that becomes protected, or unreadable, after the check of the
 // request is found under the lock of the write.
 func TestAPIFolderMarkerLockRace(t *testing.T) {
@@ -764,6 +770,41 @@ func TestAPIFolderMarkerLockEncrypted(t *testing.T) {
 	}})
 }
 
+// The writer may not be allowed to read the marker, so the response does not
+// name the KMS key of its content.
+func TestAPIFolderMarkerLockKMSKey(t *testing.T) {
+	previousKMS := GlobalKMS
+	GlobalKMS = kms.NewStub("folder-marker-key")
+	defer func() { GlobalKMS = previousKMS }()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		replicaRepairBucket(t, bucket)
+		owner := newSSEReplTestUser(t, bucket, folderMarkerActions...)
+		putOnly := newSSEReplTestUser(t, bucket, "s3:PutObject")
+		for _, stored := range []string{"", "original"} {
+			t.Run(fmt.Sprintf("%s/%d", instance, len(stored)), func(t *testing.T) {
+				object := fmt.Sprintf("kms-%d/", len(stored))
+				first := folderMarkerWriteRequest(t, router, "put", bucket, object, stored, http.Header{
+					xhttp.AmzServerSideEncryption: {"aws:kms"}, xhttp.AmzServerSideEncryptionKmsID: {"folder-marker-key"}, xhttp.AmzObjectLockLegalHold: {"ON"},
+				}, owner)
+				replicaLockOK(t, first)
+				if first.Header().Get(xhttp.AmzServerSideEncryptionKmsID) == "" {
+					t.Fatal("the marker is not encrypted with a KMS key")
+				}
+				rec := folderMarkerWriteRequest(t, router, "put", bucket, object, "", nil, putOnly)
+				replicaLockOK(t, rec)
+				if got := rec.Header().Get(xhttp.AmzServerSideEncryption); got != "aws:kms" {
+					t.Errorf("encryption %q, want that of the stored marker", got)
+				}
+				for key, values := range rec.Header() {
+					if strings.Contains(strings.ToLower(key), "kms") || strings.Contains(strings.Join(values, ","), "folder-marker-key") {
+						t.Errorf("response has %s: %v", key, values)
+					}
+				}
+			})
+		}
+	}})
+}
+
 // The marker can be in another pool than the one selected for the write.
 func TestAPIFolderMarkerLockPools(t *testing.T) {
 	resetTestGlobals()
@@ -887,5 +928,121 @@ func TestBatchReplicateFolderMarkerLock(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Batch replication copies objects that were uploaded in parts in the same way.
+// The object layer accepts such uploads for the name of a marker on the drives.
+func TestBatchReplicateFolderMarkerLockMultipart(t *testing.T) {
+	ts := StartTestServer(t, ErasureSDStr)
+	defer ts.Stop()
+	core, err := minio.NewCore(ts.Server.Listener.Addr().String(), &minio.Options{Creds: credentials.NewStaticV4(ts.AccessKey, ts.SecretKey, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, target, unlocked := getRandomBucketName(), getRandomBucketName(), getRandomBucketName()
+	for _, bucket := range []string{source, target, unlocked} {
+		if err := ts.Obj.MakeBucket(t.Context(), bucket, MakeBucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replicaRepairBucket(t, target)
+	// upload stores name in the source and returns it as listed there. A remote
+	// server that is not based on MinIO can list any name.
+	upload := func(t *testing.T, name, content string) ObjectInfo {
+		t.Helper()
+		stored := encodeDirObject(name)
+		res, err := ts.Obj.NewMultipartUpload(t.Context(), source, stored, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := ts.Obj.PutObjectPart(t.Context(), source, stored, res.UploadID, 1, mustGetPutObjReader(t, strings.NewReader(content), int64(len(content)), "", ""), ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oi, err := ts.Obj.CompleteMultipartUpload(t.Context(), source, stored, res.UploadID, []CompletePart{{PartNumber: 1, ETag: part.ETag}}, ObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(oi.ETag, "-1") {
+			t.Fatalf("ETag %q is not that of a multipart upload", oi.ETag)
+		}
+		oi.Name = name
+		return oi
+	}
+	locks := folderMarkerLocks()
+	locks["expired"] = map[string]string{lockModeKey: "COMPLIANCE", lockDateKey: replicaLockTime(-time.Hour)}
+	locks["unprotected"] = map[string]string{}
+	for _, resource := range []BatchJobReplicateResourceType{BatchJobReplicateResourceMinIO, BatchJobReplicateResourceS3} {
+		job := func(bucket string) *BatchJobReplicateV1 {
+			return &BatchJobReplicateV1{Source: BatchJobReplicateSource{Type: resource, Bucket: source}, Target: BatchJobReplicateTarget{Bucket: bucket}}
+		}
+		for lockName, lock := range locks {
+			for _, content := range []string{"", "replacement"} {
+				for _, stored := range []bool{true, false} {
+					t.Run(fmt.Sprintf("%s/%s/%d/stored-name=%t", resource, lockName, len(content), stored), func(t *testing.T) {
+						object := fmt.Sprintf("%s-%s-%d-%t/", resource, lockName, len(content), stored)
+						name := object
+						if stored {
+							name = encodeDirObject(object)
+						}
+						src := upload(t, name, content)
+						folderMarkerPut(t, ts.Obj, target, object, "original", lock)
+						before := folderMarkerGet(t, ts.Obj, target, object)
+						err := job(target).ReplicateFromSource(t.Context(), ts.Obj, core, src, false)
+						if folderMarkerLocks()[lockName] == nil && stored {
+							if after := folderMarkerGet(t, ts.Obj, target, object); err != nil || after.Content != content || after.Versions != 1 {
+								t.Errorf("unprotected marker was not replaced: %+v, %v", after, err)
+							}
+							return
+						}
+						if folderMarkerLocks()[lockName] == nil {
+							// Rejected by the object layer, as before.
+							if _, ok := err.(ObjectNameInvalid); !ok {
+								t.Errorf("unexpected result %v", err)
+							}
+						} else if _, ok := err.(ObjectLocked); !ok {
+							t.Errorf("result %v, want ObjectLocked", err)
+						}
+						folderMarkerUnchanged(t, ts.Obj, target, object, before)
+					})
+				}
+			}
+		}
+		t.Run(fmt.Sprintf("%s/race", resource), func(t *testing.T) {
+			object := fmt.Sprintf("%s-race/", resource)
+			src := upload(t, encodeDirObject(object), "replacement")
+			var before folderMarkerState
+			layer := &folderMarkerRaceLayer{ObjectLayer: ts.Obj, before: func() {
+				folderMarkerPut(t, ts.Obj, target, object, "original", folderMarkerLocks()["hold"])
+				before = folderMarkerGet(t, ts.Obj, target, object)
+			}}
+			if err := job(target).ReplicateFromSource(t.Context(), layer, core, src, false); !errors.As(err, &ObjectLocked{}) {
+				t.Errorf("result %v, want ObjectLocked", err)
+			}
+			folderMarkerUnchanged(t, ts.Obj, target, object, before)
+			mpReplicaAssertNoUpload(t, ts.Obj, target, encodeDirObject(object))
+		})
+		t.Run(fmt.Sprintf("%s/without-object-lock", resource), func(t *testing.T) {
+			object := fmt.Sprintf("%s-unlocked/", resource)
+			src := upload(t, encodeDirObject(object), "replacement")
+			folderMarkerPut(t, ts.Obj, unlocked, object, "original", nil)
+			if err := job(unlocked).ReplicateFromSource(t.Context(), ts.Obj, core, src, false); err != nil {
+				t.Fatal(err)
+			}
+			if after := folderMarkerGet(t, ts.Obj, unlocked, object); after.Content != "replacement" {
+				t.Errorf("marker was not replaced: %+v", after)
+			}
+		})
+		t.Run(fmt.Sprintf("%s/object", resource), func(t *testing.T) {
+			object := fmt.Sprintf("%s-object", resource)
+			src := upload(t, object, "replacement")
+			for _, bucket := range []string{target, unlocked} {
+				if err := job(bucket).ReplicateFromSource(t.Context(), ts.Obj, core, src, false); err != nil {
+					t.Fatal(err)
+				}
+				replicaRepairContent(t, ts.Obj, bucket, object, "", "replacement")
+			}
+		})
 	}
 }
