@@ -484,3 +484,58 @@ one is still not evaluated.
 With bucket federation, the server that receives a request forwards it to the
 cluster that owns the bucket before authorizing it, like other S3 requests. The
 owning cluster checks the new permission, so upgrade every federated cluster.
+
+## Batch expiration keeps versions protected by Object Lock
+
+Since [issue #206](https://github.com/relvo-labs/granary/issues/206), batch
+expiration skips object versions under `COMPLIANCE` or `GOVERNANCE` retention
+or legal hold, and continues with the others. Earlier releases permanently
+deleted them. The state at the time of deletion counts, including protection
+set after the job listed the version. Existing jobs need no changes, but in
+buckets with Object Lock enabled:
+
+- Scheduled jobs can leave protected versions behind, also more than
+  `retainVersions`. They are not retried once the job has ended; a job started
+  after the protection has ended expires them if the object still matches its
+  rules. Rules look at the latest version, so a job that only has rules of
+  `type: deleted` does not select them again once the delete marker is gone.
+  Use a rule of `type: object` for them.
+- A version with incomplete or invalid lock metadata on any drive is kept and
+  reported as failed. Setting a valid value while all drives are online
+  replaces it.
+- With `MINIO_NTP_SERVER` set, versions with a retention are kept and reported
+  as failed while the server does not answer.
+- An object version waiting for its deletion to be replicated is kept while it
+  is protected. Delete markers in that state are expired as before.
+- A version is kept as long as the copy on any drive that can be read shows
+  protection. After a legal hold or governance retention has been removed, the
+  version can therefore be kept longer if a drive missed that change, until its
+  copy is repaired. Healing does not yet replace a copy that differs only in its
+  lock settings ([issue #246](https://github.com/relvo-labs/granary/issues/246));
+  remove the protection again while all drives are online to update it.
+- When a delete marker or a newer unprotected version is expired, a remaining
+  protected version becomes the current version and is visible to `GET` and
+  listings again.
+- `retainVersions: 0` deletes the listed versions one by one instead of the
+  whole object at once. This is slower, and versions written after the listing
+  are kept. The latest version is deleted last, and kept if another version of
+  the object could not be deleted. It has its own `retry` attempts, which start
+  after the other versions are done.
+- Several prefixes of a job are processed in sorted order, and prefixes
+  covered by another one are ignored.
+
+Skipped versions count neither as deleted nor as failed, and a job that only
+skipped versions completes. Their number is `objectsProtected` in the JSON
+result sent to the job's `notify` endpoint (`0` for other job types), and in the
+server log when a job ends. The admin API type used by `mc batch status` has no
+field for it. See [batch jobs](../batch-jobs/README.md#buckets-with-object-lock).
+
+For any bucket, a job no longer deletes anything while it cannot read the
+bucket's Object Lock configuration; the affected versions are reported as
+failed. A job that could not delete a delete marker is now reported as failed
+instead of complete, even if everything else was deleted.
+
+Servers can read the progress of jobs saved by earlier releases and the other
+way around. An earlier release that resumes a job still deletes protected
+versions, so upgrade all servers before running expiration jobs on buckets with
+Object Lock, and cancel such jobs before a downgrade.

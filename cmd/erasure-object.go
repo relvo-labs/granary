@@ -1833,6 +1833,87 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	return dobjects, errs
 }
 
+// evalRetentionForDelete reads the version that deleting object would remove and
+// calls opts.EvalRetentionBypassFn for it. The object must be locked by the
+// caller. It returns whether there is anything to delete.
+//
+// It is called for the copy of every drive, because reading the version picks
+// one of them and that drive may have missed an update of the retention or
+// legal hold. One protected copy is enough, ObjectLocked is returned for it
+// before any other error.
+//
+// The version must not be deleted if there is an error, which includes a state
+// that cannot be determined reliably. An earlier deletion that reached only some
+// drives can leave fewer copies than a read quorum. These are enough if every
+// drive answered and all copies agree.
+//
+// Unlike getObjectInfo this never removes or heals dangling versions, and tells
+// them apart from missing ones.
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
+	versioned := opts.Versioned
+	if opts.PrefixEnabledFn != nil {
+		versioned = opts.PrefixEnabledFn(object.ObjectName)
+	}
+	versionID := object.VersionID
+	if versionID == "" {
+		if versioned {
+			return true, nil // only adds a delete marker
+		}
+		versionID = nullVersionID
+	}
+
+	disks := er.getDisks()
+	metaArr, errs := readAllFileInfo(ctx, disks, "", bucket, object.ObjectName, versionID, false, false)
+	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
+	copies := countErrs(errs, nil)
+	if missing > len(disks)/2 && copies == 0 {
+		return false, nil
+	}
+
+	pick := func(quorum int) error {
+		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, quorum)
+		_, err := pickValidFileInfo(ctx, metaArr, modTime, etag, quorum)
+		return err
+	}
+	err = func() error {
+		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
+		if err != nil {
+			return err
+		}
+		if err := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum); err != nil {
+			return err
+		}
+		return pick(readQuorum)
+	}()
+	if err != nil && copies > 0 && copies+missing == len(disks) {
+		err = pick(copies)
+	}
+	if err != nil {
+		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
+			err = errErasureReadQuorum // some drives have it
+		}
+		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+	}
+
+	for i, fi := range metaArr {
+		if errs[i] != nil {
+			continue
+		}
+		var gerr error
+		if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
+			gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
+		}
+		cerr := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
+		if errors.As(cerr, &ObjectLocked{}) {
+			return true, cerr
+		}
+		if err == nil {
+			err = cerr
+		}
+	}
+	return true, err
+}
+
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {
 	if dataDir == "" {
 		return nil

@@ -1238,6 +1238,9 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 	return objInfo, err
 }
 
+// DeleteObjects deletes objects or versions in bulk. If opts.EvalRetentionBypassFn
+// is set, it is called under the object lock for each version that would be
+// removed. An error keeps the version in all pools.
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
@@ -1260,6 +1263,11 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
+
+	if opts.EvalRetentionBypassFn != nil {
+		z.deleteEvaluatedObjects(ctx, bucket, objects, opts, dobjects, derrs)
+		return dobjects, derrs
+	}
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))
@@ -1297,6 +1305,65 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 		dobjects[i].ObjectName = decodeDirObject(dobjects[i].ObjectName)
 	}
 	return dobjects, derrs
+}
+
+// deleteEvaluatedObjects deletes the objects without an error in derrs for which
+// opts.EvalRetentionBypassFn returns no error in any pool, and sets the results
+// in dobjects and derrs. The objects must be locked by the caller. Object names
+// are expected to be encoded.
+func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error) {
+	// Objects to delete by pool, and their indices.
+	objsByPool := make([][]ObjectToDelete, len(z.serverPools))
+	idxByPool := make([][]int, len(z.serverPools))
+	for i, object := range objects {
+		dobjects[i] = DeletedObject{ObjectName: decodeDirObject(object.ObjectName), VersionID: object.VersionID}
+		if derrs[i] != nil {
+			continue
+		}
+		var foundIn []int
+		for poolIdx, pool := range z.serverPools {
+			found, err := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+			// A protected version stays that way, whatever other pools have.
+			if err != nil && (derrs[i] == nil || errors.As(err, &ObjectLocked{})) {
+				derrs[i] = err
+			}
+			if found {
+				foundIn = append(foundIn, poolIdx)
+			}
+		}
+		if derrs[i] != nil {
+			continue
+		}
+		for _, poolIdx := range foundIn {
+			objsByPool[poolIdx] = append(objsByPool[poolIdx], object)
+			idxByPool[poolIdx] = append(idxByPool[poolIdx], i)
+		}
+	}
+
+	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
+	dErrsByPool := make([][]error, len(z.serverPools))
+	eg := errgroup.WithNErrs(len(z.serverPools)).WithConcurrency(len(z.serverPools))
+	for poolIdx, pool := range z.serverPools {
+		if len(objsByPool[poolIdx]) == 0 {
+			continue
+		}
+		eg.Go(func() error {
+			dObjectsByPool[poolIdx], dErrsByPool[poolIdx] = pool.DeleteObjects(ctx, bucket, objsByPool[poolIdx], opts)
+			return nil
+		}, poolIdx)
+	}
+	eg.Wait()
+
+	for poolIdx := range z.serverPools {
+		for n, i := range idxByPool[poolIdx] {
+			if err := dErrsByPool[poolIdx][n]; err != nil {
+				derrs[i] = err
+				continue
+			}
+			dobjects[i] = dObjectsByPool[poolIdx][n]
+			dobjects[i].ObjectName = decodeDirObject(dobjects[i].ObjectName)
+		}
+	}
 }
 
 func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (objInfo ObjectInfo, err error) {
