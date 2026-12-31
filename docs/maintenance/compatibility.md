@@ -539,3 +539,25 @@ Servers can read the progress of jobs saved by earlier releases and the other
 way around. An earlier release that resumes a job still deletes protected
 versions, so upgrade all servers before running expiration jobs on buckets with
 Object Lock, and cancel such jobs before a downgrade.
+
+## Deleting all versions keeps nested objects
+
+Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
+lifecycle and batch expiration of all versions, decommissioning and
+rebalancing delete exactly the named object. Earlier releases also deleted
+all objects nested below its name, such as `a/b` for `a`. Force delete still
+deletes everything below the given name. Drives that fail or are offline are
+handled as before. This has some consequences:
+
+- On each drive the metadata of the object is removed first, then its data.
+  If the server stops in between, or a drive fails, data files can be left on
+  the drive. No version refers to them and nothing removes them later, so they
+  take up space. The same applies to data directories that the metadata on
+  that drive doesn't refer to, for example because it is damaged. They are
+  kept, since they may belong to another object.
+- Listing an erasure set doesn't descend into an object, so `a/b` in the same
+  erasure set as `a` is only found once `a` has been moved. A decommission
+  then ends as failed and has to be started again to move the rest. A
+  rebalance can end as completed while `a/b` remains in the source pool. It
+  stays readable, and the next rebalance considers it again. This is tracked
+  in [issue #222](https://github.com/relvo-labs/granary/issues/222).

@@ -2049,6 +2049,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 			}
 		} // Delete marker and any latest that qualifies shall be expired permanently.
 
+		if opts.DeletePrefixObject {
+			return ObjectInfo{}, toObjectErr(er.deleteAllVersions(ctx, bucket, object), bucket, object)
+		}
 		return ObjectInfo{}, toObjectErr(er.deletePrefix(ctx, bucket, object), bucket, object)
 	}
 
