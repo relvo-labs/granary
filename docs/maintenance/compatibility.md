@@ -680,3 +680,31 @@ Consider this when upgrading:
 - Batch replication to a remote target does not mark its uploads as replicas. As
   before, an object without a lock gets the default retention of the target
   bucket. This now also applies to objects that only have a legal hold.
+
+## Tag conditions apply to the tags that are stored
+
+Since [issue #197](https://github.com/relvo-labs/granary/issues/197),
+`s3:RequestObjectTag/<key>` and `s3:RequestObjectTagKeys` are evaluated against
+the tags that an upload or copy stores. Earlier releases could store tags that
+the policy had not seen. Some requests that used to succeed are now rejected:
+
+- `PutObject` and `CreateMultipartUpload` accept `x-amz-tagging` as a header or,
+  for example in presigned URLs, as a query parameter. The policy now also sees
+  the query parameter, so it can deny such a request, or allow one that needs a
+  tag.
+- More than one `x-amz-tagging` value is rejected with HTTP 400 (`InvalidTag`),
+  unless the header and the query parameter have the same value once each. Tags
+  in the query must now be valid, like those in the header.
+- When an archive is extracted, each entry is authorized with the tags in its own
+  PAX records, which must be valid. As before, `x-amz-tagging` of the request
+  itself is ignored, and entries with errors are skipped if the request asks for
+  that, but a denied entry fails the request.
+
+`CopyObject` uses `x-amz-tagging` only with `x-amz-tagging-directive: REPLACE`.
+Without it the request succeeds, but the value is now ignored, and the tags of
+the source are kept, also with `x-amz-metadata-directive: REPLACE`. Clients that
+relied on the metadata directive to set tags have to add the tagging directive.
+
+Tags that are already stored do not change, nor do those of multipart uploads
+started before the upgrade. If policies or lifecycle rules depend on tags, check
+the tags of existing objects.
