@@ -1381,6 +1381,14 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 				derrs[i] = dErrsByPool[pool][i]
 			}
 		}
+		if opts.FailOnAnyPoolError {
+			for _, errs := range dErrsByPool {
+				if errs[i] != nil {
+					derrs[i] = errs[i]
+					break
+				}
+			}
+		}
 	}
 
 	for i := range dobjects {

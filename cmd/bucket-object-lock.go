@@ -20,6 +20,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -76,6 +77,94 @@ func enforceRetentionForDeletion(ctx context.Context, objInfo ObjectInfo) (locke
 		}
 	}
 	return false
+}
+
+// errInvalidLockMeta is returned for a version whose lock metadata is
+// incomplete or cannot be parsed.
+var errInvalidLockMeta = errors.New("invalid retention or legal hold metadata")
+
+// checkLockMeta returns an error if meta has lock settings that
+// the parsers would ignore because they are not valid. Removing the retention
+// leaves both of its fields empty, which is valid.
+func checkLockMeta(meta map[string]string) error {
+	for k := range meta {
+		for _, key := range []string{objectlock.AmzObjectLockLegalHold, objectlock.AmzObjectLockMode, objectlock.AmzObjectLockRetainUntilDate} {
+			// The parsers only know these two forms.
+			if strings.EqualFold(k, key) && k != key && k != strings.ToLower(key) {
+				return errInvalidLockMeta
+			}
+		}
+	}
+	lookup := func(key string) (string, bool) { // same as the parsers
+		v, ok := meta[strings.ToLower(key)]
+		if !ok {
+			v, ok = meta[key]
+		}
+		return v, ok
+	}
+	if _, ok := lookup(objectlock.AmzObjectLockLegalHold); ok && !objectlock.GetObjectLegalHoldMeta(meta).Status.Valid() {
+		return errInvalidLockMeta
+	}
+	mode, hasMode := lookup(objectlock.AmzObjectLockMode)
+	until, hasUntil := lookup(objectlock.AmzObjectLockRetainUntilDate)
+	if hasMode != hasUntil {
+		return errInvalidLockMeta
+	}
+	if mode == "" && until == "" {
+		return nil
+	}
+	if ret := objectlock.GetObjectRetentionMeta(meta); !ret.Mode.Valid() || ret.RetainUntilDate.IsZero() {
+		return errInvalidLockMeta
+	}
+	return nil
+}
+
+// expiryTime returns the time for evalRetentionForExpiry. It can take a network
+// request, which times out after some seconds.
+func expiryTime() (time.Time, error) {
+	now, err := objectlock.UTCNowNTP()
+	if err != nil {
+		err = fmt.Errorf("unable to check the retention without the time: %w", err)
+	}
+	return now, err
+}
+
+// evalRetentionForExpiry returns a function for expiring versions in the
+// background, as part of a batch job or by lifecycle rules. It returns
+// ObjectLocked for a version under retention or legal hold, and any other error
+// if that cannot be determined. Governance retention cannot be bypassed.
+//
+// The rules are those of enforceRetentionForDeletion, but the time is given by
+// getTime. It is called for every version with a retention while the objects are
+// locked, and must not send a request each time.
+func evalRetentionForExpiry(getTime func() (time.Time, error)) EvalRetentionBypassFn {
+	return func(oi ObjectInfo, gerr error) error {
+		// An object version waiting for its deletion to be replicated is
+		// presented as a delete marker, but has data and its protection.
+		// Only object versions are erasure coded.
+		if !oi.DeleteMarker || oi.DataBlocks > 0 {
+			locked := objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn
+			var timeErr error
+			if ret := objectlock.GetObjectRetentionMeta(oi.UserDefined); !locked && ret.Mode.Valid() {
+				var now time.Time
+				now, timeErr = getTime()
+				locked = timeErr == nil && ret.RetainUntilDate.After(now)
+			}
+			if locked {
+				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
+			}
+			if err := checkLockMeta(oi.UserDefined); err != nil {
+				return err
+			}
+			if timeErr != nil {
+				return timeErr
+			}
+		}
+		if isErrMethodNotAllowed(gerr) && (oi.DeleteMarker || !oi.VersionPurgeStatus.Empty()) {
+			return nil
+		}
+		return gerr
+	}
 }
 
 // enforceRetentionBypassForDelete enforces whether an existing object under governance can be deleted
