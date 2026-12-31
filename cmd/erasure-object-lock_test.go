@@ -1438,24 +1438,25 @@ func (f *objectLockFixture) useDuringLockWait(t *testing.T, object string, uploa
 // pool, and that it succeeds if the nodes come back.
 func TestObjectWriteLockWaitWithNodesDown(t *testing.T) {
 	for i := range len(lockWaitWrites) * 8 {
-		tt, upload, recover, hang := lockWaitWrites[i/8], i&1 != 0, i&2 != 0, i&4 != 0
-		t.Run(fmt.Sprintf("%s upload %t recover %t hang %t", tt.name, upload, recover, hang), func(t *testing.T) {
+		tt, upload, comeBack, hang := lockWaitWrites[i/8], i&1 != 0, i&2 != 0, i&4 != 0
+		t.Run(fmt.Sprintf("%s upload %t come back %t hang %t", tt.name, upload, comeBack, hang), func(t *testing.T) {
 			f, object := lockWaitFixture(t, true)
 			synctest.Test(t, func(t *testing.T) {
 				const recoverAfter = 2 * time.Minute
 				setDown := func(down bool) {
 					for _, node := range f.nodes[4:6] {
-						if !hang {
+						switch {
+						case !hang:
 							node.down.Store(down)
-						} else if down {
+						case down:
 							node.delay.Store(int64(20 * time.Second))
-						} else {
+						default:
 							node.delay.Store(0)
 						}
 					}
 				}
 				setDown(true)
-				if recover {
+				if comeBack {
 					time.AfterFunc(recoverAfter, func() { setDown(false) })
 				}
 				start := time.Now()
@@ -1464,11 +1465,11 @@ func TestObjectWriteLockWaitWithNodesDown(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 				// The object may be gone once the nodes are back.
 				f.useDuringLockWait(t, object, upload, func() bool {
-					return len(done) > 0 || recover && time.Since(start) > recoverAfter-lockWaitLimit
+					return len(done) > 0 || comeBack && time.Since(start) > recoverAfter-lockWaitLimit
 				})
 				err := <-done
 				took := time.Since(start)
-				if recover {
+				if comeBack {
 					if err != nil || took < recoverAfter || took > recoverAfter+15*time.Second {
 						t.Errorf("got %v after %v, want success soon after %v", err, took, recoverAfter)
 					}
@@ -1476,7 +1477,7 @@ func TestObjectWriteLockWaitWithNodesDown(t *testing.T) {
 					t.Errorf("got %v after %v, want a timeout after %v", err, took, tt.timeout)
 				}
 				f.awaitUnlocked(t)
-				if oi, err := f.z.GetObjectInfo(t.Context(), lockNodesTestBucket, object, ObjectOptions{}); tt.done(oi, err) != recover {
+				if oi, err := f.z.GetObjectInfo(t.Context(), lockNodesTestBucket, object, ObjectOptions{}); tt.done(oi, err) != comeBack {
 					t.Errorf("the object is %+v (error: %v)", oi, err)
 				}
 				setDown(false)
