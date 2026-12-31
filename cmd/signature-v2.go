@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,6 +70,15 @@ var resourceList = []string{
 	"website",
 }
 
+// Subresources that select another write operation but are missing from
+// resourceList, so that a V2 signature doesn't cover them.
+var unsignedWriteSubresourcesV2 = []string{
+	"object-lock",
+	"replication",
+	"replication-reset",
+	"restore",
+}
+
 // Signature and API related constants.
 const (
 	signV2Algorithm = "AWS"
@@ -106,63 +116,88 @@ func unescapeQueries(encodedQuery string) (unescapedQueries []string, err error)
 	return unescapedQueries, nil
 }
 
+// Query parameters of a presigned V2 URL.
+var presignV2QueryParams = []string{xhttp.AmzAccessKeyID, xhttp.AmzSignatureV2, xhttp.Expires}
+
+// preSignValuesV2 are the authentication parameters of a presigned V2 URL.
+type preSignValuesV2 struct {
+	accessKey string
+	signature string
+	expires   string
+
+	query         url.Values // all parameters, as handlers read them
+	unescapedRest string     // all others, unescaped as the signature needs them
+}
+
+// parsePreSignV2 is the only parser of presigned V2 authentication parameters,
+// so that the verified account is also the one used for everything else. Each
+// parameter must be present exactly once, under its exact name, and be read the
+// same way by the signature and by handlers.
+func parsePreSignV2(r *http.Request) (v preSignValuesV2, s3Err APIErrorCode) {
+	// r.RequestURI has the raw encoded URI as sent by the client.
+	_, encodedQuery, _ := strings.Cut(r.RequestURI, "?")
+	unescapedQueries, err := unescapeQueries(encodedQuery)
+	if err != nil {
+		return v, ErrInvalidQueryParams
+	}
+	if v.query, err = url.ParseQuery(encodedQuery); err != nil {
+		return v, ErrInvalidQueryParams
+	}
+
+	var rest []string
+	params := make(map[string]string, len(presignV2QueryParams))
+	for _, query := range unescapedQueries {
+		name, value, ok := strings.Cut(query, "=")
+		if !ok {
+			return v, ErrInvalidQueryParams
+		}
+		if !isPresignV2QueryParam(name) {
+			rest = append(rest, query)
+			continue
+		}
+		if _, repeated := params[name]; repeated || !slices.Equal(v.query[name], []string{value}) {
+			return v, ErrSignatureDoesNotMatch
+		}
+		params[name] = value
+	}
+	for _, name := range presignV2QueryParams {
+		if params[name] == "" {
+			return v, ErrInvalidQueryParams
+		}
+	}
+	if len(params) != len(presignV2QueryParams) { // a name in another letter case
+		return v, ErrSignatureDoesNotMatch
+	}
+	v.accessKey, v.signature, v.expires = params[xhttp.AmzAccessKeyID], params[xhttp.AmzSignatureV2], params[xhttp.Expires]
+	v.unescapedRest = strings.Join(rest, "&")
+	return v, ErrNone
+}
+
+// isPresignV2QueryParam reports whether name is a presigned V2 authentication
+// parameter in any letter case.
+func isPresignV2QueryParam(name string) bool {
+	return slices.ContainsFunc(presignV2QueryParams, func(param string) bool {
+		return strings.EqualFold(name, param)
+	})
+}
+
 // doesPresignV2SignatureMatch - Verify query headers with presigned signature
 //   - http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAuthentication.html#RESTAuthenticationQueryStringAuth
 //
 // returns ErrNone if matches. S3 errors otherwise.
 func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
-	// r.RequestURI will have raw encoded URI as sent by the client.
-	tokens := strings.SplitN(r.RequestURI, "?", 2)
-	encodedResource := tokens[0]
-	encodedQuery := ""
-	if len(tokens) == 2 {
-		encodedQuery = tokens[1]
+	values, s3Err := parsePreSignV2(r)
+	if s3Err != ErrNone {
+		return s3Err
 	}
 
-	var (
-		filteredQueries []string
-		gotSignature    string
-		expires         string
-		accessKey       string
-		err             error
-	)
-
-	var unescapedQueries []string
-	unescapedQueries, err = unescapeQueries(encodedQuery)
-	if err != nil {
-		return ErrInvalidQueryParams
-	}
-
-	// Extract the necessary values from presigned query, construct a list of new filtered queries.
-	for _, query := range unescapedQueries {
-		keyval := strings.SplitN(query, "=", 2)
-		if len(keyval) != 2 {
-			return ErrInvalidQueryParams
-		}
-		switch keyval[0] {
-		case xhttp.AmzAccessKeyID:
-			accessKey = keyval[1]
-		case xhttp.AmzSignatureV2:
-			gotSignature = keyval[1]
-		case xhttp.Expires:
-			expires = keyval[1]
-		default:
-			filteredQueries = append(filteredQueries, query)
-		}
-	}
-
-	// Invalid values returns error.
-	if accessKey == "" || gotSignature == "" || expires == "" {
-		return ErrInvalidQueryParams
-	}
-
-	cred, _, s3Err := checkKeyValid(r, accessKey)
+	cred, _, s3Err := checkKeyValid(r, values.accessKey)
 	if s3Err != ErrNone {
 		return s3Err
 	}
 
 	// Make sure the request has not expired.
-	expiresInt, err := strconv.ParseInt(expires, 10, 64)
+	expiresInt, err := strconv.ParseInt(values.expires, 10, 64)
 	if err != nil {
 		return ErrMalformedExpires
 	}
@@ -172,13 +207,26 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrExpiredPresignRequest
 	}
 
+	// The V2 string to sign covers no x-minio-* header, so the signer can't have
+	// approved one that changes the operation (#244).
+	for header := range r.Header {
+		if isMustSignMinIOHeader(r.Method, header) {
+			return ErrUnsignedHeaders
+		}
+	}
+
+	if !isPresignV2QuerySigned(r.Method, values.query, values.unescapedRest, r.Header) {
+		return ErrSignatureDoesNotMatch
+	}
+
+	encodedResource, _, _ := strings.Cut(r.RequestURI, "?")
 	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest
 	}
 
-	expectedSignature := preSignatureV2(cred, r.Method, encodedResource, strings.Join(filteredQueries, "&"), r.Header, expires)
-	if !compareSignatureV2(gotSignature, expectedSignature) {
+	expectedSignature := preSignatureV2(cred, r.Method, encodedResource, values.unescapedRest, r.Header, values.expires)
+	if !compareSignatureV2(values.signature, expectedSignature) {
 		return ErrSignatureDoesNotMatch
 	}
 
@@ -187,25 +235,104 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	return ErrNone
 }
 
+// isPresignV2QuerySigned reports whether a presigned V2 signature covers what
+// handlers read from query (#248). signedQuery is the query the signature is
+// calculated from.
+//
+// V2 signs only the parameters in resourceList, so the signed value must be the
+// only one handlers see. Writes must not have unsigned parameters that become
+// object metadata or that select another operation. SDKs repeat signed headers
+// in the query, which is fine as extractMetadataFromReq uses the headers.
+func isPresignV2QuerySigned(method string, query url.Values, signedQuery string, header http.Header) bool {
+	signed := queryValuesV2(signedQuery)
+	for _, name := range resourceList {
+		values, received := query[name]
+		value, ok := signed[name]
+		if received != ok || received && (len(values) != 1 || values[0] != value) {
+			return false
+		}
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		return true
+	}
+	copies := make(map[string]struct{})
+	for name, values := range query {
+		if name == xhttp.Expires { // verified by parsePreSignV2
+			continue
+		}
+		if slices.Contains(unsignedWriteSubresourcesV2, name) {
+			return false
+		}
+		if !isMetadataQueryName(name) {
+			continue
+		}
+		canonical := http.CanonicalHeaderKey(name)
+		if _, repeated := copies[canonical]; repeated || !isSignedHeaderV2(canonical, values, header) {
+			return false
+		}
+		copies[canonical] = struct{}{}
+	}
+	return true
+}
+
+// isSignedHeaderV2 reports whether values, a query parameter, is the exact value
+// of a received header that getStringToSignV2 covers. Both must have one value:
+// V2 signs only the first Content-Type and joins repeated x-amz-* headers.
+func isSignedHeaderV2(canonicalName string, values []string, header http.Header) bool {
+	if canonicalName != xhttp.ContentType && !strings.HasPrefix(canonicalName, "X-Amz-") {
+		return false
+	}
+	received := header[canonicalName]
+	return len(values) == 1 && len(received) == 1 && values[0] == received[0]
+}
+
+// isMetadataQueryName reports whether extractMetadataFromMime would store the
+// query parameter name as object metadata.
+func isMetadataQueryName(name string) bool {
+	return slices.ContainsFunc(userMetadataKeyPrefixes, func(prefix string) bool {
+		return stringsHasPrefixFold(name, prefix)
+	}) || slices.ContainsFunc(supportedHeaders, func(header string) bool {
+		return http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(header)
+	})
+}
+
+// getReqAccessKeyV2 returns the credentials of the account whose signature
+// isReqAuthenticatedV2 verifies.
 func getReqAccessKeyV2(r *http.Request) (auth.Credentials, bool, APIErrorCode) {
-	if accessKey := r.Form.Get(xhttp.AmzAccessKeyID); accessKey != "" {
-		return checkKeyValid(r, accessKey)
+	accessKey, s3Err := parseReqAccessKeyV2(r)
+	if s3Err != ErrNone {
+		return auth.Credentials{}, false, s3Err
+	}
+	return checkKeyValid(r, accessKey)
+}
+
+// parseReqAccessKeyV2 returns the access key of a V2 request. An Authorization
+// header is never combined with, or replaced by, presigned parameters.
+func parseReqAccessKeyV2(r *http.Request) (string, APIErrorCode) {
+	if !isRequestSignatureV2(r) {
+		values, s3Err := parsePreSignV2(r)
+		return values.accessKey, s3Err
+	}
+	for name := range r.Form {
+		if strings.EqualFold(name, xhttp.AmzAccessKeyID) || strings.EqualFold(name, xhttp.AmzSignatureV2) {
+			return "", ErrInvalidRequest
+		}
 	}
 
 	// below is V2 Signed Auth header format, splitting on `space` (after the `AWS` string).
 	// Authorization = "AWS" + " " + AWSAccessKeyId + ":" + Signature
 	authFields := strings.Split(r.Header.Get(xhttp.Authorization), " ")
 	if len(authFields) != 2 {
-		return auth.Credentials{}, false, ErrMissingFields
+		return "", ErrMissingFields
 	}
 
 	// Then will be splitting on ":", this will separate `AWSAccessKeyId` and `Signature` string.
 	keySignFields := strings.Split(strings.TrimSpace(authFields[1]), ":")
 	if len(keySignFields) != 2 {
-		return auth.Credentials{}, false, ErrMissingFields
+		return "", ErrMissingFields
 	}
 
-	return checkKeyValid(r, keySignFields[0])
+	return keySignFields[0], ErrNone
 }
 
 // Authorization = "AWS" + " " + AWSAccessKeyId + ":" + Signature;
@@ -342,20 +469,20 @@ func canonicalizedAmzHeadersV2(headers http.Header) string {
 	return strings.Join(canonicalHeaders, "\n")
 }
 
-// Return canonical resource string.
-func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
-	queries := strings.Split(encodedQuery, "&")
+// queryValuesV2 returns the query parameters as the V2 signature sees them. The
+// last value of a repeated parameter wins.
+func queryValuesV2(query string) map[string]string {
 	keyval := make(map[string]string)
-	for _, query := range queries {
-		key := query
-		val := ""
-		index := strings.Index(query, "=")
-		if index != -1 {
-			key = query[:index]
-			val = query[index+1:]
-		}
+	for param := range strings.SplitSeq(query, "&") {
+		key, val, _ := strings.Cut(param, "=")
 		keyval[key] = val
 	}
+	return keyval
+}
+
+// Return canonical resource string.
+func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
+	keyval := queryValuesV2(encodedQuery)
 
 	var canonicalQueries []string
 	for _, key := range resourceList {
