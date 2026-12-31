@@ -3539,15 +3539,9 @@ func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob 
 	return stat, nil
 }
 
-// maxAbandonedDirChecks limits how many directories one CleanAbandonedData call
-// inspects. Any number of nested objects can have names that look like those of
-// data directories. The directories are picked at random, so others get their
-// turn in a later call.
-const maxAbandonedDirChecks = 1000
-
 // isDataDirFile reports whether name is a file that is stored in a data
 // directory: a part, its metadata from a multipart upload, or a backup of
-// xl.meta. There are at most 2*globalMaxPartID+1 such names.
+// xl.meta.
 func isDataDirFile(name string) bool {
 	if name == xlStorageFormatFileBackup {
 		return true
@@ -3561,104 +3555,34 @@ func isDataDirFile(name string) bool {
 	return err == nil && n > 0 && n <= globalMaxPartID && strconv.Itoa(n) == number
 }
 
-// removeAbandonedDirs calls remove with the path of each of the named directories
-// below objectDir, up to maxAbandonedDirChecks.
-// Directories that can't be accessed are skipped. Any other error, including a
-// timeout, is likely to affect the whole drive. The rest is left to a later call
-// then, instead of piling up more blocked operations.
-// The first directory is handled even if ctx is canceled already. Otherwise there
-// would never be any progress if listing the directories takes too long.
-func removeAbandonedDirs(ctx context.Context, objectDir string, names map[string]struct{}, remove func(ctx context.Context, dir string) error) error {
-	var checked int
-	for name := range names {
-		if checked++; checked > maxAbandonedDirChecks {
-			break
-		}
-		dirCtx := ctx
-		if checked == 1 {
-			dirCtx = context.WithoutCancel(ctx)
-		} else if contextCanceled(ctx) {
-			return ctx.Err()
-		}
-		dir := pathJoin(objectDir, name)
-		_, err := xioutil.WithDeadline(dirCtx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) (struct{}, error) {
-			return struct{}{}, remove(ctx, dir)
-		})
-		diskHealthCheckOK(ctx, err)
-		if errors.Is(err, errFileAccessDenied) {
-			storageLogOnceIf(ctx, fmt.Errorf("unable to check %s for abandoned data: %w", dir, err), "clean-abandoned-data-"+dir)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// removeAbandonedDir removes dir, which has the name of a data directory that no
-// version refers to. It may also be the path of other objects, since S3 allows
-// an object "a" next to "a/<uuid>" and "a/<uuid>/b". So it is left alone unless
-// it has nothing but data.
-//
-// An object may be stored there in the meantime, even under the name of a file.
-// So nothing is moved or removed recursively: Unlink fails for a directory,
-// unlike Remove, and Rmdir fails unless it is empty.
-//
-// It can stop halfway. What is left is still not referenced.
-func (s *xlStorage) removeAbandonedDir(ctx context.Context, dir string) error {
+// hasOnlyDataFiles reports whether dir could be read and has nothing but files
+// that are stored in a data directory. Links are not followed.
+func hasOnlyDataFiles(dir string) bool {
 	f, err := Open(dir)
-	if osIsNotExist(err) {
-		return nil
-	}
 	if err != nil {
-		return osErrToFileErr(err)
+		return false
 	}
 	defer f.Close()
-
-	var files []string
-	for err == nil {
-		// Unlike readDirFn this doesn't follow links.
-		var entries []os.DirEntry
-		entries, err = f.ReadDir(1000)
+	for {
+		entries, err := f.ReadDir(1000)
 		for _, entry := range entries {
 			if !entry.Type().IsRegular() || !isDataDirFile(entry.Name()) {
-				return nil
+				return false
 			}
-			files = append(files, entry.Name())
+		}
+		if err != nil {
+			return err == io.EOF
 		}
 	}
-	if err != io.EOF {
-		return osErrToFileErr(err)
-	}
-	f.Close() // Windows can't remove an open directory.
-	for _, name := range files {
-		if contextCanceled(ctx) {
-			return ctx.Err()
-		}
-		err := syscall.Unlink(pathJoin(dir, name))
-		if isSysErrIsDir(err) {
-			return nil // The path of another object by now.
-		}
-		if err != nil && !osIsNotExist(err) {
-			return osErrToFileErr(err)
-		}
-	}
-	if contextCanceled(ctx) {
-		return ctx.Err()
-	}
-	if err := syscall.Rmdir(dir); err != nil && !osIsNotExist(err) && !isSysErrNotEmpty(err) {
-		return osErrToFileErr(err)
-	}
-	return nil
 }
 
 // CleanAbandonedData will read metadata of the object on disk
 // and delete any data directories and inline data that isn't referenced in metadata.
 // Metadata itself is not modified, only inline data.
 //
-// A directory is kept if there is anything but data in it, or if it can't be
-// read, since it may be the path of other objects.
+// S3 allows an object "a" next to "a/<uuid>" and "a/<uuid>/b", so a directory
+// with a UUID name may be the path of other objects. It is kept if it has
+// anything but data, or if it can't be read.
 func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path string) error {
 	if volume == "" || path == "" {
 		return nil // Ignore
@@ -3671,30 +3595,9 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	if err = checkPathArgs(path); err != nil {
 		return err
 	}
-	if contextCanceled(ctx) {
-		return ctx.Err()
-	}
 	baseDir := pathJoin(volumeDir, path+slashSeparator)
-	foundDirs := make(map[string]struct{})
-	err = readDirFn(baseDir, func(name string, typ os.FileMode) error {
-		if !typ.IsDir() {
-			return nil
-		}
-		// See if directory has a UUID name, exactly as mustGetUUID returns it.
-		base := filepath.Base(name)
-		if id, err := uuid.Parse(base); err == nil && id.String() == base {
-			foundDirs[base] = struct{}{}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	// Read this after listing the directories. That can take long enough for the
-	// caller to give up and release its lock, so there may be new versions.
 	metaPath := pathutil.Join(baseDir, xlStorageFormatFile)
-	buf, err := s.readAllData(context.WithoutCancel(ctx), volume, volumeDir, metaPath)
+	buf, err := s.readAllData(ctx, volume, volumeDir, metaPath)
 	if err != nil {
 		return err
 	}
@@ -3705,6 +3608,22 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	}
 	var xl xlMetaV2
 	err = xl.LoadOrConvert(buf)
+	if err != nil {
+		return err
+	}
+	foundDirs := make(map[string]struct{}, len(xl.versions))
+	err = readDirFn(baseDir, func(name string, typ os.FileMode) error {
+		if !typ.IsDir() {
+			return nil
+		}
+		// See if directory has a UUID name, exactly as mustGetUUID returns it.
+		base := filepath.Base(name)
+		id, err := uuid.Parse(base)
+		if err == nil && id.String() == base {
+			foundDirs[base] = struct{}{}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
@@ -3719,10 +3638,19 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	}
 
 	// Delete excessive directories.
-	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
-	defer cancel()
-	if err = removeAbandonedDirs(ctx, baseDir, foundDirs, s.removeAbandonedDir); err != nil {
-		return err
+	// Do not abort on context errors.
+	for dir := range foundDirs {
+		// With a trailing slash, the directory object "a/<uuid>/" would be
+		// deleted as well.
+		toRemove := pathJoin(volumeDir, path, dir)
+		if !hasOnlyDataFiles(toRemove) {
+			continue
+		}
+		err = s.deleteFile(volumeDir, toRemove, true, true)
+		diskHealthCheckOK(ctx, err)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Do the same for inline data
