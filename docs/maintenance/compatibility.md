@@ -638,8 +638,37 @@ First find out which site is right, then:
    are no longer listed, but wait for the other site and keep the bucket from
    becoming empty.
 3. Wait until the objects are replicated, and check the settings on all sites.
-   Creating the bucket can reset settings of the bucket that was kept, such as
-   the policy and the default retention. The protection of existing versions does
-   not change. Apply the saved settings again if necessary.
+   The settings of the bucket that was kept are copied to the new one, usually
+   within a minute. If a site runs a release without the fix for issue #272,
+   creating the bucket can still reset settings such as the policy and the
+   default retention everywhere. The protection of existing versions does not
+   change. Apply the saved settings again if necessary.
 4. To delete the bucket after all, delete all versions once their protection
    allows it, then delete the empty bucket.
+
+## Repairing bucket settings on several sites
+
+If a setting of a bucket differs between sites, site replication copies it from
+the site that changed it last. Since
+[issue #272](https://github.com/relvo-labs/granary/issues/272), a site that has
+not changed the setting since its bucket was created is never the source.
+Before, a new bucket could remove the policy and the default retention from the
+other sites. This applies to the policy, tags, encryption, quota, versioning,
+Object Lock settings and replicated lifecycle expiry rules.
+
+- Removing a policy, tags, encryption or quota is now also copied to a site that
+  was not available at that time. Before, tags, encryption and quota came back
+  from that site.
+- Object Lock settings are now also sent to other sites, not only fetched by
+  them. A newer change of the default retention applies to all sites, including
+  a shorter one or its removal. An empty or older setting does not replace one
+  that was changed, and Object Lock itself is never disabled.
+- If no site has changed a setting since the bucket was created, it is not
+  repaired, even if the sites differ. For example, a bucket that has no
+  versioning because the server stopped while creating it no longer gets it from
+  the other sites. The site replication status still contains the mismatch.
+  Enable versioning on that site to resolve it.
+- If two sites changed a setting at exactly the same time, all sites choose the
+  same one.
+- Upgrade all sites. An older release still uses the old rules for its own
+  repairs, and does not report when it removed tags, encryption or quota.
