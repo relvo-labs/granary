@@ -47,7 +47,7 @@ func TestFTPAndSFTPDirectoryRemoval(t *testing.T) {
 			if err := suite.client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			remove := newDirectoryRemover(t, suite, protocol, suite.accessKey, suite.secretKey)
+			remove, _ := newDirectoryDriver(t, suite, protocol, suite.accessKey, suite.secretKey)
 			put := func(key string) {
 				t.Helper()
 				if _, err := suite.client.PutObject(ctx, bucket, key, strings.NewReader(""), 0, minio.PutObjectOptions{}); err != nil {
@@ -135,7 +135,7 @@ func TestFTPAndSFTPDirectoryRemoval(t *testing.T) {
 			}
 			for _, protocol := range []string{"FTP", "SFTP"} {
 				t.Run(protocol, func(t *testing.T) {
-					remove := newDirectoryRemover(t, suite, protocol, accessKey, secretKey)
+					remove, _ := newDirectoryDriver(t, suite, protocol, accessKey, secretKey)
 					if err := remove("/" + bucket + "/dir"); err == nil {
 						t.Error("directory removal succeeded despite denied permissions")
 					}
@@ -148,7 +148,9 @@ func TestFTPAndSFTPDirectoryRemoval(t *testing.T) {
 	}
 }
 
-func newDirectoryRemover(t *testing.T, suite *TestSuiteIAM, protocol, accessKey, secretKey string) func(string) error {
+// newDirectoryDriver returns functions to remove and create directories over the
+// given protocol.
+func newDirectoryDriver(t *testing.T, suite *TestSuiteIAM, protocol, accessKey, secretKey string) (remove, create func(string) error) {
 	t.Helper()
 	if protocol == "SFTP" {
 		driver := &sftpDriver{
@@ -158,9 +160,10 @@ func newDirectoryRemover(t *testing.T, suite *TestSuiteIAM, protocol, accessKey,
 				"SecretKey": secretKey,
 			}},
 		}
-		return func(path string) error {
-			return driver.Filecmd(sftp.NewRequest("Rmdir", path))
+		filecmd := func(method string) func(string) error {
+			return func(path string) error { return driver.Filecmd(sftp.NewRequest(method, path)) }
 		}
+		return filecmd("Rmdir"), filecmd("Mkdir")
 	}
 	driver := &ftpDriver{endpoint: suite.endpoint}
 	server, err := ftp.NewServer(&ftp.Options{
@@ -204,5 +207,46 @@ func newDirectoryRemover(t *testing.T, suite *TestSuiteIAM, protocol, accessKey,
 	if err := send(230, "PASS %s", secretKey); err != nil {
 		t.Fatalf("FTP PASS: %v", err)
 	}
-	return func(path string) error { return send(250, "RMD %s", path) }
+	return func(path string) error { return send(250, "RMD %s", path) },
+		func(path string) error { return send(257, "MKD %s", path) }
+}
+
+// Creating a directory again succeeds, but leaves its marker as it is while
+// that is protected (#177).
+func TestFTPAndSFTPDirectoryCreationLocked(t *testing.T) {
+	c := &check{t, "ErasureSD"}
+	suite := newTestSuiteIAM(TestSuiteCommon{serverType: "ErasureSD", signer: signerV4}, false)
+	suite.SetUpSuite(c)
+	t.Cleanup(func() { suite.TearDownSuite(c) })
+	ctx, cancel := context.WithTimeout(t.Context(), testDefaultTimeout)
+	defer cancel()
+	bucket := getRandomBucketName()
+	if err := suite.client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{ObjectLocking: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{"FTP", "SFTP"} {
+		_, create := newDirectoryDriver(t, suite, protocol, suite.accessKey, suite.secretKey)
+		for lockName, lock := range folderMarkerLocks() {
+			t.Run(protocol+"/"+lockName, func(t *testing.T) {
+				object := protocol + "-" + lockName + "/"
+				folderMarkerPut(t, newObjectLayerFn(), bucket, object, "", lock)
+				before := folderMarkerGet(t, newObjectLayerFn(), bucket, object)
+				if err := create("/" + bucket + "/" + object); err != nil {
+					t.Errorf("create the directory again: %v", err)
+				}
+				folderMarkerUnchanged(t, newObjectLayerFn(), bucket, object, before)
+			})
+		}
+		t.Run(protocol+"/unprotected", func(t *testing.T) {
+			object := protocol + "/"
+			for i := range 2 {
+				if err := create("/" + bucket + "/" + object); err != nil {
+					t.Fatalf("create the directory (%d): %v", i, err)
+				}
+			}
+			if after := folderMarkerGet(t, newObjectLayerFn(), bucket, object); after.Versions != 1 {
+				t.Errorf("%d versions, want 1", after.Versions)
+			}
+		})
+	}
 }

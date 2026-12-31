@@ -19,8 +19,10 @@ import (
 )
 
 // Directory objects are always written to their null version. The Object Lock
-// check of a replica must look at that version, whichever request writes it
-// (#178). Ordinary writers keep their current behavior until #177 is decided.
+// check must look at that version, whichever request writes it (#178). While it
+// is protected, ordinary writes of content are rejected like replicas. They used
+// to replace it. An empty ordinary write, here extract, succeeds, but does not
+// change it (#177, see also TestAPIFolderMarkerLock).
 func TestAPIDirectoryNullVersionLock(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 		replicaRepairBucket(t, bucket)
@@ -112,8 +114,12 @@ func TestAPIDirectoryNullVersionLock(t *testing.T) {
 						}
 						rec := write(t, operation, prefix, w)
 						protected := lockName == "compliance" || lockName == "governance" || lockName == "hold"
-						if w.name != "ordinary" && protected {
-							replicaRepairLocked(t, rec)
+						if protected {
+							if w.name == "ordinary" && operation == "extract" {
+								replicaLockOK(t, rec)
+							} else {
+								replicaRepairLocked(t, rec)
+							}
 							replicaLockAssert(t, obj, before, lock)
 							replicaRepairContent(t, obj, bucket, before.Name, nullVersionID, "original")
 							return
