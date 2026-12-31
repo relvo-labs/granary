@@ -540,6 +540,44 @@ way around. An earlier release that resumes a job still deletes protected
 versions, so upgrade all servers before running expiration jobs on buckets with
 Object Lock, and cancel such jobs before a downgrade.
 
+## Lifecycle expiration keeps protected noncurrent versions
+
+Since [issue #210](https://github.com/relvo-labs/granary/issues/210), the
+lifecycle expiration of noncurrent versions checks the retention and legal hold
+again when it deletes a version, on all drives and in all pools. Earlier
+releases only looked at the drive that was scanned. They permanently deleted a
+version that was protected after the scan, or whose protection that drive had
+missed. No configuration is needed, but in buckets with Object Lock enabled:
+
+- A version is kept as long as the copy on any drive that can be read shows
+  protection. As with [batch expiration](#batch-expiration-keeps-versions-protected-by-object-lock),
+  this can take longer than expected if a drive missed the removal of a legal
+  hold or governance retention.
+- A version is also kept if its state cannot be determined: too few drives can
+  be read, the lock metadata on a drive is incomplete or invalid, or the version
+  has a retention and the server set with `MINIO_NTP_SERVER` does not answer.
+- Deleting many versions of one object takes longer, because each version is
+  read from all drives first. The object is locked during that time.
+
+If the Object Lock configuration of a bucket cannot be read, none of its
+noncurrent versions are deleted. This applies to any bucket. Versions that are
+kept are considered again by the next scan, and expire once nothing prevents it.
+
+For any bucket, `s3:ObjectRemoved:Delete` events and `ILMExpiry` audit entries
+are no longer sent for noncurrent versions that could not be deleted. Earlier
+releases sent them in this case, without any sign of the failure. Receivers can
+see fewer events than before; those that remain are for versions that are gone.
+Failures are written to the server log, and both failures and protected versions
+show up with an error in ILM traces (`mc admin trace --call ilm`). Audit entries
+for objects with more than 1000 expired versions now name the right rule for all
+of them.
+
+In a cluster with servers of different releases, each server expires the
+versions it finds on its own drives. Servers with an earlier release still
+delete protected versions and send events for failed deletions until they are
+upgraded. Upgrade all servers without delay, or disable rules for noncurrent
+versions in buckets with Object Lock until that is done.
+
 ## Deleting all versions keeps nested objects
 
 Since [issue #209](https://github.com/relvo-labs/granary/issues/209),

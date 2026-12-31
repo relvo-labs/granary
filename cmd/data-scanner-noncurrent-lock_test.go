@@ -46,11 +46,17 @@ type noncurrentLockBackend struct {
 
 func newNoncurrentLockBackend(t *testing.T) *noncurrentLockBackend {
 	t.Helper()
+	noncurrentLogEnabled()
 	resetTestGlobals()
 	obj, dirs, err := prepareErasure(t.Context(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newNoncurrentLockBackendWithLayer(t, obj, dirs)
+}
+
+func newNoncurrentLockBackendWithLayer(t *testing.T, obj ObjectLayer, dirs []string) *noncurrentLockBackend {
+	t.Helper()
 	prevExpiryState := globalExpiryState
 	t.Cleanup(func() {
 		globalExpiryState = prevExpiryState
