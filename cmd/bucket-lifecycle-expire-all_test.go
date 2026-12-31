@@ -617,21 +617,29 @@ func TestExpireAllVersionsRemains(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for len(globalMRFState.opCh) > 0 {
-				<-globalMRFState.opCh
+			bgSeq, ok := globalBackgroundHealState.getHealSequenceByToken(bgHealingUUID)
+			if !ok {
+				t.Fatal("no background healing")
+			}
+			// Let it finish what earlier tests have queued, each takes a second.
+			healed := bgSeq.getScannedItemsCount()
+			for quiet := time.Now(); time.Since(quiet) < 3*time.Second; time.Sleep(50 * time.Millisecond) {
+				if n := bgSeq.getScannedItemsCount(); n != healed {
+					healed, quiet = n, time.Now()
+				}
 			}
 			if failed := f.requireKept(t, delAllObject, versions...); len(failed) != 1 {
 				t.Errorf("expected one error, got %v", failed)
 			}
 
-			if len(globalMRFState.opCh) != 1 {
-				t.Fatalf("expected one queued heal, got %d", len(globalMRFState.opCh))
+			// Background healing may use the object layer of another test, so
+			// only verify that it got something to do, and do the same here.
+			for start := time.Now(); bgSeq.getScannedItemsCount() == healed; time.Sleep(50 * time.Millisecond) {
+				if time.Since(start) > 30*time.Second {
+					t.Fatal("no heal was queued")
+				}
 			}
-			op := <-globalMRFState.opCh
-			if op.Bucket != delAllBucket || op.Object != delAllObject || op.VersionID != remains.VersionID {
-				t.Errorf("unexpected heal %+v", op)
-			}
-			f.obj.HealObject(t.Context(), op.Bucket, op.Object, op.VersionID, newBgHealSequence().settings)
+			f.obj.HealObject(t.Context(), delAllBucket, delAllObject, remains.VersionID, bgSeq.settings)
 			requireSameTree(t, clean, f.tree(t))
 			f.requireContent(t, delAllObject, versions...)
 		})

@@ -617,16 +617,27 @@ get default settings, delete and recreate the bucket.
 Lifecycle rules with `ExpiredObjectAllVersions` or `DelMarkerExpiration` delete
 all versions of an object some time after the scanner has selected it. Since
 [issue #261](https://github.com/relvo-labs/granary/issues/261), the rules are
-evaluated again right before that, for the latest version in all pools. Earlier
+evaluated again shortly before that, for the latest version in all pools. Earlier
 releases also deleted versions that had been uploaded in between, and objects
 whose tags or rules had been changed.
 
+- This doesn't cover objects whose latest version was already transitioned to a
+  remote tier when they were selected. They are handled as before, see
+  [issue #265](https://github.com/relvo-labs/granary/issues/265).
 - An object that is no longer due is kept, without an event or audit log entry.
+- A change of the rules in the short time between this evaluation and the
+  deletion may still come too late. Uploads can't get in between.
 - Nothing is deleted if a pool can't be read reliably, for example because half
   of the drives of the erasure set are offline. The error is logged, and a later
   scan tries again. Earlier releases deleted what they could reach.
-- A deletion that fails is logged as an error. It no longer sends an event or
-  writes an audit log entry as if the object had been deleted.
+- An upload or a deletion that has reached only some drives can leave copies that
+  are too few to be read. The object is then kept in all pools until healing has
+  removed them, so it can remain longer than the rules say. Healing is requested
+  each time, for the latest of these versions only.
+- A deletion is only complete if more than half of the drives of the erasure set
+  have confirmed it. Offline drives don't count. Otherwise it is logged as an
+  error, and no longer sends an event or writes an audit log entry as if the
+  object had been deleted. Some drives may have deleted it by then.
 - In a cluster with several releases, servers with an earlier one still delete
   without this check. Upgrade all servers, or disable these rules until then.
 - Force delete, batch expiration, decommissioning and rebalancing are unchanged.
