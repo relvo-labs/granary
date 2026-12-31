@@ -10,6 +10,13 @@ Decommissiong is a mechanism in MinIO to drain older pools (usually with old har
 
 ## How to decommission a pool
 
+Before starting, pause bucket lifecycle expiration rules that can affect the
+retiring pool, including delete marker expiration and rules that delete all
+versions. Restore the rules after decommission reports complete. During
+migration, a scan can see an older version or marker as current while newer
+versions are still on the source. This is tracked in
+[issue #227](https://github.com/relvo-labs/granary/issues/227).
+
 ```
 λ mc admin decommission start alias/ http://minio{1...2}/data{1...4}
 ```

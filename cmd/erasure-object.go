@@ -913,7 +913,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 	if err != nil {
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
-		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
+		if !opts.DataMovement && totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
 			_, derr := er.deleteIfDangling(context.Background(), bucket, object, metaArr, errs, nil, opts)
 			if derr == nil {
 				if opts.VersionID != "" {
@@ -926,7 +926,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		// when we have insufficient read quorum and inconsistent metadata return
 		// file not found, since we can't possibly have a way to recover this object
 		// anyway.
-		if v, ok := err.(InsufficientReadQuorum); ok && v.Type == RQInconsistentMeta {
+		if v, ok := err.(InsufficientReadQuorum); ok && v.Type == RQInconsistentMeta && !opts.DataMovement {
 			if opts.VersionID != "" {
 				err = errFileVersionNotFound
 			} else {
@@ -1560,6 +1560,13 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		defer lk.Unlock(lkctx)
 	}
 
+	if opts.DataMovement && decommissionVersionID(fi) == nullVersionID {
+		kept, err := retainedMovementVersion(ctx, &er, bucket, FileInfo{Name: object, ModTime: modTime})
+		if err != nil || !kept.ModTime.IsZero() {
+			return kept.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended), err
+		}
+	}
+
 	// Rename the successfully written temporary object to final location.
 	onlineDisks, versions, oldDataDir, err := renameData(ctx, onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, bucket, object, writeQuorum)
 	if err != nil {
@@ -2071,6 +2078,12 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		}
 	}
 
+	// Decommission can replace data in the same null slot with a delete marker.
+	moveNullMarker := opts.DataMovement && !opts.SkipRebalancing && opts.DeleteMarker && opts.VersionID == nullVersionID
+	if moveNullMarker {
+		deleteMarker, markDelete = true, false
+	}
+
 	modTime := opts.MTime
 	if opts.MTime.IsZero() {
 		modTime = UTCNow()
@@ -2135,6 +2148,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		ReplicationState: opts.DeleteReplication,
 		TransitionStatus: opts.Transition.Status,
 		ExpireRestored:   opts.Transition.ExpireRestored,
+	}
+	if moveNullMarker {
+		dfi.SetDataMov()
 	}
 	dfi.SetTierFreeVersionID(fvID)
 	if opts.SkipFreeVersion {
@@ -2557,6 +2573,21 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 
 // DecomTieredObject - moves tiered object to another pool during decommissioning.
 func (er erasureObjects) DecomTieredObject(ctx context.Context, bucket, object string, fi FileInfo, opts ObjectOptions) error {
+	if !opts.NoLock {
+		lk := er.NewNSLock(bucket, object)
+		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+		if err != nil {
+			return err
+		}
+		defer lk.Unlock(lkctx)
+		ctx = lkctx.Context()
+	}
+	if opts.DataMovement && decommissionVersionID(fi) == nullVersionID {
+		if kept, err := retainedMovementVersion(ctx, &er, bucket, fi); err != nil || !kept.ModTime.IsZero() {
+			return err
+		}
+	}
+
 	if opts.UserDefined == nil {
 		opts.UserDefined = make(map[string]string)
 	}
