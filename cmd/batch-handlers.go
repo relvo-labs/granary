@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -87,16 +88,68 @@ func (r *BatchJobReplicateV1) RedactSensitive() {
 	if r == nil {
 		return
 	}
-	if r.Target.Creds.SecretKey != "" {
-		r.Target.Creds.SecretKey = redactedText
-	}
-	if r.Target.Creds.SessionToken != "" {
-		r.Target.Creds.SessionToken = redactedText
-	}
+	r.Source.Endpoint = redactEndpoint(r.Source.Endpoint)
+	r.Source.Creds.redactSensitive()
+	r.Target.Endpoint = redactEndpoint(r.Target.Endpoint)
+	r.Target.Creds.redactSensitive()
+	r.Flags.Notify.redactSensitive()
 }
 
 // RedactSensitive will redact any sensitive information in b.
-func (r *BatchJobKeyRotateV1) RedactSensitive() {}
+func (r *BatchJobKeyRotateV1) RedactSensitive() {
+	if r == nil {
+		return
+	}
+	r.Flags.Notify.redactSensitive()
+}
+
+func (c *BatchJobReplicateCredentials) redactSensitive() {
+	if c.SecretKey != "" {
+		c.SecretKey = redactedText
+	}
+	if c.SessionToken != "" {
+		c.SessionToken = redactedText
+	}
+}
+
+func (b *BatchJobNotification) redactSensitive() {
+	b.Endpoint = redactEndpoint(b.Endpoint)
+	if b.Token != "" {
+		b.Token = redactedText
+	}
+}
+
+// endpointScheme matches the scheme of an endpoint, also a repeated one or one
+// with a wrong number of slashes. "http:" alone can be a host without a port.
+var endpointScheme = regexp.MustCompile(`^(?i:(?:https?:)?//+(?:https?://+)*|https?:/)`)
+
+// redactEndpoint hides user:password@ in an endpoint, with or without a scheme.
+// The user name is hidden as well, it may be an API token. Everything else is
+// returned as is.
+func redactEndpoint(endpoint string) string {
+	if !strings.Contains(endpoint, "@") && !strings.Contains(endpoint, "%40") {
+		return endpoint
+	}
+	scheme := endpointScheme.FindString(endpoint)
+	rest := endpoint[len(scheme):]
+	if s, r, ok := strings.Cut(rest, "://"); ok && scheme == "" && !strings.ContainsAny(s, ":/?#@") {
+		// Not a supported scheme, it may be part of the credentials.
+		rest = r
+	}
+	if u, err := url.Parse("http://" + rest); err != nil || u.Host == "" {
+		// Unusable as an endpoint, there is no telling where credentials are.
+		return redactedText
+	}
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at <= 0 {
+		return endpoint
+	}
+	return scheme + redactedText + rest[at:]
+}
 
 func notifyEndpoint(ctx context.Context, ri *batchJobInfo, endpoint, token string) error {
 	if endpoint == "" {

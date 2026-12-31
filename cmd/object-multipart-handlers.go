@@ -42,7 +42,6 @@ import (
 	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/config/dns"
-	"github.com/relvo-labs/granary/internal/config/storageclass"
 	"github.com/relvo-labs/granary/internal/crypto"
 	"github.com/relvo-labs/granary/internal/etag"
 	"github.com/relvo-labs/granary/internal/event"
@@ -80,6 +79,12 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		return
 	}
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -95,14 +100,6 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
 		AutoEncrypt: globalAutoEncryption,
 	})
-
-	// Validate storage class metadata if present
-	if sc := r.Header.Get(xhttp.AmzStorageClass); sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
-	}
 
 	// Extract metadata that needs to be saved.
 	metadata, err := extractMetadataFromReq(ctx, r)
@@ -190,7 +187,7 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms)
+	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{replica: replica})
 	if s3Err == ErrNone && retentionMode.Valid() {
 		metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 		metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
@@ -1044,7 +1041,18 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		return
 	}
 
-	if _, _, _, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone); s3Err != ErrNone {
+	// Completion writes the version selected at initiation, regardless of any
+	// versionId query on this request (the replication SDK sends none).
+	var lockOpts ObjectOptions
+	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled {
+		upload, err := objectAPI.GetMultipartInfo(ctx, bucket, object, uploadID, ObjectOptions{})
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		lockOpts.VersionID = upload.VersionID
+	}
+	if _, _, _, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{opts: &lockOpts}); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}

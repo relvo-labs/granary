@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/klauspost/cpuid/v2"
 	"github.com/minio/minio-go/v7"
@@ -2011,4 +2013,163 @@ func TestParquetInputSchemaCSV(t *testing.T) {
 			}
 		})
 	}
+}
+
+type panicResponseWriter struct {
+	*httptest.ResponseRecorder
+	partial bool
+	writes  int
+	flushes int
+}
+
+func (w *panicResponseWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.partial && w.writes == 1 {
+		w.ResponseRecorder.Write(p[:3])
+		panic("synthetic partial write failure")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *panicResponseWriter) Flush() {
+	w.flushes++
+	if !w.partial && w.flushes == 1 {
+		panic("synthetic flush failure")
+	}
+	w.ResponseRecorder.Flush()
+}
+
+func TestMessageWriterPanic(t *testing.T) {
+	stats := newStatsMessage(0, 0, 0)
+	for _, tt := range []struct {
+		name    string
+		partial bool
+		want    []byte
+		flushes int
+	}{
+		{"partial-write", true, stats[:3], 0},
+		{"flush", false, stats, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				response := &panicResponseWriter{ResponseRecorder: httptest.NewRecorder(), partial: tt.partial}
+				writer := newMessageWriter(response, nil)
+				// Finish retains the same return flow once the worker signals done.
+				if err := writer.Finish(0, 0); err != nil {
+					t.Fatal(err)
+				}
+				if response.writes != 1 || response.flushes != tt.flushes || !bytes.Equal(response.Body.Bytes(), tt.want) {
+					t.Fatalf("writes=%d flushes=%d body=%q, want one write, %d flushes, body=%q",
+						response.writes, response.flushes, response.Body.Bytes(), tt.flushes, tt.want)
+				}
+			})
+		})
+	}
+}
+
+func TestMessageWriterFinishesWhileLogBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		finish func(*messageWriter) error
+	}{
+		{"Finish", func(w *messageWriter) error { return w.Finish(0, 0) }},
+		{"FinishWithError", func(w *messageWriter) error {
+			if err := w.FinishWithError("InternalError", "test"); err != nil {
+				return err
+			}
+			// FinishWithError leaves the unbuffered queue open. Only the
+			// completion signal can release a producer after the worker exits.
+			if err := w.SendRecord(new(bytes.Buffer)); err == nil {
+				return fmt.Errorf("expected SendRecord to report that the writer is done")
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logging := make(chan struct{})
+				release := make(chan struct{})
+				defer close(release)
+				w := &messageWriter{
+					writer:    &panicResponseWriter{ResponseRecorder: httptest.NewRecorder()},
+					payloadCh: make(chan *bytes.Buffer),
+					errCh:     make(chan []byte),
+					doneCh:    make(chan struct{}),
+				}
+				go w.start(func() {
+					close(logging)
+					<-release
+				})
+				finished := make(chan error, 1)
+				go func() { finished <- tc.finish(w) }()
+
+				<-logging
+				synctest.Wait()
+				select {
+				case err := <-finished:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("finish is waiting on the blocked logger")
+				}
+			})
+		})
+	}
+}
+
+func TestMessageWriterPanicLogBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := func(logPanic func()) <-chan struct{} {
+			t.Helper()
+			w := &messageWriter{
+				writer:    &panicResponseWriter{ResponseRecorder: httptest.NewRecorder()},
+				payloadCh: make(chan *bytes.Buffer),
+				doneCh:    make(chan struct{}),
+			}
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				w.start(logPanic)
+			}()
+			if err := w.Finish(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			return exited
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		first := start(func() {
+			close(entered)
+			<-release
+			panic("synthetic log target failure")
+		})
+		<-entered
+		func() {
+			defer close(release)
+			logged := make(chan struct{})
+			second := start(func() { close(logged) })
+			synctest.Wait()
+			select {
+			case <-second:
+			default:
+				t.Error("another writer did not exit while the log target was blocked")
+			}
+			select {
+			case <-logged:
+				t.Error("another writer logged while the log target was blocked")
+			default:
+			}
+		}()
+		<-first
+
+		logged := make(chan struct{})
+		<-start(func() { close(logged) })
+		select {
+		case <-logged:
+		default:
+			t.Error("panic logging did not resume after the log target exited")
+		}
+	})
 }

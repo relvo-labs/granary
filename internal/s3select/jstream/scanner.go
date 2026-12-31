@@ -1,6 +1,7 @@
 package jstream
 
 import (
+	"errors"
 	"io"
 	"sync/atomic"
 )
@@ -19,14 +20,17 @@ type scanner struct {
 	end       int64
 	buf       [chunk + 1]byte // internal buffer (with a lookback size of 1)
 	nbuf      [chunk]byte     // next internal buffer
+	done      chan struct{}   // closed when decoding finishes
 	fillReq   chan struct{}
 	fillReady chan int64
 	readerErr error // underlying reader error, if any
+	panicErr  error // published with end when a read panics
 }
 
 func newScanner(r io.Reader) *scanner {
 	sr := &scanner{
 		end:       maxInt,
+		done:      make(chan struct{}),
 		fillReq:   make(chan struct{}),
 		fillReady: make(chan int64),
 	}
@@ -35,11 +39,19 @@ func newScanner(r io.Reader) *scanner {
 		var rpos int64 // total bytes read into buffer
 
 		defer func() {
+			if recover() != nil {
+				sr.panicErr = errors.New("panic while reading JSON input")
+			}
 			atomic.StoreInt64(&sr.end, rpos)
 			close(sr.fillReady)
 		}()
 
-		for range sr.fillReq {
+		for {
+			select {
+			case <-sr.done:
+				return
+			case <-sr.fillReq:
+			}
 		scan:
 			n, err := r.Read(sr.nbuf[:])
 
@@ -48,15 +60,24 @@ func newScanner(r io.Reader) *scanner {
 				case io.EOF: // reader is exhausted
 					return
 				case nil: // no data and no error, retry fill
-					goto scan
+					select {
+					case <-sr.done:
+						return
+					default:
+						goto scan
+					}
 				default: // unexpected reader error
 					sr.readerErr = err
 					return
 				}
 			}
 
-			rpos += int64(n)
-			sr.fillReady <- int64(n)
+			select {
+			case <-sr.done:
+				return
+			case sr.fillReady <- int64(n):
+				rpos += int64(n)
+			}
 		}
 	}()
 
@@ -93,7 +114,7 @@ func (s *scanner) next() byte {
 		s.ipos = 1                     // move to beginning of internal buffer
 
 		// request next fill to be prepared
-		if s.end == maxInt {
+		if atomic.LoadInt64(&s.end) == maxInt {
 			s.fillReq <- struct{}{}
 		}
 	}

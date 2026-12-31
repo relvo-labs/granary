@@ -7,10 +7,12 @@ package cmd
 
 import (
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/relvo-labs/granary/internal/auth"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
 
@@ -87,20 +89,18 @@ func TestAPIWriteVersionIDReplicationContentCompatibility(t *testing.T) {
 						header.Set(xhttp.AmzBucketReplicationStatus, status)
 					}
 					rec := putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, before.Name)+"?versionId="+before.VersionID, []byte("replaced"), header, user)
-					if status == "REPLICA" || lock == "GOVERNANCE" {
-						if rec.Code != http.StatusOK {
-							t.Fatalf("replication HTTP %d: %s", rec.Code, rec.Body.String())
-						}
-						after, err := obj.GetObjectInfo(t.Context(), bucket, before.Name, ObjectOptions{VersionID: before.VersionID})
-						if err != nil || after.VersionID != before.VersionID || after.ETag != getMD5Hash([]byte("replaced")) {
-							t.Fatalf("replication did not preserve content/version behavior: %v", err)
-						}
-						writeVersionUnchanged(t, obj, bucket, after, 1)
-					} else {
-						if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
-							t.Errorf("HTTP %d: %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
-						}
-						writeVersionUnchanged(t, obj, bucket, before, 1)
+					// Authorized replication may not replace protected content (#178).
+					if rec.Code != http.StatusBadRequest || apiErrorCode(t, rec) != "InvalidRequest" {
+						t.Errorf("HTTP %d: %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
+					}
+					writeVersionUnchanged(t, obj, bucket, before, 1)
+					after, err := obj.GetObjectInfo(t.Context(), bucket, before.Name, ObjectOptions{VersionID: before.VersionID})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(objectlock.GetObjectRetentionMeta(after.UserDefined), objectlock.GetObjectRetentionMeta(before.UserDefined)) ||
+						objectlock.GetObjectLegalHoldMeta(after.UserDefined) != objectlock.GetObjectLegalHoldMeta(before.UserDefined) {
+						t.Errorf("lock changed: before=%v after=%v", before.UserDefined, after.UserDefined)
 					}
 				})
 			}

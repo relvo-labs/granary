@@ -43,6 +43,7 @@ type Reader struct {
 
 	exitReader chan struct{}
 	readerWg   sync.WaitGroup
+	closeErr   error // written by onReaderExit, read after readerWg.Wait
 }
 
 // Read - reads single record.
@@ -79,7 +80,7 @@ func (r *Reader) Close() error {
 		r.exitReader = nil
 		r.input = nil
 	}
-	return nil
+	return r.closeErr
 }
 
 // startReader will start a reader that accepts input from r.input.
@@ -89,6 +90,12 @@ func (r *Reader) Close() error {
 // On errors, r.err will be set. This should only be accessed after r.decoded has been closed.
 func (r *Reader) startReader() {
 	defer r.onReaderExit()
+	defer func() {
+		if recover() != nil {
+			err := errors.New("panic while decoding SIMD JSON input")
+			r.err = &err
+		}
+	}()
 	var tmpObj simdjson.Object
 	for {
 		var in simdjson.Stream
@@ -166,13 +173,20 @@ func NewReader(readCloser io.ReadCloser, args *json.ReaderArgs) *Reader {
 		exitReader: make(chan struct{}),
 	}
 	r.onReaderExit = func() {
+		defer r.readerWg.Done()
 		close(r.decoded)
-		readCloser.Close()
+		func() {
+			defer func() {
+				if recover() != nil {
+					r.closeErr = errors.New("panic while closing SIMD JSON input")
+				}
+			}()
+			readCloser.Close()
+		}()
 		for range r.input {
 			// Read until EOF trickles through.
 			// Otherwise, we risk the decoder hanging.
 		}
-		r.readerWg.Done()
 	}
 
 	// We cannot reuse as we are sending parsed objects elsewhere.
@@ -216,7 +230,14 @@ func newLineLimitReader(r io.Reader, limit int) *lineLimitReader {
 	return &lineLimitReader{r: r, limit: limit}
 }
 
-func (l *lineLimitReader) Read(p []byte) (int, error) {
+func (l *lineLimitReader) Read(p []byte) (count int, readErr error) {
+	// ParseNDStream invokes this adapter in a goroutine owned by simdjson.
+	defer func() {
+		if recover() != nil {
+			l.err = errors.New("panic while reading SIMD JSON input")
+			count, readErr = 0, l.err
+		}
+	}()
 	if l.err != nil {
 		return 0, l.err
 	}
