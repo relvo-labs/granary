@@ -606,6 +606,83 @@ func TestAPIInternalDirObjectNameAllowed(t *testing.T) {
 	})
 }
 
+// TestAPIInternalDirObjectNameListing covers listing a single key, which looks
+// up the prefix as an object first.
+func TestAPIInternalDirObjectNameListing(t *testing.T) {
+	execInternalDirTest(t, func(t *testing.T, obj ObjectLayer, bucket string, router http.Handler, user auth.Credentials) {
+		type listing struct {
+			XMLName  xml.Name
+			Contents []struct{ Key, ETag string }
+			Version  []struct{ Key, ETag string }
+		}
+		list := func(t *testing.T, kind, prefix string, maxKeys, want int, cred auth.Credentials) (keys []string) {
+			t.Helper()
+			rec := mpReplicaDo(t, router, http.MethodGet, fmt.Sprintf("/%s?%s&max-keys=%d&prefix=%s", bucket, kind, maxKeys, url.QueryEscape(prefix)), nil, nil, cred)
+			if rec.Code != want {
+				t.Errorf("%s prefix=%s max-keys=%d: HTTP %d, want %d: %s", kind, prefix, maxKeys, rec.Code, want, rec.Body.String())
+			}
+			if rec.Code != http.StatusOK {
+				return nil
+			}
+			var res listing
+			if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range append(res.Contents, res.Version...) {
+				keys = append(keys, o.Key)
+			}
+			return keys
+		}
+		const v1, v2, v2m, versions = "encoding-type=url", "list-type=2", "list-type=2&metadata=true", "versions"
+		kinds := []string{v1, v2, v2m, versions, v1 + "&delimiter=/", v2 + "&delimiter=/"}
+
+		// The folder is not in the prefixes that this user may list.
+		setTaggingTestPolicy(t, bucket, user, strings.ReplaceAll(`
+			{"Effect":"Allow","Action":["s3:ListBucket","s3:ListBucketVersions"],"Resource":["arn:aws:s3:::BUCKET"],"Condition":{"StringLike":{"s3:prefix":["secret_*","missing_*"]}}}`, "BUCKET", bucket))
+		for _, kind := range kinds {
+			t.Run("restricted/"+kind, func(t *testing.T) {
+				for _, prefix := range []string{"secret", internalDirMarker} {
+					list(t, kind, prefix, 1, http.StatusForbidden, user)
+				}
+				for _, prefix := range []string{internalDirName, "secret__XLD", internalDirName + "/", internalDirName + "/x", "missing" + globalDirSuffix} {
+					for _, maxKeys := range []int{1, 2, 1000} {
+						if keys := list(t, kind, prefix, maxKeys, http.StatusOK, user); len(keys) != 0 {
+							t.Errorf("prefix=%s max-keys=%d returned %q", prefix, maxKeys, keys)
+						}
+					}
+				}
+			})
+		}
+
+		for _, object := range []string{"both", "both/", "folder/", "similar" + globalDirSuffix + "/", "similar" + globalDirSuffix + ".txt"} {
+			internalDirPut(t, obj, bucket, object, object, nil)
+		}
+		for _, kind := range []string{v1, v2, v2m, versions} {
+			t.Run("allowed/"+kind, func(t *testing.T) {
+				for prefix, want := range map[string]string{
+					"":                                "both",
+					"bo":                              "both",
+					"both":                            "both",
+					"both/":                           "both/",
+					"fold":                            "folder/",
+					"folder":                          "folder/",
+					"folder/":                         "folder/",
+					"plain":                           "plain",
+					"similar" + globalDirSuffix:       "similar" + globalDirSuffix + ".txt",
+					"similar" + globalDirSuffix + "/": "similar" + globalDirSuffix + "/",
+				} {
+					if keys := list(t, kind, prefix, 1, http.StatusOK, globalActiveCred); !slices.Equal(keys, []string{want}) {
+						t.Errorf("prefix=%s returned %q, want %q", prefix, keys, want)
+					}
+				}
+				if keys := list(t, kind, "none", 1, http.StatusOK, globalActiveCred); len(keys) != 0 {
+					t.Errorf("prefix=none returned %q", keys)
+				}
+			})
+		}
+	})
+}
+
 // TestAPIInternalDirObjectNameReplication replicates a directory object and its
 // deletion to a target that rejects internal names.
 func TestAPIInternalDirObjectNameReplication(t *testing.T) {
