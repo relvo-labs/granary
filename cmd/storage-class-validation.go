@@ -42,8 +42,20 @@ func validatedStorageClass(sources ...map[string][]string) (string, error) {
 	return class, nil
 }
 
+// validateRequestStorageClass validates the class in the header and query. AWS
+// SDKs repeat signed headers in presigned V2 queries. Such a copy isn't a second
+// class: the signature covers the equal header, which is the value stored (#248).
 func validateRequestStorageClass(r *http.Request) error {
-	_, err := validatedStorageClass(r.Header, r.URL.Query())
+	query := r.URL.Query()
+	if _, ok := query[xhttp.AmzAccessKeyID]; ok {
+		for name, values := range query {
+			if strings.EqualFold(name, xhttp.AmzStorageClass) && isSignedHeaderV2(http.CanonicalHeaderKey(name), values, r.Header) {
+				delete(query, name)
+				break // any further copy is ambiguous
+			}
+		}
+	}
+	_, err := validatedStorageClass(r.Header, query)
 	return err
 }
 

@@ -26,6 +26,10 @@ Granary does not scan raw PAX records before standard-library parsing. POST and 
 select the stored class and cannot supply its policy condition; only the effective form/entry or Extract outer-header
 value does. PUT and multipart initialization continue to support valid query metadata.
 
+A class in both the header and the query is rejected, even if both are equal. Presigned V2 URLs are the exception:
+AWS SDKs repeat signed headers in the query of such URLs, so one query parameter with exactly the value of the signed
+header is accepted (#248).
+
 ## Storage usage
 
 The selection of varying data and parity drives has a direct impact on the drive space usage. With storage class, you can optimize for high

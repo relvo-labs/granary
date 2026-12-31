@@ -1108,3 +1108,37 @@ func TestStorageClassExtractConcurrentEntries(t *testing.T) {
 		}
 	}})
 }
+
+// An SDK repeats signed headers in a presigned V2 query. Only that exact copy
+// isn't counted as a second class (#248).
+func TestStorageClassPresignedV2SignedHeaderCopy(t *testing.T) {
+	const (
+		v2  = "AWSAccessKeyId=key&Expires=1&Signature=sig&"
+		rrs = "REDUCED_REDUNDANCY"
+	)
+	for name, tc := range map[string]struct {
+		query  string
+		header []string
+		ok     bool
+	}{
+		"copy":              {v2 + "x-amz-storage-class=" + rrs, []string{rrs}, true},
+		"copy-canonical":    {v2 + "X-Amz-Storage-Class=" + rrs, []string{rrs}, true},
+		"other-value":       {v2 + "x-amz-storage-class=STANDARD", []string{rrs}, false},
+		"invalid":           {v2 + "x-amz-storage-class=GLACIER", []string{"GLACIER"}, false},
+		"space":             {v2 + "x-amz-storage-class=+" + rrs, []string{" " + rrs}, false},
+		"repeated-query":    {v2 + "x-amz-storage-class=" + rrs + "&x-amz-storage-class=" + rrs, []string{rrs}, false},
+		"two-letter-cases":  {v2 + "x-amz-storage-class=" + rrs + "&X-Amz-Storage-Class=" + rrs, []string{rrs}, false},
+		"repeated-header":   {v2 + "x-amz-storage-class=" + rrs, []string{rrs, rrs}, false},
+		"unsigned":          {"x-amz-storage-class=" + rrs, []string{rrs}, false},
+		"presigned-v4":      {"X-Amz-Credential=key&X-Amz-Signature=sig&x-amz-storage-class=" + rrs, []string{rrs}, false},
+		"other-name-casing": {"awsaccesskeyid=key&x-amz-storage-class=" + rrs, []string{rrs}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/bucket/object?"+tc.query, nil)
+			r.Header["X-Amz-Storage-Class"] = tc.header
+			if err := validateRequestStorageClass(r); (err == nil) != tc.ok {
+				t.Fatalf("validation error = %v, want accepted = %v", err, tc.ok)
+			}
+		})
+	}
+}
