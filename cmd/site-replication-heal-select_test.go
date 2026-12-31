@@ -95,16 +95,18 @@ func TestBucketMetadataSetCreatedAt(t *testing.T) {
 			b.SetCreatedAt(at(3))
 			b.TaggingConfigXML = []byte("<Tagging/>")
 			b.VersioningConfigXML = enabledBucketVersioningConfig
+			b.ObjectLockConfigXML = enabledBucketObjectLockConfig
 			b.EncryptionConfigUpdatedAt = at(4) // removed
 			b.defaultTimestamps()
 			b.SetCreatedAt(created)
 			for setting, tc := range map[string]struct{ got, want time.Time }{
-				"created":    {b.Created, created},
-				"never made": {b.PolicyConfigUpdatedAt, created},
-				"quota":      {b.QuotaConfigUpdatedAt, created},
-				"with value": {b.TaggingConfigUpdatedAt, at(3)},
-				"removed":    {b.EncryptionConfigUpdatedAt, at(4)},
-				"versioning": {b.VersioningConfigUpdatedAt, created},
+				"created":     {b.Created, created},
+				"never made":  {b.PolicyConfigUpdatedAt, created},
+				"quota":       {b.QuotaConfigUpdatedAt, created},
+				"with value":  {b.TaggingConfigUpdatedAt, at(3)},
+				"removed":     {b.EncryptionConfigUpdatedAt, at(4)},
+				"versioning":  {b.VersioningConfigUpdatedAt, created},
+				"object lock": {b.ObjectLockConfigUpdatedAt, created},
 			} {
 				if !tc.got.Equal(tc.want) {
 					t.Errorf("%s: %s, want %s", setting, tc.got, tc.want)
