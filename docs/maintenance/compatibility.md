@@ -624,16 +624,18 @@ do so when asked by a newer release, so upgrade all sites. Buckets without
 Object Lock are deleted as before.
 
 The sites then differ until this is resolved. `mc admin replicate status`
-reports a mismatch for the bucket: one site has it, the other has marked it as
-deleted. The deletion is tried again about every 30 seconds. The site that
-deleted the bucket logs `unable to delete bucket` with the name of the site that
-kept it, and the latter logs `Bucket not empty`. Other buckets are not affected.
+reports a mismatch for the bucket: some sites have it, others have marked it as
+deleted. The deletion is tried again about every 30 seconds by one of the sites
+that have deleted the bucket. With more than two sites, this is not always the
+one that received the request to delete it. That site logs `unable to delete
+bucket` with the name of each site that kept it, and the latter log `Bucket not
+empty`. Other buckets are not affected.
 
 First find out which site is right, then:
 
 1. Save the bucket policy, default retention and other settings of the bucket
    that was kept.
-2. Create the bucket again, with Object Lock, on the site that deleted it. This
+2. Create the bucket again, with Object Lock, on a site that deleted it. This
    is also needed to delete the bucket everywhere: versions deleted before that
    are no longer listed, but wait for the other site and keep the bucket from
    becoming empty.
