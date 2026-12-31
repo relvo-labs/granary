@@ -54,6 +54,8 @@ func newPeerDeleteBed(t *testing.T) *peerDeleteBed {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without a health check the site is taken for offline after a while.
+	registerHealthCheckRouter(bed.router)
 	server := httptest.NewServer(bed.router)
 	c := &globalSiteReplicationSys
 	c.Lock()
@@ -175,7 +177,8 @@ func (b *peerDeleteBed) empty(t *testing.T, bucket string) {
 }
 
 func isPeerNotEmpty(err error) bool {
-	return errors.As(err, &BucketNotEmpty{}) || madmin.ToErrorResponse(err).Code == "BucketNotEmpty"
+	var resp madmin.ErrorResponse
+	return errors.As(err, &BucketNotEmpty{}) || errors.As(err, &resp) && resp.Code == "BucketNotEmpty"
 }
 
 // peerDeleteContents fill a bucket. All of them must survive in a bucket with
@@ -478,8 +481,8 @@ func TestPeerDeleteBucketObjectLockDNS(t *testing.T) {
 			b.empty(t, bucket)
 			before := b.state(t, bucket)
 			globalDNSConfig = &peerDeleteDNS{err: errors.New("synthetic DNS failure")}
-			if err := b.delete(t, bucket, op); err == nil {
-				t.Error("DNS error was not reported")
+			if err := b.delete(t, bucket, op); err == nil || !strings.Contains(err.Error(), "synthetic DNS failure") {
+				t.Errorf("result %v, want the DNS error", err)
 			}
 			b.unchanged(t, bucket, before)
 		})
@@ -628,7 +631,7 @@ func TestHealDeletedBucketRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = c.healBucket(t.Context(), b.obj, buckets[0], info); err == nil || !strings.Contains(err.Error(), "site-1") || !strings.Contains(err.Error(), "site-3") {
+	if err = c.healBucket(t.Context(), b.obj, buckets[0], info); !isPeerNotEmpty(err) || !strings.Contains(err.Error(), "site-1") || !strings.Contains(err.Error(), "site-3") {
 		t.Errorf("healing reported %v", err)
 	}
 	status, err := c.SiteReplicationStatus(t.Context(), b.obj, madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, EntityValue: buckets[0], ShowDeleted: true})
@@ -701,8 +704,8 @@ func TestHealDeletedBucketObjectLock(t *testing.T) {
 					return
 				}
 				for range 3 {
-					if err := c.healBucket(t.Context(), b.obj, bucket, info); err == nil {
-						t.Error("healing did not report the bucket")
+					if err := c.healBucket(t.Context(), b.obj, bucket, info); !isPeerNotEmpty(err) {
+						t.Errorf("healing reported %v, want BucketNotEmpty", err)
 					}
 					b.unchanged(t, bucket, before)
 				}
