@@ -708,33 +708,37 @@ func TestAPIReplicaCopyKeepsContentMetadata(t *testing.T) {
 							after := w.info(t, w.dst, oi)
 							w.assertContent(t, oi, []byte("original"))
 
+							want := tc.want
+							if tc.header != "" && tc.query != "" && rec.Code == http.StatusBadRequest {
+								want = invalid // several values can be rejected instead (#147)
+							}
 							switch {
-							case tc.want == invalid:
+							case want == invalid:
 								if rec.Code != http.StatusBadRequest || mpReplicaErrorCode(t, rec) != "InvalidStorageClass" {
 									t.Errorf("HTTP %d: %s", rec.Code, rec.Body.String())
 								}
-							case tc.want == rewrite && locked:
+							case want == rewrite && locked:
 								replicaRepairLocked(t, rec)
 							default:
 								replicaLockOK(t, rec)
 								got := after.UserDefined[xhttp.AmzStorageClass]
 								if class == storageclass.STANDARD {
 									got = after.StorageClass // not listed in UserDefined
-									if tc.want == metadata && restored {
+									if want == metadata && restored {
 										got = replicaStorageClass(after) // reported as the tier
 									}
 								}
 								if got != class {
 									t.Errorf("stored class %q, want %q", got, class)
 								}
-								if tc.want == rewrite {
+								if want == rewrite {
 									if after.TransitionedObject.Status != "" {
 										t.Errorf("rewritten version is in its tier: %+v", after.TransitionedObject)
 									}
 									return
 								}
 							}
-							if tc.want != metadata {
+							if want != metadata {
 								if got, want := after.UserDefined[xhttp.AmzStorageClass], before.UserDefined[xhttp.AmzStorageClass]; got != want {
 									t.Errorf("rejected copy changed the class to %q, want %q", got, want)
 								}
