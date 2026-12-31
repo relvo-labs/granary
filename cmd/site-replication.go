@@ -48,6 +48,7 @@ import (
 	"github.com/relvo-labs/granary/internal/auth"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	sreplication "github.com/relvo-labs/granary/internal/bucket/replication"
+	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/logger"
 )
 
@@ -917,21 +918,17 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 		return wrapSRErr(c.annotateErr(makeBucketWithVersion, errBucketSettingsUnreadable))
 	}
 
-	created := meta.Created
 	meta.SetCreatedAt(opts.CreatedAt)
-	// The same applies to Object Lock without a default retention. If the
-	// bucket was created without it, keep the time so that it is healed there.
-	if opts.LockEnabled && meta.ObjectLockConfigUpdatedAt.Equal(created) &&
-		(len(meta.ObjectLockConfigXML) == 0 || bytes.Equal(meta.ObjectLockConfigXML, enabledBucketObjectLockConfig)) {
-		meta.ObjectLockConfigUpdatedAt = meta.Created
-	}
 
-	// Keep excluded prefixes and a default retention.
+	// Keep excluded prefixes and a default retention. Settings that are added
+	// here do not count as a change, those of other sites may be older.
 	if !meta.versioningConfig.Enabled() {
 		meta.VersioningConfigXML = enabledBucketVersioningConfig
+		meta.VersioningConfigUpdatedAt = meta.Created
 	}
 	if opts.LockEnabled && !meta.ObjectLocking() {
 		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
+		meta.ObjectLockConfigUpdatedAt = meta.Created
 	}
 
 	if err := meta.Save(context.Background(), objAPI); err != nil {
@@ -1731,11 +1728,18 @@ func (c *SiteReplicationSys) PeerBucketTaggingHandler(ctx context.Context, bucke
 // PeerBucketObjectLockConfigHandler - sets object lock on local bucket.
 func (c *SiteReplicationSys) PeerBucketObjectLockConfigHandler(ctx context.Context, bucket string, objectLockData *string, updatedAt time.Time) error {
 	if objectLockData != nil {
-		// skip overwrite if local update is newer than peer update. The time of
-		// a setting that was not changed since the bucket was created is not an update.
+		// skip overwrite if local update is newer than peer update. A setting with
+		// the creation time was made with the bucket and is not an update: it is
+		// replaced by any change, and itself only replaces Object Lock without a
+		// default retention that was not changed either.
 		if !updatedAt.IsZero() {
-			if _, updateTm, err := globalBucketMetadataSys.GetObjectLockConfig(bucket); err == nil && updateTm.After(updatedAt) {
-				if createdAt, err := globalBucketMetadataSys.CreatedAt(bucket); err != nil || !updateTm.Equal(createdAt) {
+			if cfg, updateTm, err := globalBucketMetadataSys.GetObjectLockConfig(bucket); err == nil {
+				createdAt, err := globalBucketMetadataSys.CreatedAt(bucket)
+				if err != nil {
+					return wrapSRErr(err)
+				}
+				changed := !updateTm.Equal(createdAt)
+				if changed && updateTm.After(updatedAt) || updatedAt.Equal(createdAt) && (changed || cfg.Rule != nil) {
 					return nil
 				}
 			}
@@ -1968,9 +1972,12 @@ func (c *SiteReplicationSys) syncToAllPeers(ctx context.Context, addOpts madmin.
 			}
 		}
 
-		// Replicate object-lock config if present.
+		// Replicate object-lock config if present. Object Lock without a default
+		// retention was already enabled by MakeBucketHook. If it was not changed
+		// since the bucket was created, it must not replace a retention elsewhere.
 		objLockCfgData, tm := meta.ObjectLockConfigXML, meta.ObjectLockConfigUpdatedAt
-		if len(objLockCfgData) > 0 {
+		initialLock := tm.Equal(meta.Created) && bytes.Equal(objLockCfgData, enabledBucketObjectLockConfig)
+		if len(objLockCfgData) > 0 && !initialLock {
 			objLockStr := base64.StdEncoding.EncodeToString(objLockCfgData)
 			err = c.BucketMetaHook(ctx, madmin.SRBucketMeta{
 				Type:             madmin.SRBucketMetaTypeObjectLockConfig,
@@ -5012,11 +5019,29 @@ func (c *SiteReplicationSys) healOLockConfigMetadata(ctx context.Context, objAPI
 		}
 	}
 
+	versioned := func(dID string, status *string) bool {
+		if dID == globalDeploymentID() { // may have been healed just before
+			vcfg, _, err := globalBucketMetadataSys.GetVersioningConfig(bucket)
+			return err == nil && vcfg.Enabled() && !vcfg.PrefixesExcluded()
+		}
+		if status == nil {
+			return false
+		}
+		vcfg, err := versioning.ParseConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(*status)))
+		return err == nil && vcfg.Enabled() && !vcfg.PrefixesExcluded()
+	}
 	for dID, bStatus := range bs {
 		if !bStatus.OLockConfigMismatch {
 			continue
 		}
 		if isBucketMetadataEqual(latestObjLockConfig, bStatus.meta.ObjectLockConfig) {
+			continue
+		}
+		// Object Lock needs versioning of the whole bucket. A site that has none
+		// adds it itself, then this is healed in the next round.
+		if !versioned(dID, bStatus.meta.Versioning) {
+			replLogOnceIf(ctx, fmt.Errorf("Object Lock settings of bucket %s were not healed on peer %s, versioning is missing, suspended or excludes prefixes there",
+				bucket, info.Sites[dID].Name), "heal-olock-versioning-"+dID+"-"+bucket)
 			continue
 		}
 		if dID == globalDeploymentID() {

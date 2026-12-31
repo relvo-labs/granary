@@ -195,6 +195,7 @@ func (b *BucketMetadata) SetCreatedAt(createdAt time.Time) {
 			{len(b.EncryptionConfigXML) == 0, &b.EncryptionConfigUpdatedAt},
 			{len(b.QuotaConfigJSON) == 0, &b.QuotaConfigUpdatedAt},
 			{len(b.VersioningConfigXML) == 0 || bytes.Equal(b.VersioningConfigXML, enabledBucketVersioningConfig), &b.VersioningConfigUpdatedAt},
+			{len(b.ObjectLockConfigXML) == 0 || bytes.Equal(b.ObjectLockConfigXML, enabledBucketObjectLockConfig), &b.ObjectLockConfigUpdatedAt},
 		} {
 			if s.initial && s.updatedAt.Equal(created) {
 				*s.updatedAt = b.Created

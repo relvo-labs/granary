@@ -1028,8 +1028,16 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 		}
 	}
 
-	enc := func(b []byte) *string {
-		if b == nil {
+	// Other sites get only what was imported. The time of the import does not
+	// apply to other settings, they could replace later ones there.
+	imported := func(b []byte, at time.Time) []byte {
+		if !at.Equal(updatedAt) {
+			return nil
+		}
+		return b
+	}
+	enc := func(b []byte, at time.Time) *string {
+		if b = imported(b, at); b == nil {
 			return nil
 		}
 		v := base64.StdEncoding.EncodeToString(b)
@@ -1045,12 +1053,12 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 		// Call site replication hook.
 		if err = globalSiteReplicationSys.BucketMetaHook(ctx, madmin.SRBucketMeta{
 			Bucket:           bucket,
-			Quota:            meta.QuotaConfigJSON,
-			Policy:           meta.PolicyConfigJSON,
-			Versioning:       enc(meta.VersioningConfigXML),
-			Tags:             enc(meta.TaggingConfigXML),
-			ObjectLockConfig: enc(meta.ObjectLockConfigXML),
-			SSEConfig:        enc(meta.EncryptionConfigXML),
+			Quota:            imported(meta.QuotaConfigJSON, meta.QuotaConfigUpdatedAt),
+			Policy:           imported(meta.PolicyConfigJSON, meta.PolicyConfigUpdatedAt),
+			Versioning:       enc(meta.VersioningConfigXML, meta.VersioningConfigUpdatedAt),
+			Tags:             enc(meta.TaggingConfigXML, meta.TaggingConfigUpdatedAt),
+			ObjectLockConfig: enc(meta.ObjectLockConfigXML, meta.ObjectLockConfigUpdatedAt),
+			SSEConfig:        enc(meta.EncryptionConfigXML, meta.EncryptionConfigUpdatedAt),
 			UpdatedAt:        updatedAt,
 		}); err != nil {
 			rpt.SetStatus(bucket, "", err)
