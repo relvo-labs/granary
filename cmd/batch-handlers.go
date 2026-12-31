@@ -234,12 +234,30 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		opts.ServerSideEncryption = encrypt.NewSSE()
 	}
 	slc := strings.Split(srcObjInfo.ETag, "-")
-	if len(slc) == 2 {
+	multipart := len(slc) == 2
+	// As for S3 requests, a multipart upload is treated as content.
+	marker := &folderMarkerWrite{empty: !multipart && srcObjInfo.Size == 0}
+	if isDirObject(tgtObject) && (opts.VersionID == "" || opts.VersionID == nullVersionID) {
+		lockCfg, err := globalBucketObjectLockSys.Get(tgtBucket)
+		if err != nil {
+			return err
+		}
+		if lockCfg.LockEnabled {
+			opts.VersionID = nullVersionID
+			if err = marker.check(ctx, tgtBucket, tgtObject, api.GetObjectInfo, &opts); err != nil {
+				return err
+			}
+		}
+	}
+	if multipart {
 		partsCount, err := strconv.Atoi(slc[1])
 		if err != nil {
 			return err
 		}
-		return r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, opts, partsCount)
+		_, _, err = marker.put(nil, func() (ObjectInfo, error) {
+			return ObjectInfo{}, r.copyWithMultipartfromSource(ctx, api, core, srcObjInfo, opts, partsCount)
+		})
+		return err
 	}
 	gopts := minio.GetObjectOptions{
 		VersionID: srcObjInfo.VersionID,
@@ -258,19 +276,7 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		return err
 	}
 	pReader := NewPutObjReader(hr)
-	marker := &folderMarkerWrite{empty: objInfo.Size == 0}
-	if isDirObject(tgtObject) && (opts.VersionID == "" || opts.VersionID == nullVersionID) {
-		lockCfg, err := globalBucketObjectLockSys.Get(tgtBucket)
-		if err != nil {
-			return err
-		}
-		if lockCfg.LockEnabled {
-			opts.VersionID = nullVersionID
-			if err = marker.check(ctx, tgtBucket, tgtObject, api.GetObjectInfo, &opts); err != nil {
-				return err
-			}
-		}
-	}
+	marker.empty = objInfo.Size == 0 // not only listed as empty
 	_, _, err = marker.put(pReader, func() (ObjectInfo, error) {
 		return api.PutObject(ctx, tgtBucket, tgtObject, pReader, opts)
 	})
@@ -284,9 +290,6 @@ func (r *BatchJobReplicateV1) copyWithMultipartfromSource(ctx context.Context, a
 	tgtObject := srcObjInfo.Name
 	if r.Target.Prefix != "" {
 		tgtObject = pathJoin(r.Target.Prefix, srcObjInfo.Name)
-	}
-	if r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3 {
-		opts.VersionID = ""
 	}
 	var uploadedParts []CompletePart
 	res, err := api.NewMultipartUpload(context.Background(), tgtBucket, tgtObject, opts)

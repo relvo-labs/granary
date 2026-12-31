@@ -631,6 +631,11 @@ replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold
   effect on ordinary writes of a marker.
 - If the stored marker cannot be read, nothing is written and the request fails.
 
+A lifecycle rule can expire a protected marker by adding a delete marker, which
+hides the folder without removing the protected version. Creating the folder
+again then succeeds, but the folder stays hidden until the protection ends and it
+is created again, or the delete marker is removed.
+
 To change the marker, use the retention, legal hold and tagging requests, or wait
 until it is no longer protected. Markers without protection are written as before.
 The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,

@@ -2384,14 +2384,14 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if markerKept {
-		// Describe the stored marker. Nothing was created, so there is no
-		// event and nothing to replicate.
+		// Describe the stored marker, but not its KMS key, which the caller
+		// may not be allowed to know. Nothing was created, so there is no event
+		// and nothing to replicate.
 		switch kind, _ := crypto.IsEncrypted(objInfo.UserDefined); kind {
 		case crypto.S3:
 			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
 		case crypto.S3KMS:
 			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
-			w.Header().Set(xhttp.AmzServerSideEncryptionKmsID, objInfo.KMSKeyID())
 		}
 		objInfo.ETag = getDecryptedETag(r.Header, objInfo, false)
 		setPutObjHeaders(w, objInfo, false, r.Header)
