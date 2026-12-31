@@ -662,8 +662,8 @@ If those nodes are in
 
 - the first erasure set of the first pool, these requests timed out before as well.
 - the erasure set that has the object, they failed before because of missing
-  drives. Only deleting all versions at once, forced deletes of a prefix and
-  deletes of internal files reported success, without the nodes that were down.
+  drives. Only deleting all versions at once and forced deletes of a prefix
+  reported success, without the nodes that were down.
 - any other erasure set, **these requests worked before and fail now**. Exceptions
   are batch expiry, and restoring an object in the first pool. They failed before.
 
@@ -673,14 +673,5 @@ multipart uploads and downloads work or fail as before, apart from the delay
 described above. Deletes and changes work again once more than half of the nodes
 are back.
 
-This includes deletes of files that Granary stores for itself, such as those of
-IAM users, policies and service accounts, site replication and batch jobs. If an
-IAM user can't be removed because of nodes that are down:
-
-- The request fails after about 10 minutes, and 5 more for each service account of
-  the user. **The server that handles it can't authenticate any user but root in the
-  meantime.**
-- **The user can still log in** afterwards, since its files are still there. Remove
-  it again when the nodes are back.
-- Its service accounts can still be stored after that. Check for them and remove
-  them as well.
+Deletes of files that Granary stores for itself, such as those of IAM users, take
+the same locks as before.

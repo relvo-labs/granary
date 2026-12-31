@@ -162,6 +162,11 @@ func (z *erasureServerPools) objectLockGroups(objects []string) []objectLockGrou
 // in any other way than an erasure set does on its own. Names must be encoded,
 // see encodeDirObject.
 func (z *erasureServerPools) newObjectWriteLock(bucket string, objects ...string) objectWriteLocker {
+	if bucket == minioMetaBucket {
+		// Internal files have no protection that an upload could change. Users
+		// couldn't be removed otherwise while nodes of another pool are down.
+		return z.NewNSLock(bucket, objects...)
+	}
 	groups := z.objectLockGroups(objects)
 	if len(groups) == 1 {
 		return z.NewNSLock(bucket, objects...)

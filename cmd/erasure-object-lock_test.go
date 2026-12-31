@@ -1029,6 +1029,22 @@ var objectLockLayouts = []struct {
 	{name: "nodes shared with the first set", nodes: [][][]int{{{0, 1, 2, 3}}, {{3, 4, 5, 6}, {8, 9, 10, 11}}}},
 }
 
+// TestObjectWriteLockInternalFiles checks that files of the server itself are
+// only locked on the nodes of the first set. Otherwise, a user couldn't be
+// removed while nodes of another pool are down.
+func TestObjectWriteLockInternalFiles(t *testing.T) {
+	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
+		f.forEachOtherSet(t, func(t *testing.T, _ *erasureObjects, object string) {
+			if lk, ok := f.z.newObjectWriteLock(lockNodesTestBucket, object).(*objectWriteLock); !ok || len(lk.groups) < 2 {
+				t.Errorf("an object is not locked on the nodes of its set: %v", lk)
+			}
+			if lk, ok := f.z.newObjectWriteLock(minioMetaBucket, object).(*objectWriteLock); ok {
+				t.Errorf("an internal file is locked by %d groups of nodes", len(lk.groups))
+			}
+		})
+	})
+}
+
 // forEachObjectLockLayout runs fn with objects that need all groups. The clock
 // in fn is a fake one. The test fails if fn leaves a goroutine behind.
 func forEachObjectLockLayout(t *testing.T, fn func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool)) {
