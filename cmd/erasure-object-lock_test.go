@@ -1086,6 +1086,30 @@ func (l *objectWriteLock) block(t *testing.T, i int) (unlock func()) {
 	return func() { lk.Unlock(lkctx) }
 }
 
+// delayDenied makes nodes take longer to refuse a write lock. The channel is
+// closed once one for the group has been refused. Its last node must not be in a
+// group before it. Local locks are asked for repeatedly anyway.
+func (f *objectLockFixture) delayDenied(g objectLockGroup, delay time.Duration) <-chan struct{} {
+	waiting := make(chan struct{})
+	if f.nodes == nil {
+		close(waiting)
+		return waiting
+	}
+	last := g.lockers[len(g.lockers)-1].(*lockTestNode)
+	var once sync.Once
+	for _, node := range f.nodes {
+		node.mu.Lock()
+		node.denied = func(dsync.LockArgs) {
+			if node == last {
+				once.Do(func() { close(waiting) })
+			}
+			time.Sleep(delay)
+		}
+		node.mu.Unlock()
+	}
+	return waiting
+}
+
 // testLockTimeout returns a timeout that doesn't adapt, with a short interval
 // between attempts.
 func testLockTimeout(d time.Duration) *dynamicTimeout {
@@ -1100,6 +1124,8 @@ func TestObjectWriteLockOrder(t *testing.T) {
 			forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool) {
 				for blocked := range lk.groups {
 					unblock := lk.block(t, blocked)
+					// The other locks are only held until the nodes have refused this one.
+					waiting := f.delayDenied(lk.groups[blocked], 100*time.Millisecond)
 					ctx, cancel := context.WithCancel(t.Context())
 					if cancelAfter > 0 {
 						time.AfterFunc(cancelAfter, cancel)
@@ -1110,7 +1136,8 @@ func TestObjectWriteLockOrder(t *testing.T) {
 						_, err := lk.GetLock(ctx, testLockTimeout(4*time.Second))
 						done <- err
 					}()
-					time.Sleep(500 * time.Millisecond)
+					<-waiting
+					time.Sleep(10 * time.Millisecond)
 					for i, g := range lk.groups {
 						if i == blocked {
 							continue
@@ -1122,6 +1149,7 @@ func TestObjectWriteLockOrder(t *testing.T) {
 							t.Errorf("waiting for group %d: group %d is locked: %t, want %t", blocked, i, got, want)
 						}
 					}
+					f.delayDenied(lk.groups[blocked], 0)
 					err := <-done
 					if took := time.Since(start); cancelAfter > 0 {
 						if !errors.Is(err, context.Canceled) || took < cancelAfter || took > cancelAfter+50*time.Millisecond {
@@ -1504,15 +1532,41 @@ func TestObjectWriteLockWaitWithNodesDown(t *testing.T) {
 	}
 }
 
-// TestObjectWriteLockWaitOfManyRequests verifies that reads still get their turn if
-// many requests for the object wait, for example because clients try again.
+// TestObjectWriteLockWaitOfManyRequests verifies that reads and uploads still get
+// their turn if many requests for the object wait, or if new ones keep coming, for
+// example because clients try again.
 func TestObjectWriteLockWaitOfManyRequests(t *testing.T) {
-	for i, requests := range []int{1, 2, 4, 8, 16, 1, 2, 4, 8, 16} {
-		distributed := i < 5
-		t.Run(fmt.Sprintf("%d distributed %t", requests, distributed), func(t *testing.T) {
-			f, object := lockWaitFixture(t, distributed)
+	const (
+		wait  = 5 * time.Minute
+		burst = 37 * time.Millisecond // between requests that come together
+	)
+	type load struct {
+		distributed bool
+		requests    int
+		every       time.Duration
+		giveUp      time.Duration // of a client
+		limit       time.Duration // for 99% of reads and uploads
+	}
+	var loads []load
+	for _, requests := range []int{1, 2, 4, 8, 16, 64, 200} {
+		loads = append(loads, load{true, requests, burst, wait, 2 * time.Second})
+	}
+	for _, every := range []time.Duration{3 * time.Second, time.Second, 300 * time.Millisecond} {
+		loads = append(loads, load{true, int(wait / every), every, time.Minute, 2 * time.Second})
+	}
+	// Local locks are asked for repeatedly, so every attempt takes a while.
+	for _, requests := range []int{1, 2, 4, 8, 16} {
+		loads = append(loads, load{false, requests, burst, wait, 4 * time.Second})
+	}
+	for _, tt := range loads {
+		t.Run(fmt.Sprintf("%d every %v distributed %t", tt.requests, tt.every, tt.distributed), func(t *testing.T) {
+			f, object := lockWaitFixture(t, tt.distributed)
 			synctest.Test(t, func(t *testing.T) {
-				if distributed {
+				if tt.distributed {
+					for _, node := range f.nodes {
+						node.delay.Store(int64(time.Millisecond))
+						node.unlockDelay.Store(int64(time.Millisecond))
+					}
 					for _, node := range f.nodes[4:6] {
 						node.down.Store(true)
 					}
@@ -1522,41 +1576,129 @@ func TestObjectWriteLockWaitOfManyRequests(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					time.AfterFunc(6*time.Minute, func() { upload.Unlock(uploadCtx) })
+					time.AfterFunc(wait+time.Minute, func() { upload.Unlock(uploadCtx) })
 				}
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+				ctx, cancel := context.WithTimeout(t.Context(), wait)
 				defer cancel()
 				var wg sync.WaitGroup
-				for n := range requests {
+				for n := range tt.requests {
 					wg.Go(func() {
-						time.Sleep(time.Duration(n) * 300 * time.Millisecond)
+						time.Sleep(time.Duration(n) * tt.every)
+						ctx, cancel := context.WithTimeout(ctx, tt.giveUp)
+						defer cancel()
 						if err := lockWaitWrites[n%len(lockWaitWrites)].write(ctx, f.z, object); !errors.As(err, &OperationTimedOut{}) {
 							t.Errorf("got %v, want a timeout", err)
 						}
 					})
 				}
-				time.Sleep(5 * time.Second)
-				var took []time.Duration
-				for ctx.Err() == nil {
-					start := time.Now()
-					if _, err := f.z.GetObjectInfo(t.Context(), lockNodesTestBucket, object, ObjectOptions{}); err != nil {
-						t.Error(err)
-					}
-					took = append(took, time.Since(start))
-					time.Sleep(time.Duration(len(took)%7) * 300 * time.Millisecond)
+				measure := func(name string, use func() error) {
+					wg.Go(func() {
+						var took []time.Duration
+						for ctx.Err() == nil {
+							start := time.Now()
+							if err := use(); err != nil {
+								t.Errorf("%s: %v", name, err)
+							}
+							took = append(took, time.Since(start))
+							time.Sleep(time.Duration(1+len(took)%7) * 100 * time.Millisecond)
+						}
+						slices.Sort(took)
+						most, longest := took[len(took)*99/100], took[len(took)-1]
+						t.Logf("%d %ss, median %v, 99%% within %v, longest %v", len(took), name, took[len(took)/2], most, longest)
+						if most > tt.limit || longest > 5*tt.limit {
+							t.Errorf("99%% of %ss took up to %v, and the longest %v, want at most %v and %v", name, most, longest, tt.limit, 5*tt.limit)
+						}
+					})
 				}
+				measure("read", func() error {
+					_, err := f.z.GetObjectInfo(t.Context(), lockNodesTestBucket, object, ObjectOptions{})
+					return err
+				})
+				measure("upload", func() error {
+					return f.put(t.Context(), t, f.z.serverPools[0].sets[0], object, nullVersionID, "data", nil)
+				})
 				wg.Wait()
-				slices.Sort(took)
-				median, longest := took[len(took)/2], took[len(took)-1]
-				t.Logf("%d reads, median %v, longest %v", len(took), median, longest)
-				if median > lockWaitLimit || longest > 40*time.Second {
-					t.Error("reads take too long")
+				for _, node := range f.nodes {
+					node.delay.Store(0)
+					node.unlockDelay.Store(0)
 				}
 				time.Sleep(2 * time.Minute)
 				f.awaitUnlocked(t)
 			})
 		})
 	}
+}
+
+// TestObjectWriteLockManyRequestsSucceed verifies that all requests that wait for
+// the lock of an object get it once the nodes are back.
+func TestObjectWriteLockManyRequestsSucceed(t *testing.T) {
+	const (
+		requests  = 200
+		downFor   = 2 * time.Minute
+		roundTrip = time.Millisecond
+	)
+	f, object := lockWaitFixture(t, true)
+	synctest.Test(t, func(t *testing.T) {
+		for i, node := range f.nodes {
+			node.delay.Store(int64(roundTrip))
+			node.unlockDelay.Store(int64(roundTrip))
+			node.down.Store(i == 4 || i == 5)
+		}
+		start := time.Now()
+		var wg sync.WaitGroup
+		var last atomic.Int64
+		for n := range requests {
+			wg.Go(func() {
+				time.Sleep(time.Duration(n) * 37 * time.Millisecond)
+				if _, err := f.z.PutObjectTags(t.Context(), lockNodesTestBucket, object, fmt.Sprintf("a=%d", n), ObjectOptions{}); err != nil {
+					t.Errorf("request %d: %v", n, err)
+				}
+				took := int64(time.Since(start))
+				for old := last.Load(); took > old && !last.CompareAndSwap(old, took); old = last.Load() {
+				}
+			})
+		}
+		time.Sleep(downFor)
+		if last.Load() != 0 {
+			t.Error("a request ended while the nodes were down")
+		}
+		for _, node := range f.nodes {
+			node.down.Store(false)
+		}
+		wg.Wait()
+		late := time.Duration(last.Load()) - downFor
+		t.Logf("all %d requests were done %v after the nodes were back", requests, late)
+		if late > time.Minute {
+			t.Errorf("took %v, want at most a minute", late)
+		}
+		time.Sleep(time.Minute)
+		f.awaitUnlocked(t)
+	})
+}
+
+// TestObjectWriteLockShortUpload verifies that a request that meets the end of an
+// upload gets its lock soon after.
+func TestObjectWriteLockShortUpload(t *testing.T) {
+	forEachObjectLockLayout(t, func(t *testing.T, _ *objectLockFixture, lk *objectWriteLock, _ bool) {
+		for n := range 50 {
+			hold := time.Duration(1+n*2) * time.Millisecond
+			unblock := lk.block(t, 1+n%(len(lk.groups)-1))
+			var released atomic.Int64
+			time.AfterFunc(hold, func() {
+				released.Store(time.Now().UnixNano())
+				unblock()
+			})
+			lkctx, err := lk.GetLock(t.Context(), testLockTimeout(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if late := time.Since(time.Unix(0, released.Load())); late > 500*time.Millisecond {
+				t.Errorf("got the lock %v after an upload of %v", late, hold)
+			}
+			lk.Unlock(lkctx)
+			time.Sleep(time.Second)
+		}
+	})
 }
 
 // TestObjectWriteLockWaitForUpload verifies the same while a conditional upload
