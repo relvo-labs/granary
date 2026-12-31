@@ -142,7 +142,12 @@ var userMetadataKeyPrefixes = []string{
 }
 
 // extractMetadataFromReq extracts metadata from HTTP header and HTTP queryString.
+// The query of a presigned V2 request isn't used: V2 doesn't sign metadata there,
+// so it can only repeat signed headers (see isPresignV2QuerySigned).
 func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[string]string, err error) {
+	if isRequestPresignedSignatureV2(r) {
+		return extractMetadata(ctx, textproto.MIMEHeader(r.Header))
+	}
 	return extractMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
 }
 
@@ -281,11 +286,19 @@ func extractSSEReplicationMetadata(h http.Header, m map[string]string) {
 	}
 }
 
-// Returns access credentials in the request Authorization header.
+// getReqAccessCred returns the credentials a request was verified with, or none
+// if it isn't signed.
 func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
+	if cred, ok := r.Context().Value(postPolicyCredKey{}).(auth.Credentials); ok {
+		return cred
+	}
+	accessKey := getReqAccessKey(r, region)
+	if accessKey == "" {
+		return cred
+	}
+	cred, _, s3Err := checkKeyValid(r, accessKey)
+	if s3Err != ErrNone {
+		return auth.Credentials{}
 	}
 	return cred
 }
