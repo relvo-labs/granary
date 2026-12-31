@@ -19,7 +19,9 @@ package s3select
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
@@ -28,6 +30,7 @@ import (
 	"time"
 
 	xhttp "github.com/relvo-labs/granary/internal/http"
+	"github.com/relvo-labs/granary/internal/logger"
 )
 
 // A message is in the format specified in
@@ -244,6 +247,9 @@ func NewErrorMessage(errorCode, errorMessage string) []byte {
 	return newErrorMessage([]byte(errorCode), []byte(errorMessage))
 }
 
+// A blocked log target can retain at most one writer in panic logging.
+var messageWriterPanicLogging atomic.Bool
+
 type messageWriter struct {
 	writer          http.ResponseWriter
 	getProgressFunc func() (int64, int64)
@@ -268,7 +274,7 @@ func (writer *messageWriter) write(data []byte) bool {
 	return true
 }
 
-func (writer *messageWriter) start() {
+func (writer *messageWriter) start(logPanic func()) {
 	keepAliveTicker := time.NewTicker(1 * time.Second)
 	var progressTicker *time.Ticker
 	var progressTickerC <-chan time.Time
@@ -277,6 +283,26 @@ func (writer *messageWriter) start() {
 		progressTickerC = progressTicker.C
 	}
 	recordStagingTicker := time.NewTicker(500 * time.Millisecond)
+
+	defer func() {
+		panicked := recover() != nil
+		close(writer.doneCh)
+
+		recordStagingTicker.Stop()
+		keepAliveTicker.Stop()
+		if progressTicker != nil {
+			progressTicker.Stop()
+		}
+
+		for len(writer.payloadCh) > 0 {
+			bufPool.Put(<-writer.payloadCh)
+		}
+		if panicked && messageWriterPanicLogging.CompareAndSwap(false, true) {
+			defer messageWriterPanicLogging.Store(false)
+			defer func() { _ = recover() }() // The log target can also panic.
+			logPanic()
+		}
+	}()
 
 	// Exit conditions:
 	//
@@ -353,19 +379,6 @@ func (writer *messageWriter) start() {
 			}
 		}
 	}
-	close(writer.doneCh)
-
-	recordStagingTicker.Stop()
-	keepAliveTicker.Stop()
-	if progressTicker != nil {
-		progressTicker.Stop()
-	}
-
-	// Whatever drain the payloadCh to prevent from memory leaking.
-	for len(writer.payloadCh) > 0 {
-		payload := <-writer.payloadCh
-		bufPool.Put(payload)
-	}
 }
 
 // Sends a single whole record.
@@ -431,6 +444,8 @@ func newMessageWriter(w http.ResponseWriter, getProgressFunc func() (bytesScanne
 		errCh:  make(chan []byte),
 		doneCh: make(chan struct{}),
 	}
-	go writer.start()
+	go writer.start(func() {
+		logger.LogIf(context.Background(), "s3select", errors.New("panic while writing S3 Select response"))
+	})
 	return writer
 }

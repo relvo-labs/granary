@@ -20,6 +20,7 @@ package csv
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -46,7 +47,7 @@ type Reader struct {
 	bufferPool   bpool.Pool[[]byte]     // pool of []byte objects for input
 	csvDstPool   bpool.Pool[[][]string] // pool of [][]string used for output
 	close        chan struct{}          // used for shutting down the splitter before end of stream
-	readerWg     sync.WaitGroup         // used to keep track of async reader.
+	readerWg     sync.WaitGroup         // waits for the splitter and parsers
 }
 
 // queueItem is an item in the queue.
@@ -226,31 +227,43 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 	}
 
 	// Create queue
-	r.queue = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.input = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.readerWg.Add(1)
+	workers := runtime.GOMAXPROCS(0)
+	r.queue = make(chan *queueItem, workers)
+	r.input = make(chan *queueItem, workers)
+	r.readerWg.Add(1 + workers)
 
 	// Start splitter
 	go func() {
-		defer close(r.input)
-		defer close(r.queue)
 		defer r.readerWg.Done()
+		defer close(r.queue)
+		defer close(r.input)
+		defer func() {
+			if recover() != nil {
+				result := make(chan [][]string)
+				close(result)
+				select {
+				case <-r.close:
+				case r.queue <- &queueItem{dst: result, err: errors.New("panic while splitting CSV input")}:
+				}
+			}
+		}()
 		for {
 			q := queueItem{
 				input: next,
 				dst:   make(chan [][]string, 1),
 				err:   nextErr,
 			}
+			// Give the item to a parser before exposing it to Read.
 			select {
 			case <-r.close:
 				return
-			case r.queue <- &q:
+			case r.input <- &q:
 			}
 
 			select {
 			case <-r.close:
 				return
-			case r.input <- &q:
+			case r.queue <- &q:
 			}
 			if nextErr != nil {
 				// Exit on any error.
@@ -260,55 +273,59 @@ func (r *Reader) startReaders(newReader func(io.Reader) *csv.Reader) error {
 		}
 	}()
 
-	// Start parsers
-	for range runtime.GOMAXPROCS(0) {
+	// Start parsers.
+	for range workers {
 		go func() {
+			defer r.readerWg.Done()
 			for in := range r.input {
-				if len(in.input) == 0 {
-					in.dst <- nil
-					continue
-				}
-				dst := r.csvDstPool.Get()
-				if len(dst) < 1000 {
-					dst = make([][]string, 0, 1000)
-				}
-
-				cr := newReader(bytes.NewBuffer(in.input))
-				all := dst[:0]
-				err := func() error {
-					// Read all records until EOF or another error.
-					for {
-						record, err := cr.Read()
-						if err == io.EOF {
-							return nil
-						}
-						if err != nil {
-							return errCSVParsingError(err)
-						}
-						var recDst []string
-						if len(dst) > len(all) {
-							recDst = dst[len(all)]
-						}
-						if cap(recDst) < len(record) {
-							recDst = make([]string, len(record))
-						}
-						recDst = recDst[:len(record)]
-						copy(recDst, record)
-						all = append(all, recDst)
-					}
-				}()
-				if err != nil {
-					in.err = err
-				}
-				// We don't need the input any more.
-				//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
-				r.bufferPool.Put(in.input)
-				in.input = nil
-				in.dst <- all
+				r.parse(in, newReader)
 			}
 		}()
 	}
 	return nil
+}
+
+func (r *Reader) parse(in *queueItem, newReader func(io.Reader) *csv.Reader) {
+	defer func() {
+		if recover() != nil {
+			in.err = errors.New("panic while parsing CSV input")
+		}
+		close(in.dst)
+	}()
+	if len(in.input) == 0 {
+		return
+	}
+	dst := r.csvDstPool.Get()
+	if len(dst) < 1000 {
+		dst = make([][]string, 0, 1000)
+	}
+
+	cr := newReader(bytes.NewBuffer(in.input))
+	all := dst[:0]
+	for {
+		record, err := cr.Read()
+		if err != nil {
+			if err != io.EOF {
+				in.err = errCSVParsingError(err)
+			}
+			break
+		}
+		var recDst []string
+		if len(dst) > len(all) {
+			recDst = dst[len(all)]
+		}
+		if cap(recDst) < len(record) {
+			recDst = make([]string, len(record))
+		}
+		recDst = recDst[:len(record)]
+		copy(recDst, record)
+		all = append(all, recDst)
+	}
+
+	//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
+	r.bufferPool.Put(in.input)
+	in.input = nil
+	in.dst <- all
 }
 
 // NewReader - creates new CSV reader using readCloser.
@@ -321,7 +338,6 @@ func NewReader(readCloser io.ReadCloser, args *ReaderArgs) (*Reader, error) {
 		csvIn = &recordTransform{
 			reader:          readCloser,
 			recordDelimiter: []byte(args.RecordDelimiter),
-			oneByte:         make([]byte, len(args.RecordDelimiter)-1),
 		}
 	}
 

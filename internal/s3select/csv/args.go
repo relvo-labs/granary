@@ -32,6 +32,7 @@ const (
 	ignore = "ignore"
 
 	defaultRecordDelimiter      = "\n"
+	maxRecordDelimiterRunes     = 2
 	defaultFieldDelimiter       = ","
 	defaultQuoteCharacter       = `"`
 	defaultQuoteEscapeCharacter = `"`
@@ -102,6 +103,9 @@ func (args *ReaderArgs) UnmarshalXML(d *xml.Decoder, start xml.StartElement) (er
 					}
 
 				case "RecordDelimiter":
+					if utf8.RuneCountInString(s) > maxRecordDelimiterRunes {
+						return errors.New("RecordDelimiter must be at most two characters")
+					}
 					if len(s) != 0 {
 						args.RecordDelimiter = s
 					}
