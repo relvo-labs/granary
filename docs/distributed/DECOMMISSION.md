@@ -19,10 +19,10 @@ The content of the pool is removed as it is moved. After a loss, the drives of t
 
 | What can be lost | When | Issue |
 |---|---|---|
-| Versions that a normal lifecycle expiration would keep. They aren't copied, and are removed from the pool. This includes versions protected by Object Lock. | A lifecycle rule expires the current version, which normally only adds a delete marker in front of it | [#204](https://github.com/relvo-labs/granary/issues/204) |
-| The new content of an object that is uploaded again while the pool is being decommissioned. The older content can be moved over it. | The upload has no version ID (`null` version): the bucket is unversioned, its versioning is suspended, or the object's prefix or folder is excluded from versioning | [#230](https://github.com/relvo-labs/granary/issues/230) |
+| Versions that a normal lifecycle expiration would keep. They aren't copied, and are removed from the pool. This includes versions protected by Object Lock. | A lifecycle rule expires the current version, but would normally keep its data as a noncurrent version | [#204](https://github.com/relvo-labs/granary/issues/204) |
+| The new content of an object that is uploaded again while the pool is being decommissioned. The older content can be moved over it. | Both the old and the new version are `null` versions, and the old one is moved to the pool that has the new one. Uploads create `null` versions if the bucket is unversioned, its versioning is suspended, or the object's prefix or folder is excluded from versioning | [#230](https://github.com/relvo-labs/granary/issues/230) |
 | Objects below the name of another object, such as `a/b` next to `a`, that have not been moved yet when `a` is removed from the pool. This includes versions protected by Object Lock. | Both objects are in the same erasure set | [#209](https://github.com/relvo-labs/granary/issues/209) |
-| All versions of an object, if the scanner expires it while only some versions have been moved. An older version or delete marker is then temporarily the latest one. | A rule uses `DelMarkerExpiration` (older delete marker) or `ExpiredObjectAllVersions` (older version that isn't on a remote tier). Such rules don't apply to buckets with Object Lock. Objects below its name, as in #209, can be deleted as well. Plain `ExpiredObjectDeleteMarker` rules are not affected. | [#227](https://github.com/relvo-labs/granary/issues/227) |
+| All versions of an object in all pools, if the scanner checks it while only some versions have been moved. An older version or delete marker is then temporarily the latest one. The deletion is only queued at that time; it can run later and isn't checked again. | A rule uses `DelMarkerExpiration` (older delete marker) or `ExpiredObjectAllVersions` (older version that isn't on a remote tier). Such rules don't apply to buckets with Object Lock. Objects below its name can be deleted as well, also in other erasure sets. Plain `ExpiredObjectDeleteMarker` rules are not affected. | [#227](https://github.com/relvo-labs/granary/issues/227) |
 | Objects whose version metadata can't be decoded. The final check skips them, so the pool can be reported as complete while they are still in it. | Damaged metadata, even if all drives are online | [#222](https://github.com/relvo-labs/granary/issues/222) |
 
 #204, #209 and #230 were reproduced in local tests. #222 and #227 were found by reading the code.
@@ -36,6 +36,9 @@ Wait for the fix, and keep the pool. This also applies if a decommission is alre
 - A recursive listing can leave out `a/b` if `a` exists in the same erasure set. Copies and comparisons based on a listing, also to another deployment, miss the same objects.
 
 ## How to decommission a pool
+
+> [!WARNING]
+> Don't run this command in production until the [known problems](#known-data-loss-risks) are fixed. Data can already be lost while the pool is drained, even if you keep the pool. The rest of this guide describes how the feature is meant to work.
 
 ```
 λ mc admin decommission start alias/ http://minio{1...2}/data{1...4}
@@ -62,7 +65,7 @@ Decommissioning rate at 36 MiB/sec [4 TiB/50 TiB]
 Started: 1 minute ago
 ```
 
-Once it is **Complete**
+Once it is **Complete**, the command prints the following. Don't remove the pool in Granary yet, see [Known data loss risks](#known-data-loss-risks).
 
 ```
 λ mc admin decommission status alias/ http://minio{1...2}/data{1...4}
@@ -113,6 +116,9 @@ If the decommission process fails for any reason, the status indicates failed.
 
 ## Restart a canceled or failed decommission
 
+> [!WARNING]
+> Restarting continues to remove content from the pool. Don't do this in production until the [known problems](#known-data-loss-risks) are fixed.
+
 ```
 λ mc admin decommission start alias/ http://minio{1...2}/data{1...4}
 ```
@@ -145,5 +151,4 @@ Once decommission is complete, it will be indicated with *Complete* status.  In 
 ## TODO
 
 - Richer progress UI is not present at the moment, this will be addressed in subsequent releases. Currently however a RATE of data transfer and usage increase is displayed via `mc`.
-- Transitioned Hot Tier's as pooled setups are not currently supported, attempting to decommission buckets with ILM Transition will be rejected by the server. This will be supported in future releases.
 - Embedded Console UI does not support Decommissioning through the UI yet. This will be supported in future releases.
