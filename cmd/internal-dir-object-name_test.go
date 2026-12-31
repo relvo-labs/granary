@@ -309,7 +309,6 @@ func TestAPIInternalDirObjectNameCopySource(t *testing.T) {
 
 func TestAPIInternalDirObjectNameMultiDelete(t *testing.T) {
 	execInternalDirTest(t, func(t *testing.T, obj ObjectLayer, bucket string, router http.Handler, user auth.Credentials) {
-		const deleted = 4
 		keys := []string{"other", "folder/", "other" + globalDirSuffix + "/nested", "last"}
 		want := internalDirState(t, obj, bucket)
 		for _, key := range keys {
@@ -342,7 +341,7 @@ func TestAPIInternalDirObjectNameMultiDelete(t *testing.T) {
 				denied = append(denied, e.Key)
 			}
 		}
-		if len(resp.DeletedObjects) != deleted || len(resp.Errors) != len(rejected)+1 {
+		if len(resp.DeletedObjects) != len(keys) || len(resp.Errors) != len(rejected)+1 {
 			t.Errorf("%d deleted, %d failed: %s", len(resp.DeletedObjects), len(resp.Errors), rec.Body.String())
 		}
 		if want := []string{internalDirName, internalDirName, internalDirName, "missing" + globalDirSuffix}; !slices.Equal(invalid, want) {
@@ -357,7 +356,7 @@ func TestAPIInternalDirObjectNameMultiDelete(t *testing.T) {
 			}
 		}
 		got := internalDirState(t, obj, bucket)
-		if marker := want[:strings.Index(want, " objects=")]; !strings.HasPrefix(got, marker) {
+		if marker, _, _ := strings.Cut(want, " objects="); !strings.HasPrefix(got, marker) {
 			t.Errorf("changed\n%s\nto\n%s", want, got)
 		}
 	})
@@ -462,7 +461,7 @@ func TestAPIInternalDirObjectNameExtract(t *testing.T) {
 			for _, ignore := range []string{"", "true"} {
 				t.Run(tc.name+"/ignore-errors="+ignore, func(t *testing.T) {
 					want := internalDirState(t, obj, bucket)
-					marker := want[:strings.Index(want, " objects=")]
+					marker, _, _ := strings.Cut(want, " objects=")
 					other := fmt.Sprintf("%s-%s-other", tc.name, ignore)
 					archive := extractTestArchive(t, []extractTestEntry{
 						{name: tc.entry, content: []byte(tc.content)},
