@@ -793,8 +793,8 @@ func TestObjectWriteLockFailure(t *testing.T) {
 		last := f.z.serverPools[len(f.z.serverPools)-1]
 		set := last.sets[len(last.sets)-1]
 		objects := []string{f.objectIn("a", last.poolIndex, set.setIndex), f.objectIn("b", last.poolIndex, set.setIndex), f.objectIn("c", 0, 0)}
-		for _, cancelled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("canceled %t", cancelled), func(t *testing.T) {
+		for _, canceled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("canceled %t", canceled), func(t *testing.T) {
 				upload := set.NewNSLock(lockNodesTestBucket, objects[1])
 				uploadCtx, err := upload.GetLock(t.Context(), globalOperationTimeout)
 				if err != nil {
@@ -803,13 +803,13 @@ func TestObjectWriteLockFailure(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				timeout := newDynamicTimeout(500*time.Millisecond, 500*time.Millisecond)
-				if cancelled {
+				if canceled {
 					timeout = newDynamicTimeout(time.Minute, time.Minute)
 					time.AfterFunc(300*time.Millisecond, cancel)
 				}
 				lk := f.z.newObjectWriteLock(lockNodesTestBucket, objects...)
 				_, err = lk.GetLock(ctx, timeout)
-				if cancelled && !errors.Is(err, context.Canceled) || !cancelled && !errors.As(err, &OperationTimedOut{}) {
+				if canceled && !errors.Is(err, context.Canceled) || !canceled && !errors.As(err, &OperationTimedOut{}) {
 					t.Errorf("unexpected error %v", err)
 				}
 				upload.Unlock(uploadCtx)
@@ -914,13 +914,12 @@ func TestObjectWriteLockSharedNodes(t *testing.T) {
 				}
 				if l, ok := lk.(*objectWriteLock); ok {
 					for i, held := range l.held {
-						di := held.RWLocker.(*distLockInstance)
 						lockers := l.lockersOf(i)
-						for n, granted := range di.rwMutex.WriteLocked() {
+						for n, granted := range held.dist.rwMutex.WriteLocked() {
 							if !granted {
 								continue
 							}
-							if ok, err := lockers[n].Refresh(t.Context(), dsync.LockArgs{UID: di.opsID}); !ok || err != nil {
+							if ok, err := lockers[n].Refresh(t.Context(), dsync.LockArgs{UID: held.dist.opsID}); !ok || err != nil {
 								t.Errorf("node %d of group %d doesn't refresh the lock: %v", n, i, err)
 							}
 						}
@@ -933,16 +932,14 @@ func TestObjectWriteLockSharedNodes(t *testing.T) {
 	}
 }
 
-// TestObjectWritesConcurrently runs all kinds of operations on a few objects.
-// Every one has to finish, and no lock may be left.
+// TestObjectWritesConcurrently runs all kinds of operations on a few objects at
+// the same time. Every one has to finish, and no lock may be left.
 func TestObjectWritesConcurrently(t *testing.T) {
 	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
 		useMemTier(t, newMemTier(&opRecorder{}))
 		size := lockNodesLargeObject
 		if !f.z.SinglePool() {
-			// With several pools, copies of large objects in both directions
-			// may already deadlock on the nodes of the first set.
-			size = 1 << 10
+			size = 1 << 10 // see cp
 		}
 		data := strings.Repeat("x", size)
 		type target struct {
@@ -981,6 +978,7 @@ func TestObjectWritesConcurrently(t *testing.T) {
 				return errors.Join(errs...)
 			})
 		}
+		errSkipCopy := errors.New("source stays locked")
 		cp := func(src, dst string) error {
 			gr, err := f.z.GetObjectNInfo(ctx, lockNodesTestBucket, src, nil, nil, ObjectOptions{})
 			if err != nil {
@@ -988,6 +986,13 @@ func TestObjectWritesConcurrently(t *testing.T) {
 			}
 			defer gr.Close()
 			info := gr.ObjInfo
+			if !f.z.SinglePool() && !info.Inlined {
+				// With several pools, a source that isn't inlined stays locked
+				// on the nodes of the first set until it is read. Copies in both
+				// directions wait for each other then, with or without the locks
+				// on the nodes of the other sets.
+				return errSkipCopy
+			}
 			hr, err := hash.NewReader(ctx, gr, info.Size, "", "", info.Size)
 			if err != nil {
 				return err
@@ -996,26 +1001,41 @@ func TestObjectWritesConcurrently(t *testing.T) {
 			_, err = f.z.CopyObject(ctx, lockNodesTestBucket, src, lockNodesTestBucket, dst, info, ObjectOptions{}, ObjectOptions{CloseSourceFn: func() { gr.Close() }})
 			return err
 		}
+		// retry uploads the object again if it was deleted or replaced meanwhile.
+		retry := func(op func(object string) error) func(i int) error {
+			return func(i int) error {
+				tg := targets[i%len(targets)]
+				err := op(tg.object)
+				for range 5 {
+					if err == nil || errors.As(err, &OperationTimedOut{}) || ctx.Err() != nil {
+						break
+					}
+					if err = put(tg, ObjectOptions{}); err == nil {
+						err = op(tg.object)
+					}
+				}
+				return err
+			}
+		}
 		ops = append(
 			ops,
 			func(i int) error { return put(targets[i%len(targets)], ObjectOptions{}) },
 			func(i int) error { return put(targets[(i*3+1)%len(targets)], ObjectOptions{}) },
-			func(i int) error {
-				_, err := f.z.DeleteObject(ctx, lockNodesTestBucket, forward[i%len(forward)], ObjectOptions{})
+			retry(func(object string) error {
+				_, err := f.z.DeleteObject(ctx, lockNodesTestBucket, object, ObjectOptions{})
 				return err
-			},
+			}),
 			func(i int) error { return cp(forward[i%len(forward)], backward[i%len(forward)]) },
 			func(i int) error { return cp(backward[i%len(forward)], forward[i%len(forward)]) },
-			func(i int) error {
-				_, err := f.z.HealObject(ctx, lockNodesTestBucket, forward[i%len(forward)], "", madmin.HealOpts{})
+			retry(func(object string) error {
+				_, err := f.z.HealObject(ctx, lockNodesTestBucket, object, "", madmin.HealOpts{})
 				return err
-			},
-			func(i int) error {
-				_, err := f.z.PutObjectTags(ctx, lockNodesTestBucket, forward[i%len(forward)], "a=b", ObjectOptions{})
+			}),
+			retry(func(object string) error {
+				_, err := f.z.PutObjectTags(ctx, lockNodesTestBucket, object, "a=b", ObjectOptions{})
 				return err
-			},
-			func(i int) error {
-				object := forward[i%len(forward)]
+			}),
+			retry(func(object string) error {
 				oi, err := f.z.GetObjectInfo(ctx, lockNodesTestBucket, object, ObjectOptions{})
 				if err != nil {
 					return err
@@ -1028,21 +1048,43 @@ func TestObjectWritesConcurrently(t *testing.T) {
 				return f.z.RestoreTransitionedObject(ctx, lockNodesTestBucket, object, ObjectOptions{
 					Transition: TransitionOptions{RestoreRequest: &RestoreObjectRequest{Days: 1}},
 				})
-			},
+			}),
 		)
-		var wg sync.WaitGroup
-		for n, op := range ops {
-			wg.Go(func() {
-				for i := range 8 {
-					// Others may have deleted or replaced the object meanwhile.
-					if err := op(i); errors.As(err, &OperationTimedOut{}) || errors.Is(err, context.DeadlineExceeded) {
-						t.Errorf("operation %d: %v", n, err)
-						return
-					}
+		succeeded := make([]atomic.Int64, len(ops))
+		for i := range 12 {
+			for _, tg := range targets {
+				if err := put(tg, ObjectOptions{}); err != nil {
+					t.Fatal(err)
 				}
-			})
+			}
+			var wg sync.WaitGroup
+			for n, op := range ops {
+				wg.Go(func() {
+					if n < 2 {
+						// The others don't always find all objects deleted.
+						time.Sleep(time.Duration(i%4) * 5 * time.Millisecond)
+					}
+					// Others may have deleted or replaced the object meanwhile.
+					err := op(i)
+					if errors.As(err, &OperationTimedOut{}) || errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("operation %d: %v", n, err)
+					}
+					if err == nil {
+						succeeded[n].Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			f.awaitUnlocked(t)
+			if t.Failed() {
+				return
+			}
 		}
-		wg.Wait()
-		f.awaitUnlocked(t)
+		for n := range succeeded {
+			t.Logf("operation %d succeeded %d times", n, succeeded[n].Load())
+			if succeeded[n].Load() == 0 {
+				t.Errorf("operation %d never succeeded", n)
+			}
+		}
 	})
 }

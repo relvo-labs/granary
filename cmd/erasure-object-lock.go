@@ -142,8 +142,14 @@ type objectWriteLock struct {
 }
 
 type heldObjectLock struct {
-	RWLocker
+	objectGroupLocker
+	dist  *distLockInstance // nil if the locks are local
 	lkctx LockContext
+}
+
+type objectGroupLocker interface {
+	RWLocker
+	getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (LockContext, error)
 }
 
 // GetLock takes the locks of all groups, or none if it returns an error. The
@@ -158,14 +164,15 @@ func (l *objectWriteLock) GetLock(ctx context.Context, timeout *dynamicTimeout) 
 			minimum:       time.Millisecond,
 			retryInterval: timeout.RetryInterval(),
 		})
-		lk := l.newLock(i)
-		groupCtx, err := lk.getLock(lkctx.Context(), left, lockSource)
+		held := l.newLock(i)
+		groupCtx, err := held.getLock(lkctx.Context(), left, lockSource)
 		if err != nil {
 			timeout.LogFailure()
 			l.Unlock(LockContext{})
 			return LockContext{ctx: ctx, cancel: func() {}}, err
 		}
-		l.held = append(l.held, heldObjectLock{lk, groupCtx})
+		held.lkctx = groupCtx
+		l.held = append(l.held, held)
 		lkctx.ctx = groupCtx.Context()
 	}
 	timeout.LogSuccess(time.Since(start))
@@ -181,18 +188,16 @@ func (l *objectWriteLock) Unlock(LockContext) {
 }
 
 // newLock returns the lock of a group. The groups before it must be locked.
-func (l *objectWriteLock) newLock(i int) interface {
-	RWLocker
-	getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (LockContext, error)
-} {
+func (l *objectWriteLock) newLock(i int) heldObjectLock {
 	g := l.groups[i]
 	if !g.set.nsMutex.isDistErasure {
-		return g.set.nsMutex.NewNSLock(nil, l.bucket, slices.Clone(g.objects)...).(*localLockInstance)
+		return heldObjectLock{objectGroupLocker: g.set.nsMutex.newLocalLockInstance(l.bucket, slices.Clone(g.objects)...)}
 	}
 	lockers := l.lockersOf(i)
-	return g.set.nsMutex.NewNSLock(func() ([]dsync.NetLocker, string) {
+	di := newDistLockInstance(func() ([]dsync.NetLocker, string) {
 		return lockers, g.owner
-	}, l.bucket, g.objects...).(*distLockInstance)
+	}, l.bucket, g.objects...)
+	return heldObjectLock{objectGroupLocker: di, dist: di}
 }
 
 // lockersOf returns the lockers for a group. The groups before it must be locked.
@@ -218,8 +223,7 @@ func (l *objectWriteLock) sharedLocker(i int, locker dsync.NetLocker) *sharedNod
 		if n < 0 {
 			continue
 		}
-		di := held.RWLocker.(*distLockInstance)
-		if !di.rwMutex.WriteLocked()[n] {
+		if !held.dist.rwMutex.WriteLocked()[n] {
 			continue
 		}
 		objects := make(map[string]struct{}, len(l.groups[j].objects))
@@ -232,7 +236,7 @@ func (l *objectWriteLock) sharedLocker(i int, locker dsync.NetLocker) *sharedNod
 		})
 		if len(left) < len(missing) {
 			missing = left
-			uids = append(uids, di.opsID)
+			uids = append(uids, held.dist.opsID)
 		}
 	}
 	if len(uids) == 0 {
