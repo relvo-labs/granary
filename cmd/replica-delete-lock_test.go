@@ -318,7 +318,7 @@ func TestAPIReplicaDeleteLockedRequests(t *testing.T) {
 		"marker-duplicate":   with(true, http.Header{marker: {"true", "true"}}),
 		"marker-conflict":    with(true, http.Header{marker: {"true", "false"}}),
 		"request-duplicate":  with(true, http.Header{request: {"true", "false"}}),
-		"mixed-case-names":   {"x-aMz-rEpLiCaTiOn-sTaTuS": {"REPLICA"}, "x-mInIo-sOuRcE-rEpLiCaTiOn-rEqUeSt": {"true"}, "x-mInIo-sOuRcE-dElEtEmArKeR": {"true"}},
+		"mixed-case-names":   {"x-aMz-rEpLiCaTiOn-sTaTuS": {"REPLICA"}, "x-mInIo-sOuRcE-rEpLiCaTiOn-reQueSt": {"true"}, "x-mInIo-sOuRcE-dElEtEmArKeR": {"true"}},
 		"bypass-unpermitted": with(false, http.Header{xhttp.AmzObjectLockBypassGovernance: {"true"}}),
 		"no-mtime":           with(true, http.Header{xhttp.MinIOSourceMTime: nil}),
 	}
