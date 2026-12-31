@@ -19,23 +19,21 @@ The content of the pool is removed as it is moved. After a loss, the drives of t
 
 | What can be lost | When | Issue |
 |---|---|---|
-| Versions that remain after a normal lifecycle expiration. Expiring the current version should only add a delete marker, but the version isn't copied and is removed from the pool. This includes versions protected by Object Lock. | A lifecycle rule expires current versions, and the object has versions, also if versioning was suspended or excluded later | [#204](https://github.com/relvo-labs/granary/issues/204) |
+| Versions that a normal lifecycle expiration would keep. They aren't copied, and are removed from the pool. This includes versions protected by Object Lock. | A lifecycle rule expires the current version, which normally only adds a delete marker in front of it | [#204](https://github.com/relvo-labs/granary/issues/204) |
 | The new content of an object that is uploaded again while the pool is being decommissioned. The older content can be moved over it. | The upload has no version ID (`null` version): the bucket is unversioned, its versioning is suspended, or the object's prefix or folder is excluded from versioning | [#230](https://github.com/relvo-labs/granary/issues/230) |
 | Objects below the name of another object, such as `a/b` next to `a`, that have not been moved yet when `a` is removed from the pool. This includes versions protected by Object Lock. | Both objects are in the same erasure set | [#209](https://github.com/relvo-labs/granary/issues/209) |
-| All versions of an object, if the scanner expires it while only some versions have been moved. An older version or delete marker is then temporarily the latest one. | A rule uses `DelMarkerExpiration` (older delete marker) or `ExpiredObjectAllVersions` (older version). Such rules don't apply to buckets with Object Lock. Objects below its name, as in #209, can be deleted as well. Plain `ExpiredObjectDeleteMarker` rules are not affected. | [#227](https://github.com/relvo-labs/granary/issues/227) |
+| All versions of an object, if the scanner expires it while only some versions have been moved. An older version or delete marker is then temporarily the latest one. | A rule uses `DelMarkerExpiration` (older delete marker) or `ExpiredObjectAllVersions` (older version that isn't on a remote tier). Such rules don't apply to buckets with Object Lock. Objects below its name, as in #209, can be deleted as well. Plain `ExpiredObjectDeleteMarker` rules are not affected. | [#227](https://github.com/relvo-labs/granary/issues/227) |
 | Objects whose version metadata can't be decoded. The final check skips them, so the pool can be reported as complete while they are still in it. | Damaged metadata, even if all drives are online | [#222](https://github.com/relvo-labs/granary/issues/222) |
 
 #204, #209 and #230 were reproduced in local tests. #222 and #227 were found by reading the code.
 
 `mc admin rebalance` moves objects in a similar way. The loss described in #209 was reproduced with it as well, and #230 applies to it according to the code.
 
-Wait for the fix. If you have to replace a pool before that, set up a new deployment, copy the data to it, and switch over after you have checked the copy. Keep the old deployment until then.
+Wait for the fix, and keep the pool. This also applies if a decommission is already running or complete: don't remove the pool from the configuration, and don't delete any backup. There is currently no reliable way to check that everything was moved:
 
-If a decommission is already running or complete:
-
-- Don't remove the pool from the configuration and don't delete any backup yet.
-- Check every object and version you need against a list from outside of the server, such as the database of your application. A recursive listing can leave out `a/b` if `a` exists in the same erasure set.
-- A successful read doesn't prove that an object was moved. As long as the old pool is configured, it is read from there too.
+- *Complete* status doesn't prove it.
+- A successful read doesn't prove it. As long as the old pool is configured, objects are read from there too.
+- A recursive listing can leave out `a/b` if `a` exists in the same erasure set. Copies and comparisons based on a listing, also to another deployment, miss the same objects.
 
 ## How to decommission a pool
 
@@ -121,7 +119,7 @@ If the decommission process fails for any reason, the status indicates failed.
 
 ## When decommission is 'Complete'
 
-Once decommission is complete, it will be indicated with *Complete* status.  *Complete* doesn't prove that all data was moved; see [Known data loss risks](#known-data-loss-risks). Follow the checks there first. Then remove the argument of the pool that is shown as *Complete*, the first one in this example, from the MinIO command line. Never remove a pool that is shown as *Active*.
+Once decommission is complete, it will be indicated with *Complete* status.  In Granary, don't remove the pool yet, even though the command says that you can; see [Known data loss risks](#known-data-loss-risks). The steps below only apply once these problems are fixed. They remove the pool that is shown as *Complete*, the first one in this example; never remove an *Active* pool.
 
 ```
 λ mc admin decommission status alias/
