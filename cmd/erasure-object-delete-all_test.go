@@ -1360,13 +1360,12 @@ func TestDeleteAllVersionsFailsLikeForceDelete(t *testing.T) {
 							sc.Standard.Parity = parity
 							globalStorageClass.Update(sc)
 							var nested, before map[string]string
-							versions := map[string]int{}
 							nestedVersions := map[string]int{}
 							if exact {
 								nestedVersions[delAllPut(t, f.obj, "a/b", delAllLarge, ObjectOptions{Versioned: true}).VersionID] = delAllLarge
 								nested = f.tree(t)
 							}
-							versions = f.putVersions(t)
+							versions := f.putVersions(t)
 							before = f.tree(t)
 
 							var (
