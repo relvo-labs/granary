@@ -660,9 +660,8 @@ as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
 
 No additional permission is required. An explicit retention still takes
 precedence, and bucket and site replication only keep the lock of the source.
-Buckets without a
-default retention behave as before. Batch replication that pulls from a remote
-source is not covered; see
+Buckets without a default retention behave as before. Batch replication that
+pulls from a remote source is not covered; see
 [issue #208](https://github.com/relvo-labs/granary/issues/208).
 
 Consider this when upgrading:
