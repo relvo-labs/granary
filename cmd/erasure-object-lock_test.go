@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -52,6 +53,7 @@ type objectLockFixture struct {
 type lockTestNode struct {
 	*localLocker
 	locks atomic.Int64 // requested write locks
+	delay atomic.Int64 // nanoseconds a write lock takes
 	down  atomic.Bool
 
 	mu     sync.Mutex
@@ -60,6 +62,7 @@ type lockTestNode struct {
 
 func (n *lockTestNode) Lock(ctx context.Context, args dsync.LockArgs) (bool, error) {
 	n.locks.Add(1)
+	time.Sleep(time.Duration(n.delay.Load()))
 	if n.down.Load() {
 		return false, errors.New("node is down")
 	}
@@ -376,6 +379,79 @@ func (f *objectLockFixture) awaitDenied(set *erasureObjects, object string) <-ch
 }
 
 const lockNodesLargeObject = 2 << 20 // not inlined
+
+// renameHookDisk calls before when an object is stored on the drive.
+type renameHookDisk struct {
+	StorageAPI
+	before func()
+}
+
+func (d *renameHookDisk) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (RenameDataResp, error) {
+	d.before()
+	return d.StorageAPI.RenameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
+}
+
+// TestDeleteDuringHealing verifies that healing doesn't write back a version
+// that is deleted after healing has read it (issue #228).
+func TestDeleteDuringHealing(t *testing.T) {
+	forEachObjectLockDeployment(t, func(t *testing.T, f *objectLockFixture) {
+		for _, tt := range objectLockDeletes {
+			t.Run(tt.name, func(t *testing.T) {
+				f.forEachOtherSet(t, func(t *testing.T, set *erasureObjects, object string) {
+					versionID := mustGetUUID()
+					if err := f.put(t.Context(), t, set, object, versionID, "data", nil); err != nil {
+						t.Fatal(err)
+					}
+					f.awaitUnlocked(t)
+					// One drive has lost the object.
+					pool := f.z.serverPools[set.poolIndex]
+					disks := pool.GetDisks(set.setIndex)()
+					drive := disks[1]
+					setDrive := func(disk StorageAPI) {
+						pool.erasureDisksMu.Lock()
+						defer pool.erasureDisksMu.Unlock()
+						pool.erasureDisks[set.setIndex][1] = disk
+					}
+					defer setDrive(drive)
+					if err := drive.Delete(t.Context(), lockNodesTestBucket, object, DeleteOptions{Recursive: true}); err != nil {
+						t.Fatal(err)
+					}
+
+					deleted := make(chan error, 1)
+					var healed bool
+					setDrive(&renameHookDisk{drive, func() {
+						healed = true
+						done := make(chan struct{})
+						go func() {
+							defer close(done)
+							deleted <- tt.del(t.Context(), f.z, object, versionID, refuseLegalHold)
+						}()
+						select {
+						case <-done:
+							t.Error("the version was deleted while healing holds its lock")
+						case <-time.After(300 * time.Millisecond):
+						}
+					}})
+					if _, err := f.z.HealObject(t.Context(), lockNodesTestBucket, object, versionID, madmin.HealOpts{}); err != nil {
+						t.Fatal(err)
+					}
+					if !healed {
+						t.Fatal("nothing was healed")
+					}
+					if err := <-deleted; err != nil {
+						t.Fatal(err)
+					}
+					f.awaitUnlocked(t)
+					for i, disk := range disks {
+						if _, err := disk.ReadVersion(t.Context(), "", lockNodesTestBucket, object, versionID, ReadOptions{}); err == nil {
+							t.Errorf("drive %d still has the deleted version", i)
+						}
+					}
+				})
+			})
+		}
+	})
+}
 
 // TestDeleteDuringCopyBetweenSets verifies that deleting the source and the
 // destination of a copy together doesn't deadlock with the copy.
@@ -820,7 +896,7 @@ func TestObjectWriteLockFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				lk.Unlock(lkctx)
-				if lkctx.Context().Err() == nil && f.nodes != nil {
+				if lkctx.Context().Err() == nil {
 					t.Error("the context is still valid after releasing the lock")
 				}
 				f.awaitUnlocked(t)
@@ -926,6 +1002,423 @@ func TestObjectWriteLockSharedNodes(t *testing.T) {
 					}
 				}
 				lk.Unlock(lkctx)
+				f.awaitUnlocked(t)
+			})
+		}
+	}
+}
+
+// objectLockLayouts have at least three groups of nodes, given like
+// objectLockDeployments.
+var objectLockLayouts = []struct {
+	name     string
+	nodes    [][][]int
+	pools    int
+	together bool // no node is in two groups
+}{
+	{name: "separate nodes", nodes: [][][]int{{{0, 1, 2, 3}}, {{4, 5, 6, 7}, {8, 9, 10, 11}}}, together: true},
+	{name: "separate pools on a single node", pools: 3, together: true},
+	{name: "shared nodes", nodes: [][][]int{{{0, 1, 2, 3}}, {{4, 5, 6, 7}, {8, 9, 10, 11}}, {{7, 8, 12, 13}}}},
+	{name: "nodes shared with the first set", nodes: [][][]int{{{0, 1, 2, 3}}, {{3, 4, 5, 6}, {8, 9, 10, 11}}}},
+}
+
+// forEachObjectLockLayout runs fn with objects that need all groups. The clock
+// in fn is a fake one. The test fails if fn leaves a goroutine behind.
+func forEachObjectLockLayout(t *testing.T, fn func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool)) {
+	for _, layout := range objectLockLayouts {
+		t.Run(layout.name, func(t *testing.T) {
+			var f *objectLockFixture
+			if layout.nodes == nil {
+				f = newLocalLockFixture(t, slices.Repeat([]int{1}, layout.pools)...)
+			} else {
+				f = newObjectLockFixture(t, layout.nodes)
+			}
+			var objects []string
+			for poolIdx, pool := range f.z.serverPools {
+				for setIdx := range pool.sets {
+					objects = append(objects, f.objectIn("a", poolIdx, setIdx), f.objectIn("b", poolIdx, setIdx))
+				}
+			}
+			slices.Sort(objects)
+			lk, ok := f.z.newObjectWriteLock(lockNodesTestBucket, slices.Compact(objects)...).(*objectWriteLock)
+			if !ok || len(lk.groups) < 3 {
+				t.Fatalf("got %T for all sets", lk)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				fn(t, f, lk, layout.together)
+				f.awaitUnlocked(t)
+			})
+		})
+	}
+}
+
+// block takes the lock an upload to the set of group i would take.
+func (l *objectWriteLock) block(t *testing.T, i int) (unlock func()) {
+	t.Helper()
+	lk := l.groups[i].set.NewNSLock(l.bucket, l.groups[i].objects[0])
+	lkctx, err := lk.GetLock(t.Context(), globalOperationTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() { lk.Unlock(lkctx) }
+}
+
+// testLockTimeout returns a timeout that doesn't adapt, with a short interval
+// between attempts.
+func testLockTimeout(d time.Duration) *dynamicTimeout {
+	return newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: d, minimum: d, retryInterval: 10 * time.Millisecond})
+}
+
+// TestObjectWriteLockOrder verifies which locks are held while another one is
+// awaited, and that all are released if it can't be taken.
+func TestObjectWriteLockOrder(t *testing.T) {
+	for _, cancelAfter := range []time.Duration{0, 2 * time.Second} {
+		t.Run(fmt.Sprintf("canceled %t", cancelAfter > 0), func(t *testing.T) {
+			forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool) {
+				for blocked := range lk.groups {
+					unblock := lk.block(t, blocked)
+					ctx, cancel := context.WithCancel(t.Context())
+					if cancelAfter > 0 {
+						time.AfterFunc(cancelAfter, cancel)
+					}
+					start := time.Now()
+					done := make(chan error)
+					go func() {
+						_, err := lk.GetLock(ctx, testLockTimeout(4*time.Second))
+						done <- err
+					}()
+					time.Sleep(time.Second)
+					for i, g := range lk.groups {
+						if i == blocked {
+							continue
+						}
+						// With shared nodes, a group later in the order has to wait for this one.
+						want := i < blocked || together && blocked > 0
+						// Its first object is locked by another operation.
+						if got := f.locked(g.set, g.objects[len(g.objects)-1]); got != want {
+							t.Errorf("waiting for group %d: group %d is locked: %t, want %t", blocked, i, got, want)
+						}
+					}
+					err := <-done
+					if took := time.Since(start); cancelAfter > 0 {
+						if !errors.Is(err, context.Canceled) || took < cancelAfter || took > cancelAfter+50*time.Millisecond {
+							t.Errorf("group %d: got %v after %v, want it to be canceled after %v", blocked, err, took, cancelAfter)
+						}
+					} else if !errors.As(err, &OperationTimedOut{}) || took < 4*time.Second || took > 4050*time.Millisecond {
+						t.Errorf("group %d: got %v after %v, want a timeout after 4s", blocked, err, took)
+					}
+					cancel()
+					unblock()
+					f.awaitUnlocked(t)
+
+					// The lock works afterwards.
+					lkctx, err := lk.GetLock(t.Context(), testLockTimeout(4*time.Second))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(lk.held) != len(lk.groups) {
+						t.Errorf("%d of %d groups are locked", len(lk.held), len(lk.groups))
+					}
+					lk.Unlock(lkctx)
+					f.awaitUnlocked(t)
+				}
+			})
+		})
+	}
+}
+
+// TestObjectWriteLockTotalTimeout verifies that the timeout is for all locks.
+func TestObjectWriteLockTotalTimeout(t *testing.T) {
+	forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool) {
+		first := f.z.NewNSLock(lk.bucket, slices.Clone(lk.groups[0].objects)...)
+		firstCtx, err := first.GetLock(t.Context(), testLockTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var unblock []func()
+		for i, g := range lk.groups[1:] {
+			if together || i == len(lk.groups)-2 && !slices.ContainsFunc(g.nodes(), func(node any) bool {
+				return slices.Contains(lk.groups[0].nodes(), node)
+			}) {
+				unblock = append(unblock, lk.block(t, i+1))
+			}
+		}
+		time.AfterFunc(3*time.Second, func() { first.Unlock(firstCtx) })
+		start := time.Now()
+		_, err = lk.GetLock(t.Context(), testLockTimeout(4*time.Second))
+		if took := time.Since(start); !errors.As(err, &OperationTimedOut{}) || took < 4*time.Second || took > 4050*time.Millisecond {
+			t.Errorf("got %v after %v, want a timeout after 4s", err, took)
+		}
+		for _, fn := range unblock {
+			fn()
+		}
+	})
+}
+
+// TestObjectWriteLockCancelsOthers verifies that a lock that can't be taken ends
+// the wait for the others, and that they are released if granted afterwards.
+func TestObjectWriteLockCancelsOthers(t *testing.T) {
+	forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, _ bool) {
+		if f.nodes == nil {
+			return // no slow nodes
+		}
+		unblock := lk.block(t, 1)
+		lockers, _ := lk.groups[2].set.getLockers()
+		for _, locker := range lockers {
+			node := locker.(*lockTestNode)
+			node.delay.Store(int64(500 * time.Millisecond))
+			defer node.delay.Store(0)
+		}
+		start := time.Now()
+		// Try once, which fails for group 1 before group 2 gets a reply.
+		_, err := lk.GetLock(t.Context(), newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: time.Minute, minimum: time.Minute, retryInterval: -1}))
+		if took := time.Since(start); !errors.As(err, &OperationTimedOut{}) || took > 50*time.Millisecond {
+			t.Errorf("got %v after %v, want a timeout at once", err, took)
+		}
+		unblock()
+		time.Sleep(time.Second)
+	})
+}
+
+// lockUIDs counts the nodes that have a lock with a UID.
+func (f *objectLockFixture) lockUIDs(nodes []*lockTestNode) map[string]int {
+	uids := make(map[string]int)
+	for _, node := range nodes {
+		onNode := make(map[string]struct{})
+		for _, infos := range node.DupLockMap() {
+			for _, info := range infos {
+				onNode[info.UID] = struct{}{}
+			}
+		}
+		for uid := range onNode {
+			uids[uid]++
+		}
+	}
+	return uids
+}
+
+// lockedBy returns the UID of the lock that most of the lockers granted, apart
+// from others.
+func (f *objectLockFixture) lockedBy(lockers []dsync.NetLocker, others map[string]int) (uid string) {
+	var nodes []*lockTestNode
+	for _, locker := range lockers {
+		nodes = append(nodes, locker.(*lockTestNode))
+	}
+	uids := f.lockUIDs(nodes)
+	for candidate, n := range uids {
+		if _, other := others[candidate]; !other && n > uids[uid] {
+			uid = candidate
+		}
+	}
+	return uid
+}
+
+// TestObjectWriteLockLost verifies that the operation is canceled if any of its
+// locks is lost, while it runs or while it waits for another one.
+func TestObjectWriteLockLost(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("waiting %t", waiting), func(t *testing.T) {
+			forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool) {
+				if f.nodes == nil {
+					return // can't be lost
+				}
+				last := len(lk.groups) - 1
+				for lost, g := range lk.groups {
+					if waiting && lost == last {
+						continue
+					}
+					var unblock func()
+					if waiting {
+						unblock = lk.block(t, last)
+					}
+					others := f.lockUIDs(f.nodes)
+					var lkctx LockContext
+					done := make(chan error, 1)
+					go func() {
+						var err error
+						lkctx, err = lk.GetLock(t.Context(), testLockTimeout(time.Minute))
+						done <- err
+					}()
+					time.Sleep(time.Second)
+
+					// The nodes forget the lock, as if they had been restarted.
+					lockers, _ := g.set.getLockers()
+					uid := f.lockedBy(lockers, others)
+					for _, locker := range lockers {
+						locker.ForceUnlock(t.Context(), dsync.LockArgs{UID: uid})
+					}
+
+					if waiting {
+						start := time.Now()
+						if err := <-done; !errors.Is(err, context.Canceled) || time.Since(start) > 11*time.Second {
+							t.Errorf("group %d: got %v after %v, want it to be canceled", lost, err, time.Since(start))
+						}
+						unblock()
+					} else {
+						if err := <-done; err != nil {
+							t.Fatal(err)
+						}
+						if err := lkctx.Context().Err(); err != nil {
+							t.Error(err)
+						}
+						time.Sleep(11 * time.Second) // locks are refreshed every 10s
+						synctest.Wait()
+						if !errors.Is(lkctx.Context().Err(), context.Canceled) {
+							t.Errorf("group %d was lost, but the operation goes on", lost)
+						}
+						lk.Unlock(lkctx)
+					}
+					f.awaitUnlocked(t)
+				}
+			})
+		})
+	}
+}
+
+// TestObjectWriteLockRoundTrips verifies that more groups don't take longer.
+func TestObjectWriteLockRoundTrips(t *testing.T) {
+	const roundTrip = 100 * time.Millisecond
+	forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, together bool) {
+		if f.nodes == nil {
+			return // no round trips
+		}
+		for _, node := range f.nodes {
+			node.delay.Store(int64(roundTrip))
+			defer node.delay.Store(0)
+		}
+		want := time.Duration(len(lk.groups)) * roundTrip
+		if together {
+			want = 2 * roundTrip
+		}
+		start := time.Now()
+		lkctx, err := lk.GetLock(t.Context(), testLockTimeout(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took != want {
+			t.Errorf("took %v, want %v", took, want)
+		}
+		lk.Unlock(lkctx)
+	})
+}
+
+// TestObjectWriteLockMixedVersions verifies that operations exclude each other
+// while servers are upgraded. Servers without the locks on the nodes of every
+// set only take the one on those of the first set.
+func TestObjectWriteLockMixedVersions(t *testing.T) {
+	forEachObjectLockLayout(t, func(t *testing.T, f *objectLockFixture, lk *objectWriteLock, _ bool) {
+		objects := lk.groups[0].objects
+		writers := make([]atomic.Int64, len(objects)) // bits: new, old, upload
+		const isNew, isOld, isUpload = 1, 1 << 16, 1 << 32
+		// An old server doesn't exclude uploads of other sets, which is the bug.
+		// Uploads to different pools don't exclude each other.
+		conflict := func(held int64) bool {
+			n, o, u := held%isOld, held%isUpload/isOld, held/isUpload
+			return n+o > 1 || n > 0 && u > 0
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		timeout := newDynamicTimeout(10*time.Minute, 10*time.Minute)
+		var wg sync.WaitGroup
+		for worker := range 12 {
+			wg.Go(func() {
+				for round := range 20 {
+					var names []string
+					for i := range objects {
+						if worker%3 != 2 && (worker+round+i)%3 != 0 || worker%3 == 2 && (worker+round)%len(objects) == i {
+							names = append(names, objects[i])
+						}
+					}
+					if worker%2 == 0 {
+						slices.Reverse(names)
+					}
+					var l objectWriteLocker
+					var kind int64
+					switch worker % 3 {
+					case 0:
+						l, kind = f.z.newObjectWriteLock(lk.bucket, slices.Clone(names)...), isNew
+					case 1:
+						l, kind = f.z.NewNSLock(lk.bucket, slices.Clone(names)...), isOld
+					case 2:
+						pool := f.z.serverPools[round%len(f.z.serverPools)]
+						l, kind = pool.getHashedSet(names[0]).NewNSLock(lk.bucket, names[0]), isUpload
+					}
+					lkctx, err := l.GetLock(ctx, timeout)
+					if err != nil {
+						t.Errorf("worker %d: %v", worker, err)
+						return
+					}
+					for _, name := range names {
+						if held := writers[slices.Index(objects, name)].Add(kind); conflict(held) {
+							t.Errorf("%s is locked by several operations: %#x", name, held)
+						}
+					}
+					time.Sleep(10 * time.Millisecond)
+					for _, name := range names {
+						writers[slices.Index(objects, name)].Add(-kind)
+					}
+					l.Unlock(lkctx)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+// TestObjectWritesWithNodesDown verifies that operations work with a node down in
+// every pool. If half of the nodes of a set can't grant its lock, an upload may
+// hold it, so nothing is changed.
+func TestObjectWritesWithNodesDown(t *testing.T) {
+	for _, down := range []int{1, 2} {
+		for _, tt := range lockNodesWrites() {
+			t.Run(fmt.Sprintf("%s with %d down", tt.name, down), func(t *testing.T) {
+				f := newObjectLockFixture(t, objectLockDeployments[1].nodes)
+				useMemTier(t, newMemTier(&opRecorder{}))
+				set, object, versionID := f.z.serverPools[0].sets[0], "object", mustGetUUID()
+				if err := f.put(t.Context(), t, set, object, versionID, "data", nil); err != nil {
+					t.Fatal(err)
+				}
+				info := func() ObjectInfo {
+					oi, err := f.z.GetObjectInfo(t.Context(), lockNodesTestBucket, object, ObjectOptions{Versioned: true, VersionID: versionID})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return oi
+				}
+				oi := info()
+				if tt.remote {
+					if err := set.TransitionObject(t.Context(), oi.Bucket, oi.Name, ObjectOptions{
+						Versioned: true, VersionID: versionID, MTime: oi.ModTime,
+						Transition: TransitionOptions{Tier: tierExpiryTestTier, ETag: oi.ETag},
+					}); err != nil {
+						t.Fatal(err)
+					}
+					oi = info()
+				}
+				f.awaitUnlocked(t)
+				f.nodes[0].down.Store(true)
+				for _, node := range f.nodes[4 : 4+down] {
+					node.down.Store(true)
+				}
+				limit := 20 * time.Second
+				if down > 1 {
+					limit = 300 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				err := tt.write(ctx, f, set, oi)
+				if down == 1 {
+					if err != nil {
+						t.Error(err)
+					}
+				} else {
+					if !errors.As(err, &OperationTimedOut{}) {
+						t.Errorf("got %v, want a timeout", err)
+					}
+					if got := info(); !got.ModTime.Equal(oi.ModTime) || got.UserTags != oi.UserTags || got.TransitionedObject.Status != oi.TransitionedObject.Status || got.RestoreOngoing != oi.RestoreOngoing {
+						t.Errorf("the version was changed to %+v", got)
+					}
+				}
 				f.awaitUnlocked(t)
 			})
 		}

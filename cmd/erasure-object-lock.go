@@ -35,14 +35,23 @@ import (
 //
 // To exclude the former, the latter also lock the object on the nodes of the
 // set it belongs to in every pool (issue #263). They always take the lock on
-// the nodes of the first set before, and the others in the order of pools and
-// sets. Servers without this change use the same nodes, so an operation still
-// excludes whatever it did before while a cluster is being upgraded.
+// the nodes of the first set before. Servers without this change use the same
+// nodes, so an operation still excludes whatever it did before while a cluster
+// is being upgraded.
 //
-// Holding a lock on the nodes of another set, nothing may wait for one on the
-// first set's nodes, or for the lock of another object. With a single pool,
-// copies would do so, because they read one object and lock another one. See
-// copyCommitLock and splitByLockNodes for how that is avoided.
+// The other groups are locked at the same time, unless some of them have nodes
+// in common. That can't deadlock, because
+//
+//   - the lock on the nodes of the first set is taken before, and for all names
+//     at once. Operations with an object in common exclude each other there, so
+//     they never wait for each other in the other groups.
+//   - an operation that only holds a lock on the nodes of an object's set, such
+//     as an upload or healing, doesn't wait for one on the nodes of the first
+//     set, or for the lock of another object, before it releases its own.
+//
+// With a single pool the latter doesn't hold for copies, because they read one
+// object and lock another one. See copyCommitLock and splitByLockNodes for how
+// a deadlock is avoided there.
 
 // objectWriteLocker is a write lock on one or more objects.
 type objectWriteLocker interface {
@@ -75,21 +84,47 @@ func lockerNode(locker dsync.NetLocker) any {
 	return locker
 }
 
-// sameNodes returns whether both groups are locked by the same nodes, or in the
-// same table if the deployment is not distributed.
-func (g objectLockGroup) sameNodes(o objectLockGroup) bool {
+// nodes identifies the nodes that lock the group, or the table of its locks if
+// the deployment is not distributed.
+func (g objectLockGroup) nodes() []any {
 	if !g.set.nsMutex.isDistErasure {
-		return g.set.nsMutex == o.set.nsMutex
+		return []any{g.set.nsMutex}
 	}
-	return len(g.lockers) == len(o.lockers) && !slices.ContainsFunc(g.lockers, func(locker dsync.NetLocker) bool {
-		return !slices.ContainsFunc(o.lockers, func(other dsync.NetLocker) bool {
-			return lockerNode(locker) == lockerNode(other)
-		})
+	nodes := make([]any, len(g.lockers))
+	for i, locker := range g.lockers {
+		nodes[i] = lockerNode(locker)
+	}
+	return nodes
+}
+
+// sameNodes returns whether both groups are locked by the same nodes.
+func (g objectLockGroup) sameNodes(o objectLockGroup) bool {
+	nodes, others := g.nodes(), o.nodes()
+	return len(nodes) == len(others) && !slices.ContainsFunc(nodes, func(node any) bool {
+		return !slices.Contains(others, node)
 	})
 }
 
+// separateNodes returns whether no node is in more than one of the groups.
+func separateNodes(groups []objectLockGroup) bool {
+	seen := make(map[any]struct{})
+	for _, g := range groups {
+		nodes := g.nodes()
+		for _, node := range nodes {
+			if _, ok := seen[node]; ok {
+				return false
+			}
+		}
+		for _, node := range nodes {
+			seen[node] = struct{}{}
+		}
+	}
+	return true
+}
+
 // objectLockGroups returns the groups to lock for changing the given objects,
-// in the order in which they have to be locked. Each has different nodes.
+// in the order in which they have to be locked. No two have the same nodes, but
+// they may have some in common.
 func (z *erasureServerPools) objectLockGroups(objects []string) []objectLockGroup {
 	groups := []objectLockGroup{newObjectLockGroup(z.serverPools[0].sets[0], objects)}
 	for _, pool := range z.serverPools {
@@ -157,37 +192,75 @@ type objectGroupLocker interface {
 func (l *objectWriteLock) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
 	lockSource := getSource(2)
 	start := time.Now()
-	lkctx := LockContext{ctx: ctx, cancel: func() {}}
-	for i := range l.groups {
-		left := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{
-			timeout:       max(timeout.Timeout()-time.Since(start), time.Millisecond),
+	total := timeout.Timeout()
+	together := separateNodes(l.groups)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	lkctx := LockContext{ctx: opCtx, cancel: cancel}
+	for len(l.held) < len(l.groups) {
+		n := 1
+		if together && len(l.held) > 0 {
+			n = len(l.groups) - len(l.held)
+		}
+		left := dynamicTimeoutOpts{
+			timeout:       max(total-time.Since(start), time.Millisecond),
 			minimum:       time.Millisecond,
 			retryInterval: timeout.RetryInterval(),
-		})
-		held := l.newLock(i)
-		groupCtx, err := held.getLock(lkctx.Context(), left, lockSource)
-		if err != nil {
+		}
+		if err := l.lockNext(lkctx, n, left, lockSource); err != nil {
 			timeout.LogFailure()
-			l.Unlock(LockContext{})
+			l.Unlock(lkctx)
 			return LockContext{ctx: ctx, cancel: func() {}}, err
 		}
-		held.lkctx = groupCtx
-		l.held = append(l.held, held)
-		lkctx.ctx = groupCtx.Context()
 	}
 	timeout.LogSuccess(time.Since(start))
 	return lkctx, nil
 }
 
+// lockNext locks the next n groups at the same time. If one of them can't be
+// locked, it cancels lkctx, so that the others don't wait any longer, and
+// returns once all of them have ended. Those that were locked are in l.held.
+func (l *objectWriteLock) lockNext(lkctx LockContext, n int, timeout dynamicTimeoutOpts, lockSource string) error {
+	next := make([]heldObjectLock, n)
+	for i := range next {
+		next[i] = l.newLock(len(l.held) + i)
+	}
+	errs := make([]error, n)
+	var firstErr error
+	var once sync.Once
+	var wg sync.WaitGroup
+	for i := range next {
+		wg.Go(func() {
+			next[i].lkctx, errs[i] = next[i].getLock(lkctx.Context(), newDynamicTimeoutWithOpts(timeout), lockSource)
+			if errs[i] != nil {
+				once.Do(func() { firstErr = errs[i] }) // the others may only have been canceled
+				lkctx.Cancel()
+				return
+			}
+			// The context of the group ends if its lock is lost.
+			context.AfterFunc(next[i].lkctx.Context(), lkctx.Cancel)
+		})
+	}
+	wg.Wait()
+	for i := range next {
+		if errs[i] == nil {
+			l.held = append(l.held, next[i])
+		}
+	}
+	return firstErr
+}
+
 // Unlock releases the locks of all groups.
-func (l *objectWriteLock) Unlock(LockContext) {
+func (l *objectWriteLock) Unlock(lkctx LockContext) {
+	lkctx.Cancel()
 	for _, held := range slices.Backward(l.held) {
 		held.Unlock(held.lkctx)
 	}
 	l.held = nil
 }
 
-// newLock returns the lock of a group. The groups before it must be locked.
+// newLock returns the lock of a group. Groups before it that have some of its
+// nodes must be locked.
 func (l *objectWriteLock) newLock(i int) heldObjectLock {
 	g := l.groups[i]
 	if !g.set.nsMutex.isDistErasure {
@@ -200,7 +273,8 @@ func (l *objectWriteLock) newLock(i int) heldObjectLock {
 	return heldObjectLock{objectGroupLocker: di, dist: di}
 }
 
-// lockersOf returns the lockers for a group. The groups before it must be locked.
+// lockersOf returns the lockers for a group. Groups before it that have some of
+// its nodes must be locked.
 func (l *objectWriteLock) lockersOf(i int) []dsync.NetLocker {
 	lockers := slices.Clone(l.groups[i].lockers)
 	for n, locker := range lockers {
@@ -216,7 +290,7 @@ func (l *objectWriteLock) lockersOf(i int) []dsync.NetLocker {
 func (l *objectWriteLock) sharedLocker(i int, locker dsync.NetLocker) *sharedNodeLocker {
 	missing := l.groups[i].objects
 	var uids []string
-	for j, held := range l.held[:i] {
+	for j, held := range l.held[:min(i, len(l.held))] {
 		n := slices.IndexFunc(l.groups[j].lockers, func(other dsync.NetLocker) bool {
 			return lockerNode(other) == lockerNode(locker)
 		})

@@ -631,14 +631,37 @@ before.
   a rolling upgrade. The protection is complete once all servers are upgraded.
 - Deletes, copies, and with several pools also tag, retention, transition and
   restore requests, take one more lock for every other group of nodes that stores
-  the object. That adds a network round trip each. A bulk delete takes one lock
-  for each group of nodes, one after the other if there are several pools.
+  the object. These locks are taken at the same time, which adds one network round
+  trip. They are taken one after the other if some of the groups have nodes in
+  common. The timeout for getting a lock is for all of them together.
 - With one pool, deletes now also wait for downloads and conditional uploads of
   the object that are in progress, as they always did with a single erasure set.
   A bulk delete processes the objects of each group of nodes separately, so some
   can be deleted while others fail with a timeout.
-- With several pools, these requests fail with a timeout if more than half of the
-  nodes that store the object in any pool are down, even if it is in another pool.
 - With one pool whose erasure sets are on different nodes, copying to another
   object locks the destination when it is stored, like an upload, and no longer
   while the source is read.
+
+### Several pools with nodes down
+
+With several pools, deletes, copies and changes of tags, metadata, retention, legal
+hold, transition or restore need the lock of the object in every pool, even if only
+one pool has the object. In each pool, the nodes of the erasure set that the object
+name belongs to have to grant it. If half or more of them are down, for example two
+of four, the request waits and then fails with a timeout. Nothing is changed. The
+wait is up to 5 minutes for single deletes, transitions and restores, and up to 10
+minutes for the others. It can become longer after repeated timeouts.
+
+If those nodes are in
+
+- the first erasure set of the first pool, these requests timed out before as well.
+- the erasure set that has the object, they failed before because of missing
+  drives. Only deleting all versions at once reported success, without the nodes
+  that were down.
+- any other erasure set, **these requests worked before and fail now**. Exceptions
+  are batch expiry, and restoring an object in the first pool. They failed before.
+
+For a copy, this applies to the destination. Copies to a new name already failed
+before if too few drives of one of the pools were left to read from. Uploads,
+multipart uploads and downloads lock the same nodes as before. Deletes and changes
+work again once more than half of the nodes are back.
