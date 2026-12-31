@@ -1160,6 +1160,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Audit and events name the account that signed the policy.
+	logger.GetReqInfo(ctx).Cred = cred
+	logger.GetReqInfo(ctx).Owner = globalActiveCred.AccessKey == cred.AccessKey
+	r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
+
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
 	// Bound decoded entries across all list parts, including repeated names.
