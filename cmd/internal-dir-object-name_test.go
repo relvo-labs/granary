@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -658,6 +659,70 @@ func TestAPIInternalDirObjectNameReplication(t *testing.T) {
 			t.Errorf("%s: folder/ is not deleted: %v", instance, err)
 		}
 	}})
+}
+
+// TestAPIInternalDirObjectNameBatchReplicate covers objects that a batch job
+// copies from another server, which can use the internal name for an object that
+// is not a directory object.
+func TestAPIInternalDirObjectNameBatchReplicate(t *testing.T) {
+	const content = "replicated"
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(xhttp.ETag, r.Header.Get("If-Match"))
+		w.Header().Set(xhttp.LastModified, UTCNow().Format(http.TimeFormat))
+		io.WriteString(w, content)
+	}))
+	defer source.Close()
+	core, err := minio.NewCore(strings.TrimPrefix(source.URL, "http://"), &minio.Options{
+		Creds: credentials.NewStaticV4("access", "secretkey", ""), Region: "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execInternalDirTest(t, func(t *testing.T, obj ObjectLayer, bucket string, _ http.Handler, _ auth.Credentials) {
+		replicate := func(prefix, name, etag string, deleteMarker bool) error {
+			job := &BatchJobReplicateV1{
+				Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceS3, Bucket: "remote"},
+				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: bucket, Prefix: prefix},
+			}
+			return job.ReplicateFromSource(t.Context(), obj, core, ObjectInfo{
+				Bucket: "remote", Name: name, ETag: etag, Size: int64(len(content)), ModTime: UTCNow(), DeleteMarker: deleteMarker,
+			}, false)
+		}
+		const single, multi = "d41d8cd98f00b204e9800998ecf8427e", "d41d8cd98f00b204e9800998ecf8427e-1"
+		internalDirPut(t, obj, bucket, "dir/"+internalDirMarker, "original", nil)
+		want := internalDirState(t, obj, bucket)
+		for _, tc := range []struct {
+			name, prefix, object, etag string
+			deleteMarker               bool
+		}{
+			{name: "single", object: internalDirName, etag: single},
+			{name: "multipart", object: internalDirName, etag: multi},
+			{name: "delete-marker", object: internalDirName, deleteMarker: true},
+			{name: "prefix", prefix: "dir", object: internalDirName, etag: single},
+			{name: "unclean", prefix: "dir", object: "x/../" + internalDirName + "/.", etag: single},
+			{name: "missing", object: "missing" + globalDirSuffix, etag: single},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var invalid ObjectNameInvalid
+				if err := replicate(tc.prefix, tc.object, tc.etag, tc.deleteMarker); !errors.As(err, &invalid) {
+					t.Errorf("got error %v, want an invalid object name", err)
+				}
+				if got := internalDirState(t, obj, bucket); got != want {
+					t.Errorf("changed\n%s\nto\n%s", want, got)
+				}
+				replicaRepairContent(t, obj, bucket, "dir/"+internalDirMarker, "", "original")
+			})
+		}
+		for _, name := range []string{"folder/", "folder", "other" + globalDirSuffix + "/nested"} {
+			for _, prefix := range []string{"", "to"} {
+				if err := replicate(prefix, name, single, false); err != nil {
+					t.Errorf("%s: %v", name, err)
+					continue
+				}
+				replicaRepairContent(t, obj, bucket, pathJoin(prefix, name), "", content)
+			}
+		}
+	})
 }
 
 // internalDirFTP logs in and returns functions to send a command, and to send
