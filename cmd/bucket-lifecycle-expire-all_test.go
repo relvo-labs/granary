@@ -153,16 +153,16 @@ func (f *expireAllFixture) scan(t *testing.T, pool int, name string, want lifecy
 	if err != nil {
 		t.Fatal(err)
 	}
-	ois := make([]ObjectInfo, len(fivs.Versions))
+	infos := make([]ObjectInfo, len(fivs.Versions))
 	for i, fi := range fivs.Versions {
-		ois[i] = fi.ToObjectInfo(delAllBucket, object, f.state == versioning.Enabled)
+		infos[i] = fi.ToObjectInfo(delAllBucket, object, f.state == versioning.Enabled)
 	}
 	lc, err := globalLifecycleSys.Get(delAllBucket)
 	if err != nil {
 		t.Fatal(err)
 	}
 	item := scannerItem{bucket: delAllBucket, objectName: object, lifeCycle: lc}
-	item.applyActions(t.Context(), f.obj, ois, objectlock.Retention{}, &sizeSummary{}, nil)
+	item.applyActions(t.Context(), f.obj, infos, objectlock.Retention{}, &sizeSummary{}, nil)
 	if len(f.queue) != 1 {
 		t.Fatalf("expected one queued task, got %d", len(f.queue))
 	}
