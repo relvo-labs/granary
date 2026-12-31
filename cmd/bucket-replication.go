@@ -777,6 +777,7 @@ func (m caseInsensitiveMap) Lookup(key string) (string, bool) {
 }
 
 func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (putOpts minio.PutObjectOptions, isMP bool, err error) {
+	objInfo.UserDefined = strictestMetadata(objInfo.UserDefined, objInfo.otherRetention)
 	meta := make(map[string]string)
 	isSSEC := crypto.SSEC.IsEncrypted(objInfo.UserDefined)
 
@@ -1429,6 +1430,8 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 
 	objInfo := gr.ObjInfo
 	objInfo.ETag = replicationSourceETag(objInfo)
+	// Compare and update the replica with what a new one would get.
+	objInfo.UserDefined = strictestMetadata(objInfo.UserDefined, objInfo.otherRetention)
 
 	// make sure we have the latest metadata for metrics calculation
 	rinfo.PrevReplicationStatus = objInfo.TargetReplicationStatus(tgt.ARN)

@@ -639,16 +639,17 @@ func FilterObjectLockMetadata(metadata map[string]string, filterRetention, filte
 	dst := metadata
 	var copied bool
 	delKey := func(key string) {
-		key = strings.ToLower(key)
-		if _, ok := metadata[key]; !ok {
-			return
+		for _, key := range []string{key, strings.ToLower(key)} {
+			if _, ok := metadata[key]; !ok {
+				continue
+			}
+			if !copied {
+				dst = make(map[string]string, len(metadata))
+				maps.Copy(dst, metadata)
+				copied = true
+			}
+			delete(dst, key)
 		}
-		if !copied {
-			dst = make(map[string]string, len(metadata))
-			maps.Copy(dst, metadata)
-			copied = true
-		}
-		delete(dst, key)
 	}
 	legalHold := GetObjectLegalHoldMeta(metadata)
 	if !legalHold.Status.Valid() || filterLegalHold {

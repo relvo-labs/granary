@@ -847,6 +847,7 @@ func auditLogRebalance(ctx context.Context, apiName, bucket, object, versionID s
 
 func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, bucket string, gr *GetObjectReader) (err error) {
 	oi := gr.ObjInfo
+	oi.UserDefined = strictestMetadata(oi.UserDefined, oi.otherRetention)
 
 	defer func() {
 		gr.Close()

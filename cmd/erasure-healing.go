@@ -528,6 +528,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		copyPartsMetadata[i] = partsMetadata[i]
 	}
 
+	latestMeta.Metadata = strictestMetadata(latestMeta.Metadata, latestMeta.otherRetention)
 	for i := range outDatedDisks {
 		if outDatedDisks[i] == nil {
 			continue

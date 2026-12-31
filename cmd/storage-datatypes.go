@@ -242,6 +242,10 @@ type FileInfo struct {
 	// File metadata
 	Metadata map[string]string `msg:"meta"`
 
+	// Metadata of a copy whose retention has another mode than the one in
+	// Metadata, see applyLockState. Not stored or sent.
+	otherRetention map[string]string `msg:"-"`
+
 	// All the parts per object.
 	Parts []ObjectPartInfo `msg:"parts"`
 
