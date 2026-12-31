@@ -637,16 +637,45 @@ before.
 - Deletes now also wait for conditional uploads of the object that are in progress,
   as they always did with a single erasure set. With several pools, the changes
   listed above do so too. With one pool, deletes also wait for downloads.
-- If a request can't get all locks within about a second, it releases those it has
-  and tries again a few seconds later, until the timeout. Downloads and uploads of
-  the same object can be delayed by about 1 to 2 seconds whenever it tries. The
-  delay is longer if many requests wait for the same object. In a test with 16 of
-  them, single downloads took up to 13 seconds. Other objects are not affected.
+- If a request can't get all locks, it releases those it has and tries again later,
+  first after about 0.2 seconds, then up to 5 seconds apart, until the timeout.
+  With several pools, this can delay downloads and uploads of the same object, see
+  below. Other objects are not affected.
 - A bulk delete with one pool processes the objects of each group of nodes
   separately, so some can be deleted while others fail with a timeout.
 - With one pool whose erasure sets are on different nodes, copying to another
   object locks the destination when it is stored, like an upload, and no longer
   while the source is read.
+
+### Delays while requests wait for a lock
+
+With several pools, a request that waits for the lock of an object holds some of the
+locks for a short time whenever it tries again. Downloads and uploads of this object
+have to wait meanwhile. How long depends on the number of waiting requests for the
+object, on how often new ones arrive, and on how fast the nodes answer. These are the
+longest waits of single downloads and uploads in simulations of 4 minutes with two
+pools:
+
+| Requests for the same object | Nodes are down | Nodes don't answer | Single node |
+| --- | --- | --- | --- |
+| 1 waiting | up to 2 s | 2 s | 0.1 s |
+| 16 waiting | up to 2 s | 3 min | 4 s |
+| 64 waiting | up to 2 s | 4 min | 14 s |
+| 200 waiting | up to 2 s | 4 min | 1 min |
+| a new one every 0.3 s | up to 2 s | 4 min | 1.5 min |
+
+- *Nodes are down*: half of the nodes of a set in the other pool refuse connections,
+  and the others answer within 1 ms. More than 98% of the downloads and uploads took
+  less than a second. In 72 more runs, the longest wait was 5 seconds. If the nodes
+  need 5 ms to answer, it can be 12 seconds with 200 waiting requests.
+- *Nodes don't answer*: they still have a connection, but don't reply, so every try
+  takes a second. With 16 waiting requests, half of the downloads took 3 seconds or
+  more. With a new request every 0.3 seconds, it was more than 1.5 minutes. This ends
+  when the servers give up the connection, usually after 20 to 30 seconds. If a node
+  keeps it alive without handling locks, it lasts until the requests time out.
+- *Single node*: a deployment with several pools on one node, while a conditional
+  upload of the object is in progress. With 200 waiting requests, half of the
+  downloads took 7 seconds or more.
 
 ### Several pools with nodes down
 
@@ -669,7 +698,7 @@ If those nodes are in
 
 For a copy, this applies to the destination. Copies to a new name already failed
 before if too few drives of one of the pools were left to read from. Uploads,
-multipart uploads and downloads work or fail as before, apart from the delay
+multipart uploads and downloads work or fail as before, apart from the delays
 described above. Deletes and changes work again once more than half of the nodes
 are back.
 

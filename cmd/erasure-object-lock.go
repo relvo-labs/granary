@@ -186,6 +186,7 @@ type objectWriteLock struct {
 	bucket string
 	groups []objectLockGroup
 	held   []heldObjectLock // by group
+	since  time.Time        // when the first group was locked
 }
 
 type heldObjectLock struct {
@@ -207,36 +208,30 @@ const (
 	// would delay others that use the object.
 	objectLockWait = time.Second
 
-	// objectLockRetryInterval is the time between requests in the first attempt.
-	// Uploads usually hold the lock for less than that. dsync doesn't look at
-	// the timeout in between, so locks may be held for this much longer.
-	objectLockRetryInterval = 250 * time.Millisecond
-
-	// objectLockLocalWait replaces objectLockWait after the first attempt if the
-	// deployment is not distributed.
+	// objectLockLocalWait replaces objectLockWait if the deployment is not
+	// distributed. It is long enough for most uploads to release their lock.
 	objectLockLocalWait = 50 * time.Millisecond
 
 	// objectLockMinBackoff and objectLockMaxBackoff limit the time without locks
-	// between attempts. The first is about the longest interval at which a read
-	// asks for its lock again after waiting for one attempt. The second is the
-	// longest interval of dsync.
-	objectLockMinBackoff = time.Second
+	// between attempts if the nodes answer at once. They are the shortest and the
+	// longest interval of dsync. Uploads usually release their lock within the first.
+	objectLockMinBackoff = 250 * time.Millisecond
 	objectLockMaxBackoff = 5 * time.Second
 )
 
 // GetLock takes the locks of all groups, or none if it returns an error. The
 // timeout is for all of them. The context is canceled if any of them is lost.
 //
-// It waits for the first group as long as needed. If the others can't be locked
-// soon after, it releases all locks and starts over some time later. From then
-// on it asks for the others only once per attempt. Otherwise, many waiting
-// requests would take turns in blocking reads of the object.
+// It waits for the first group as long as needed, but asks for the others only
+// once. If they can't be locked, it releases all locks and starts over some time
+// later. Asking again with the first group locked would block reads of the object
+// for most of the time if many requests wait, or if new ones keep coming.
 func (l *objectWriteLock) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
 	lockSource := getSource(2)
 	start := time.Now()
 	deadline := start.Add(timeout.Timeout())
 	for attempt := 0; ; attempt++ {
-		lkctx, err := l.tryLock(ctx, deadline, timeout.RetryInterval(), attempt == 0, lockSource)
+		lkctx, err := l.tryLock(ctx, deadline, timeout.RetryInterval(), lockSource)
 		if err == nil {
 			timeout.LogSuccess(time.Since(start))
 			return lkctx, nil
@@ -254,10 +249,9 @@ func (l *objectWriteLock) GetLock(ctx context.Context, timeout *dynamicTimeout) 
 	}
 }
 
-// tryLock makes one attempt to lock all groups. The first one asks repeatedly
-// for those after the first group. If it returns an error, the groups in l.held
-// are still locked.
-func (l *objectWriteLock) tryLock(ctx context.Context, deadline time.Time, retryInterval time.Duration, first bool, lockSource string) (LockContext, error) {
+// tryLock makes one attempt to lock all groups. The retry interval is for the
+// first one. If it returns an error, the groups in l.held are still locked.
+func (l *objectWriteLock) tryLock(ctx context.Context, deadline time.Time, retryInterval time.Duration, lockSource string) (LockContext, error) {
 	together := separateNodes(l.groups)
 	opCtx, cancel := context.WithCancel(ctx)
 	lkctx := LockContext{ctx: opCtx, cancel: cancel}
@@ -269,11 +263,7 @@ func (l *objectWriteLock) tryLock(ctx context.Context, deadline time.Time, retry
 				n = len(l.groups) - len(l.held)
 			}
 			left.timeout = min(left.timeout, objectLockWait)
-			if !first {
-				left.retryInterval = -1
-			} else if retryInterval == 0 {
-				left.retryInterval = objectLockRetryInterval
-			}
+			left.retryInterval = -1
 		}
 		left.timeout = max(left.timeout, time.Millisecond)
 		left.minimum = left.timeout
@@ -281,13 +271,17 @@ func (l *objectWriteLock) tryLock(ctx context.Context, deadline time.Time, retry
 			cancel()
 			return lkctx, err
 		}
+		if len(l.held) == 1 {
+			l.since = time.Now()
+		}
 	}
 	return lkctx, nil
 }
 
 // backOff releases all locks of an attempt and waits until the next one. It
 // returns false if there is no time left for one. The wait gets longer with
-// every attempt, and is random so that requests don't meet again and again.
+// every attempt, and is random so that requests don't meet again and again. It
+// is at least as long as the locks were held, so that others get their turn.
 func (l *objectWriteLock) backOff(ctx context.Context, deadline time.Time, attempt int) bool {
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		return false
@@ -304,7 +298,9 @@ func (l *objectWriteLock) backOff(ctx context.Context, deadline time.Time, attem
 		wg.Wait()
 	}()
 
-	limit := min(2*objectLockMinBackoff<<min(attempt, 10), objectLockMaxBackoff)
+	// Nodes that don't answer make every attempt hold the first lock for long.
+	limit := 2 * min(time.Since(l.since), objectLockMaxBackoff)
+	limit = min(max(limit, objectLockMinBackoff)<<min(attempt, 10), objectLockMaxBackoff)
 	wait := limit/2 + rand.N(limit/2)
 	timer := time.NewTimer(min(wait, time.Until(deadline)))
 	defer timer.Stop()
