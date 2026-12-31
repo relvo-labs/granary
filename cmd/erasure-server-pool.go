@@ -1857,7 +1857,9 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		}
 	}
 
-	if len(prefix) > 0 && maxKeys == 1 && marker == "" {
+	// The stored name of a directory object would find that object, although its
+	// name doesn't have the prefix (#269).
+	if len(prefix) > 0 && maxKeys == 1 && marker == "" && !isEncodedDirObject(prefix) {
 		// Optimization for certain applications like
 		// - Cohesity
 		// - Actifio, Splunk etc.

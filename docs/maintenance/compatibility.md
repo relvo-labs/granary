@@ -722,3 +722,28 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Stored names of directory objects are rejected
+
+A directory object, whose name ends with `/`, is stored under a name that ends
+with `__XLDIR__` instead. Since
+[issue #269](https://github.com/relvo-labs/granary/issues/269), requests can no
+longer use such names. They fail with HTTP 400 `XMinioInvalidObjectName`,
+whether the object exists or not, and also for users that no policy restricts.
+Deleting multiple objects reports the error for the key and deletes the others.
+A force delete is also rejected if any path element of the name ends that way.
+Listings with such a prefix only return names that start with it.
+
+Batch replication from another S3 server doesn't write objects with such names,
+and logs an error for each. If the job retries, its final counts and status can
+be wrong, see [issue #268](https://github.com/relvo-labs/granary/issues/268).
+
+With `x-minio-extract`, files in a ZIP archive whose name ends with `__XLDIR__`
+can no longer be read individually. Download the archive instead.
+
+Existing data stays available, use `foo/` instead of `foo__XLDIR__`. Content
+that was uploaded under the stored name with server-side encryption is an
+exception, but unless it is empty it could not be read before either, by
+either name. Unfinished multipart uploads with such a name can no longer be
+completed or aborted, and are removed by the cleanup of stale uploads. Upgrade
+all servers, since earlier releases still accept these names.

@@ -1294,6 +1294,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Sanitize the source object name similar to NewMultipart and PutObject API
 	srcObject = trimLeadingSlash(srcObject)
+	if isEncodedDirObject(srcObject) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
 
 	if vid != "" && vid != nullVersionID {
 		_, err := uuid.Parse(vid)
@@ -2682,6 +2686,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	var invalidStorageClass atomic.Bool
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
+		if isEncodedDirObject(object) {
+			return ObjectNameInvalid{Bucket: bucket, Object: object}
+		}
+
 		r := entryReq.Clone(entryReq.Context())
 		ctx, mergeTags := newExtractEntryContext(ctx)
 		defer mergeTags()

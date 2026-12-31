@@ -501,6 +501,9 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	oss := make([]*objSweeper, len(deleteObjectsReq.Objects))
 	for index, object := range deleteObjectsReq.Objects {
 		apiErrCode := authErr
+		if apiErrCode == ErrNone && isEncodedDirObject(object.ObjectName) {
+			apiErrCode = ErrInvalidObjectName
+		}
 		if apiErrCode == ErrNone {
 			authInfo, authInfoErr := getObjectInfoFn(ctx, bucket, object.ObjectName, ObjectOptions{VersionID: object.VersionID})
 			authReq := r.Clone(r.Context())
@@ -1274,6 +1277,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			return
 		}
 		setRequestObjectTags(r, requestTags.String())
+	}
+	for _, target := range authTargets {
+		if isEncodedDirObject(target.Key) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+			return
+		}
 	}
 	actions := []policy.Action{policy.PutObjectAction}
 	if len(fanOutEntries) > 0 {

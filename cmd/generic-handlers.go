@@ -447,7 +447,7 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			return
 		}
 		// For all other requests reject access to reserved buckets
-		bucketName, _ := request2BucketObjectName(r)
+		bucketName, objectName := request2BucketObjectName(r)
 		if isMinioReservedBucket(bucketName) || isMinioMetaBucket(bucketName) {
 			if !guessIsRPCReq(r) && !guessIsBrowserReq(r) && !guessIsHealthCheckReq(r) && !guessIsMetricsReq(r) && !isAdminReq(r) && !isKMSReq(r) {
 				if ok {
@@ -467,6 +467,21 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 				}
 				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidBucketName), r.URL)
+				return
+			}
+			// Object names that are not in the URL path are checked by the handlers.
+			if isEncodedDirObject(objectName) {
+				if ok {
+					tc.FuncName = "handler.ValidRequest"
+					tc.ResponseRecorder.LogErrBody = r.Method != http.MethodHead
+				}
+				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
+				if r.Method == http.MethodHead {
+					writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(ErrInvalidObjectName))
+				} else {
+					writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+				}
+				atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
 				return
 			}
 		}

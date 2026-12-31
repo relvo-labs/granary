@@ -289,6 +289,12 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 		}
 	}
 
+	// A force delete removes the path of the name as is. It must not be the path
+	// that a directory object is stored in, or be below it (#269).
+	if deletePrefix && strings.Contains(object+SlashSeparator, globalDirSuffixWithSlash) {
+		return opts, ObjectNameInvalid{Bucket: bucket, Object: object}
+	}
+
 	opts.DeletePrefix = deletePrefix
 	opts.Versioned = globalBucketVersioningSys.PrefixEnabled(bucket, object)
 	// Objects matching prefixes should not leave delete markers,
