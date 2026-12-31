@@ -20,11 +20,13 @@ package cmd
 import (
 	"bytes"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	xhttp "github.com/relvo-labs/granary/internal/http"
+	"github.com/relvo-labs/granary/internal/s3select"
 )
 
 // TestParseRestoreObjStatus tests parseRestoreObjStatus
@@ -243,5 +245,51 @@ func TestValidateTransitionTier(t *testing.T) {
 		if err != tc.expectedErr {
 			t.Fatalf("Test %d: Expected %v but got %v", i+1, tc.expectedErr, err)
 		}
+	}
+}
+
+func TestSelectRecordDelimiterValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name, fields, want string
+	}{
+		{"default", "", "\n"},
+		{"two-runes", "<RecordDelimiter>&#x1F9EA;界</RecordDelimiter>", "🧪界"},
+		{"three-ascii", "<RecordDelimiter>abc</RecordDelimiter>", ""},
+		{"three-runes", "<RecordDelimiter>🧪界字</RecordDelimiter>", ""},
+		{"repeated", "<RecordDelimiter>abc</RecordDelimiter><RecordDelimiter>|</RecordDelimiter>", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const expr = "<Expression>SELECT * FROM S3Object</Expression><ExpressionType>SQL</ExpressionType>"
+			content := expr + "<InputSerialization><CSV>" + tt.fields + "</CSV></InputSerialization><OutputSerialization><CSV/></OutputSerialization>"
+			check := func(t *testing.T, selected *s3select.S3Select, err error) {
+				t.Helper()
+				if tt.want == "" {
+					selectErr, ok := err.(s3select.SelectError)
+					if !ok || selectErr.HTTPStatusCode() != http.StatusBadRequest || selectErr.ErrorCode() != "MalformedXML" {
+						t.Fatalf("expected MalformedXML (400), got %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := selected.Input.CSVArgs.RecordDelimiter; got != tt.want {
+					t.Fatalf("delimiter = %q, want %q", got, tt.want)
+				}
+			}
+			t.Run("direct", func(t *testing.T) {
+				selected, err := s3select.NewS3Select(strings.NewReader("<SelectObjectContentRequest>" + content + "</SelectObjectContentRequest>"))
+				check(t, selected, err)
+			})
+			t.Run("restore", func(t *testing.T) {
+				req, err := parseRestoreRequest(strings.NewReader(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Type>SELECT</Type><SelectParameters>` +
+					content + "</SelectParameters></RestoreRequest>"))
+				if err != nil {
+					check(t, nil, err)
+					return
+				}
+				check(t, &req.SelectParameters.S3Select, nil)
+			})
+		})
 	}
 }

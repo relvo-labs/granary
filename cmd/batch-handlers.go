@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -87,16 +88,68 @@ func (r *BatchJobReplicateV1) RedactSensitive() {
 	if r == nil {
 		return
 	}
-	if r.Target.Creds.SecretKey != "" {
-		r.Target.Creds.SecretKey = redactedText
-	}
-	if r.Target.Creds.SessionToken != "" {
-		r.Target.Creds.SessionToken = redactedText
-	}
+	r.Source.Endpoint = redactEndpoint(r.Source.Endpoint)
+	r.Source.Creds.redactSensitive()
+	r.Target.Endpoint = redactEndpoint(r.Target.Endpoint)
+	r.Target.Creds.redactSensitive()
+	r.Flags.Notify.redactSensitive()
 }
 
 // RedactSensitive will redact any sensitive information in b.
-func (r *BatchJobKeyRotateV1) RedactSensitive() {}
+func (r *BatchJobKeyRotateV1) RedactSensitive() {
+	if r == nil {
+		return
+	}
+	r.Flags.Notify.redactSensitive()
+}
+
+func (c *BatchJobReplicateCredentials) redactSensitive() {
+	if c.SecretKey != "" {
+		c.SecretKey = redactedText
+	}
+	if c.SessionToken != "" {
+		c.SessionToken = redactedText
+	}
+}
+
+func (b *BatchJobNotification) redactSensitive() {
+	b.Endpoint = redactEndpoint(b.Endpoint)
+	if b.Token != "" {
+		b.Token = redactedText
+	}
+}
+
+// endpointScheme matches the scheme of an endpoint, also a repeated one or one
+// with a wrong number of slashes. "http:" alone can be a host without a port.
+var endpointScheme = regexp.MustCompile(`^(?i:(?:https?:)?//+(?:https?://+)*|https?:/)`)
+
+// redactEndpoint hides user:password@ in an endpoint, with or without a scheme.
+// The user name is hidden as well, it may be an API token. Everything else is
+// returned as is.
+func redactEndpoint(endpoint string) string {
+	if !strings.Contains(endpoint, "@") && !strings.Contains(endpoint, "%40") {
+		return endpoint
+	}
+	scheme := endpointScheme.FindString(endpoint)
+	rest := endpoint[len(scheme):]
+	if s, r, ok := strings.Cut(rest, "://"); ok && scheme == "" && !strings.ContainsAny(s, ":/?#@") {
+		// Not a supported scheme, it may be part of the credentials.
+		rest = r
+	}
+	if u, err := url.Parse("http://" + rest); err != nil || u.Host == "" {
+		// Unusable as an endpoint, there is no telling where credentials are.
+		return redactedText
+	}
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at <= 0 {
+		return endpoint
+	}
+	return scheme + redactedText + rest[at:]
+}
 
 func notifyEndpoint(ctx context.Context, ri *batchJobInfo, endpoint, token string) error {
 	if endpoint == "" {
@@ -756,6 +809,22 @@ type batchJobInfo struct {
 	DeleteMarkersFailed int64 `json:"deleteMarkersFailed" msg:"dmf"`
 	BytesTransferred    int64 `json:"bytesTransferred" msg:"bt"`
 	BytesFailed         int64 `json:"bytesFailed" msg:"bf"`
+
+	// Object versions an expire job kept because of their retention or legal
+	// hold. They count neither as expired nor as failed.
+	ObjectsProtected int64 `json:"objectsProtected" msg:"obp"`
+
+	// Protected versions stay in the bucket, so a resumed job can visit them
+	// again. ObjectsProtected already covers all versions of objects named
+	// before ProtectedBefore, and the versions in ProtectedSeen, which maps
+	// object names to version IDs.
+	ProtectedBefore string                     `json:"-" msg:"pbf"`
+	ProtectedSeen   map[string]map[string]bool `json:"-" msg:"psn"`
+
+	// First object of every expire batch in progress, and the last object of
+	// the most recently started one. Batches start in object name order.
+	expiring     map[int]string `json:"-" msg:"-"`
+	expiringLast string         `json:"-" msg:"-"`
 }
 
 const (
@@ -875,6 +944,7 @@ func (ri *batchJobInfo) loadByPath(ctx context.Context, api ObjectLayer, path st
 	return nil
 }
 
+// clone returns a copy for reporting, without the state to resume a job.
 func (ri *batchJobInfo) clone() *batchJobInfo {
 	ri.mu.RLock()
 	defer ri.mu.RUnlock()
@@ -896,6 +966,7 @@ func (ri *batchJobInfo) clone() *batchJobInfo {
 		DeleteMarkersFailed: ri.DeleteMarkersFailed,
 		BytesTransferred:    ri.BytesTransferred,
 		BytesFailed:         ri.BytesFailed,
+		ObjectsProtected:    ri.ObjectsProtected,
 		Attempts:            ri.Attempts,
 	}
 }
@@ -917,7 +988,7 @@ func (ri *batchJobInfo) countItem(size int64, dmarker, success bool, attempt int
 				ri.DeleteMarkersFailed--
 			} else {
 				ri.ObjectsFailed--
-				ri.BytesFailed += size
+				ri.BytesFailed -= size
 			}
 		}
 	} else {
@@ -932,6 +1003,13 @@ func (ri *batchJobInfo) countItem(size int64, dmarker, success bool, attempt int
 			ri.BytesFailed += size
 		}
 	}
+}
+
+// debugInfo returns the job ID, counts and last save time. It leaves out the
+// names and version IDs of objects. The caller must hold ri.mu.
+func (ri *batchJobInfo) debugInfo() string {
+	return fmt.Sprintf("jobID:%s lastUpdate:%s complete:%t failed:%t attempts:%d objects:%d deleteMarkers:%d objectsFailed:%d deleteMarkersFailed:%d objectsProtected:%d bytesTransferred:%d bytesFailed:%d",
+		ri.JobID, ri.LastUpdate.Format(time.RFC3339), ri.Complete, ri.Failed, ri.Attempts, ri.Objects, ri.DeleteMarkers, ri.ObjectsFailed, ri.DeleteMarkersFailed, ri.ObjectsProtected, ri.BytesTransferred, ri.BytesFailed)
 }
 
 func (ri *batchJobInfo) updateAfter(ctx context.Context, api ObjectLayer, duration time.Duration, job BatchJobRequest) error {
@@ -966,7 +1044,7 @@ func (ri *batchJobInfo) updateAfter(ctx context.Context, api ObjectLayer, durati
 			return errInvalidArgument
 		}
 		if serverDebugLog {
-			console.Debugf("%s: persisting info on drive: threshold:%s, %s:%#v\n", jobTyp, now.Sub(ri.LastUpdate), jobTyp, ri)
+			console.Debugf("%s: persisting info on drive: threshold:%s, %s\n", jobTyp, now.Sub(ri.LastUpdate), ri.debugInfo())
 		}
 		ri.LastUpdate = now
 
@@ -1027,6 +1105,103 @@ func (ri *batchJobInfo) trackCurrentBucketObject(bucket string, info ObjectInfo,
 		ri.Object = info.Name
 	}
 	ri.countItem(info.Size, info.DeleteMarker, success, attempt)
+}
+
+// startExpireBatch records that the expire batch with the given sequence number
+// is in progress. Batches must be started in object name order.
+func (ri *batchJobInfo) startExpireBatch(seq int, batch []expireObjInfo) {
+	if ri == nil || len(batch) == 0 {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	if ri.expiring == nil {
+		ri.expiring = make(map[int]string)
+	}
+	ri.expiring[seq] = batch[0].Name
+	ri.expiringLast = batch[len(batch)-1].Name
+}
+
+// finishExpireBatch records that all objects of an expire batch are handled.
+// It must not be called for a batch that was interrupted.
+func (ri *batchJobInfo) finishExpireBatch(seq int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	delete(ri.expiring, seq)
+	before := ri.expiringLast
+	for _, first := range ri.expiring {
+		before = min(before, first)
+	}
+	// A resumed job starts with objects that were handled already.
+	if before <= ri.ProtectedBefore {
+		return
+	}
+	ri.ProtectedBefore = before
+	for object := range ri.ProtectedSeen {
+		if object < before {
+			delete(ri.ProtectedSeen, object)
+		}
+	}
+}
+
+// trackObjectVersion is trackCurrentBucketObject for a version of an object that
+// is not handled completely yet. A resumed job must not start after the object.
+func (ri *batchJobInfo) trackObjectVersion(info ObjectInfo, success bool, attempt int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	ri.countItem(info.Size, info.DeleteMarker, success, attempt)
+}
+
+// trackProtectedObject counts an object version that an expire job kept because
+// of its retention or legal hold. Each version is counted once per job. The
+// object is recorded as the last one if it is handled completely.
+func (ri *batchJobInfo) trackProtectedObject(bucket string, info ObjectInfo, handled bool, attempt int) {
+	if ri == nil {
+		return
+	}
+
+	ri.mu.Lock()
+	defer ri.mu.Unlock()
+
+	if handled {
+		ri.Bucket = bucket
+		ri.Object = info.Name
+	}
+	ri.Attempts++
+	if attempt > 1 {
+		// The first attempt was counted as a failure. A version
+		// waiting for its deletion to be replicated is listed, and
+		// was counted, as a delete marker.
+		if info.DeleteMarker {
+			ri.DeleteMarkersFailed--
+		} else {
+			ri.ObjectsFailed--
+			ri.BytesFailed -= info.Size
+		}
+	}
+	if info.Name < ri.ProtectedBefore || ri.ProtectedSeen[info.Name][info.VersionID] {
+		return
+	}
+	if ri.ProtectedSeen == nil {
+		ri.ProtectedSeen = make(map[string]map[string]bool)
+	}
+	if ri.ProtectedSeen[info.Name] == nil {
+		ri.ProtectedSeen[info.Name] = make(map[string]bool)
+	}
+	ri.ProtectedSeen[info.Name][info.VersionID] = true
+	ri.ObjectsProtected++
 }
 
 func (ri *batchJobInfo) trackCurrentBucketBatch(bucket string, batch []ObjectInfo) {

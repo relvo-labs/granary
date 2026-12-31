@@ -1087,6 +1087,17 @@ func copyObjectRequestedStorageClass(r *http.Request) string {
 	return sc
 }
 
+// replicaStorageClass returns the storage class that a replica is stored with.
+// ObjectInfo.StorageClass reports the tier of a transitioned version instead.
+// Restoring such a version also stores the tier name as its class, where it
+// remains after the restored copy expires and is inherited by copies.
+func replicaStorageClass(oi ObjectInfo) string {
+	if sc := oi.UserDefined[xhttp.AmzStorageClass]; storageclass.IsValid(sc) {
+		return sc
+	}
+	return globalMinioDefaultStorageClass
+}
+
 // copyObjectStorageClassCondition returns the storage class CopyObject applies
 // from the request (getCpObjMetadataFromHeader), or nil when the destination
 // keeps the source's storage class.
@@ -1238,6 +1249,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	setStorageClassCondition(r, copyObjectStorageClassCondition)
 	if s3Error := authenticateRequest(ctx, r, policy.PutObjectAction); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -1307,15 +1324,16 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Validate storage class metadata if present
-	dstSc := r.Header.Get(xhttp.AmzStorageClass)
-	if dstSc != "" && !storageclass.IsValid(dstSc) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-		return
+	// Use the class that was authorized and will be recorded, which can come
+	// from the query, so that changing it in place also rewrites the data (#147).
+	var dstSc string
+	if class := copyObjectStorageClassCondition(r); len(class) > 0 {
+		dstSc = class[0]
 	}
 
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(dstBucket)
+	encryptionRequested := crypto.Requested(r.Header)
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
 		AutoEncrypt: globalAutoEncryption,
 	})
@@ -1350,8 +1368,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectNInfo := objectAPI.GetObjectNInfo
 
 	sourceAuthChecked := false
+	var storedETag string // not decrypted
 	checkCopyPrecondFn := func(o ObjectInfo) bool {
 		sourceAuthChecked = true
+		storedETag = o.ETag
 		// Preserve destination RequestObjectTag inputs on the original request.
 		authReq := r.Clone(r.Context())
 		setRequestObjectTags(authReq, "")
@@ -1411,6 +1431,29 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 	defer gr.Close()
 	srcInfo := gr.ObjInfo
+	// These describe the stored bytes, independently of current compression
+	// settings and the replacement Content-Type. Snapshot before preparation
+	// for a possible content copy mutates the source metadata.
+	sourceCompressionMetadata := make(map[string]string, 2)
+	for _, key := range []string{ReservedMetadataPrefix + "compression", ReservedMetadataPrefix + "actual-size"} {
+		if value, ok := srcInfo.UserDefined[key]; ok {
+			sourceCompressionMetadata[key] = value
+		}
+	}
+
+	// Preparing the new metadata removes the lock stored with the source.
+	storedLock := storedObjectLockMetadata(srcInfo.UserDefined)
+
+	// CopyObject updates the source version in place only if the destination
+	// names the same version, or if the bucket keeps a single version.
+	// Otherwise the copy creates a version.
+	sameVersion := cpSrcDstSame && srcOpts.VersionID == dstOpts.VersionID &&
+		(dstOpts.VersionID != "" || !dstOpts.Versioned) &&
+		(srcInfo.VersionID == dstOpts.VersionID || (srcInfo.VersionID == "" && dstOpts.VersionID == nullVersionID))
+
+	// The replica-status gate above checked ReplicateObject permission.
+	// Metadata replication is a self-copy of the exact destination version.
+	metadataReplication := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String() && sameVersion
 
 	// maximum Upload size for object in a single CopyObject operation.
 	if isMaxObjectSize(srcInfo.Size) {
@@ -1424,8 +1467,22 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = true
 	}
 
+	// Replication sends the storage class of the source with every update. A
+	// tier name reported for the version is not a class to compare that with.
+	currentSc := srcInfo.StorageClass
+	if metadataReplication {
+		currentSc = replicaStorageClass(srcInfo)
+		// Compare with the class that is going to be stored, which can also
+		// be set by a query parameter.
+		dstSc = strings.Join(copyObjectStorageClassCondition(r), "")
+		if dstSc != "" && !storageclass.IsValid(dstSc) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+			return
+		}
+	}
+
 	var chStorageClass bool
-	if dstSc != "" && dstSc != srcInfo.StorageClass {
+	if dstSc != "" && dstSc != currentSc {
 		chStorageClass = true
 		srcInfo.metadataOnly = false
 	} // no changes in storage-class expected so its a metadataonly operation.
@@ -1507,6 +1564,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	isSourceEncrypted := sseCopyC || sseCopyS3 || sseCopyKMS
 	isTargetEncrypted := sseC || sseS3 || sseKMS
+	// Bucket defaults apply to content writes, not replication updates to an
+	// existing version's metadata. Explicit encryption changes still rewrite.
+	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy &&
+		!encryptionRequested && !hash.NewChecksumHeader(r.Header).IsSet() {
+		isTargetEncrypted = false
+	}
 
 	if sseC {
 		newKey, err = ParseSSECustomerRequest(r)
@@ -1550,7 +1613,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.metadataOnly = true
 		srcInfo.keyRotation = true
 	} else {
-		if isSourceEncrypted || isTargetEncrypted {
+		if isTargetEncrypted || (isSourceEncrypted && !metadataReplication) {
 			// We are not only copying just metadata instead
 			// we are creating a new object at this point, even
 			// if source and destination are same objects.
@@ -1586,7 +1649,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			dstOpts.WantServerSideChecksumType = headerChecksumType.Base()
 			srcInfo.Reader.AddServerSideChecksumHasher(headerChecksumType)
 			dstOpts.WantChecksum = nil
-		} else {
+		} else if !metadataReplication || !srcInfo.metadataOnly {
 			// Check the source object for checksum.
 			// If Checksum is not encrypted, decryptChecksum will be a no-op and return
 			// the already unencrypted value.
@@ -1630,9 +1693,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			reader = etag.Wrap(encReader, srcInfo.Reader)
 		}
 
-		if isSourceEncrypted {
-			// Remove all source encrypted related metadata to
-			// avoid copying them in target object.
+		if isSourceEncrypted && (!srcInfo.metadataOnly || srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet()) {
+			// Remove source encryption metadata only when rewriting content.
+			// A metadata-only replica must retain the keys for its existing data.
 			crypto.RemoveInternalEntries(srcInfo.UserDefined)
 		}
 
@@ -1658,10 +1721,62 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	srcInfo.PutObjReader = pReader
 
+	// Keep the existing self-copy validation rule, which precedes checksum
+	// recalculation, while resolving the final write type for Object Lock.
+	metadataOnlyForCopyValidation := srcInfo.metadataOnly && !srcInfo.Legacy
+	replicationOp := replication.ObjectReplicationType
+	if srcInfo.metadataOnly {
+		replicationOp = replication.MetadataReplicationType
+	}
+	if srcInfo.Legacy || dstOpts.WantServerSideChecksumType.IsSet() {
+		srcInfo.metadataOnly = false
+	}
+
+	if metadataReplication && srcInfo.metadataOnly {
+		// The existing parts (including compression indexes) remain unchanged.
+		// Preserve their decoder metadata, including the absence of compression,
+		// rather than marking the old data with a newly selected encoding.
+		compressMetadata = sourceCompressionMetadata
+		dstOpts.IndexCB = nil
+	}
+
+	// REPLACE drops source metadata. Preserve the encryption metadata needed
+	// to read the unchanged data; copying it onto rewritten data is unsafe.
+	// A key rotation has already placed the new values in encMetadata.
+	if metadataReplication && srcInfo.metadataOnly && !srcInfo.Legacy && !srcInfo.keyRotation {
+		for _, key := range []string{
+			crypto.MetaMultipart, crypto.MetaAlgorithm, crypto.MetaIV,
+			crypto.MetaSealedKeySSEC, crypto.MetaSealedKeyS3, crypto.MetaSealedKeyKMS,
+			crypto.MetaKeyID, crypto.MetaDataEncryptionKey, crypto.MetaSsecCRC, crypto.MetaContext,
+		} {
+			if value, ok := srcInfo.UserDefined[key]; ok {
+				encMetadata[key] = value
+			}
+		}
+	}
+
+	storedMetadata := srcInfo.UserDefined
 	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, srcInfo.UserDefined)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
+	}
+	if metadataReplication && srcInfo.metadataOnly {
+		if !srcInfo.keyRotation {
+			// Reading the version unsealed its ETag. Keep it as stored.
+			srcInfo.ETag = storedETag
+		}
+		// REPLACE also drops the restore state and, if the request has none,
+		// the storage class. Both describe the content, which does not change.
+		keep := []string{xhttp.AmzRestore, xhttp.AmzRestoreExpiryDays, xhttp.AmzRestoreRequestDate}
+		if dstSc == "" {
+			keep = append(keep, xhttp.AmzStorageClass)
+		}
+		for _, key := range keep {
+			if value, ok := storedMetadata[key]; ok {
+				srcInfo.UserDefined[key] = value
+			}
+		}
 	}
 
 	objTags := srcInfo.UserTags
@@ -1684,6 +1799,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 				if err != nil || (err == nil && !ondiskTimestamp.After(srcTimestamp)) {
 					srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = srcTimestamp.UTC().Format(time.RFC3339Nano)
 					srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
+					// Do not let a key rotation restore the previous time below.
+					delete(encMetadata, ReservedMetadataPrefixLower+TaggingTimestamp)
 				}
 			}
 		} else {
@@ -1699,46 +1816,44 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	// apply default bucket configuration/governance headers for dest side.
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms)
-	if s3Err == ErrNone && retentionMode.Valid() {
-		lastretentionTimestamp := srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp]
-		if dstOpts.ReplicationRequest {
-			srcTimestamp := dstOpts.ReplicationSourceRetentionTimestamp
-			if !srcTimestamp.IsZero() {
-				ondiskTimestamp, err := time.Parse(time.RFC3339Nano, lastretentionTimestamp)
-				// update retention metadata only if replica  timestamp is newer than what's on disk
-				if err != nil || (err == nil && ondiskTimestamp.Before(srcTimestamp)) {
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
-					srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = srcTimestamp.UTC().Format(time.RFC3339Nano)
-				}
+	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+		opts:         &dstOpts,
+		metadataOnly: metadataReplication && srcInfo.metadataOnly,
+	})
+	if s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+	if dstOpts.ReplicationRequest || metadataReplication {
+		lock := replicatedObjectLock{
+			mode: retentionMode, date: retentionDate, legalHold: legalHold,
+			retentionTime: dstOpts.ReplicationSourceRetentionTimestamp,
+			legalHoldTime: dstOpts.ReplicationSourceLegalholdTimestamp,
+		}
+		if sameVersion {
+			oi := ObjectInfo{Bucket: dstBucket, Name: dstObject, VersionID: dstOpts.VersionID}
+			if err = lock.applyToStoredVersion(ctx, r, oi, storedLock, srcInfo.UserDefined); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
 			}
 		} else {
+			lock.applyToNewVersion(srcInfo.UserDefined)
+		}
+		// A key rotation copies all internal metadata of the source to
+		// encMetadata, which must not restore the previous lock times below.
+		for _, key := range objectLockMetadataKeys {
+			delete(encMetadata, key)
+		}
+	} else {
+		if retentionMode.Valid() {
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
 			srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
-	}
-
-	if s3Err == ErrNone && legalHold.Status.Valid() {
-		lastLegalHoldTimestamp := srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp]
-		if dstOpts.ReplicationRequest {
-			srcTimestamp := dstOpts.ReplicationSourceLegalholdTimestamp
-			if !srcTimestamp.IsZero() {
-				ondiskTimestamp, err := time.Parse(time.RFC3339Nano, lastLegalHoldTimestamp)
-				// update legalhold metadata only if replica timestamp is newer than what's on disk
-				if err != nil || (err == nil && ondiskTimestamp.Before(srcTimestamp)) {
-					srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(legalHold.Status)
-					srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp] = srcTimestamp.Format(time.RFC3339Nano)
-				}
-			}
-		} else {
+		if legalHold.Status.Valid() {
 			srcInfo.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(legalHold.Status)
+			srcInfo.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
-	}
-	if s3Err != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
 	}
 	if rs := r.Header.Get(xhttp.AmzBucketReplicationStatus); rs == replication.Replica.String() {
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicaStatus] = replication.Replica.String()
@@ -1746,11 +1861,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.UserDefined[xhttp.AmzBucketReplicationStatus] = rs
 	}
 
-	op := replication.ObjectReplicationType
-	if srcInfo.metadataOnly {
-		op = replication.MetadataReplicationType
-	}
-	if dsc := mustReplicate(ctx, dstBucket, dstObject, srcInfo.getMustReplicateOptions(op, dstOpts)); dsc.ReplicateAny() {
+	if dsc := mustReplicate(ctx, dstBucket, dstObject, srcInfo.getMustReplicateOptions(replicationOp, dstOpts)); dsc.ReplicateAny() {
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp] = UTCNow().Format(time.RFC3339Nano)
 	}
@@ -1764,30 +1875,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(srcInfo.UserDefined)
 
-	// If we see legacy source, metadataOnly we have to overwrite the content.
-	if srcInfo.Legacy {
-		srcInfo.metadataOnly = false
-	}
-
 	// Check if x-amz-metadata-directive or x-amz-tagging-directive was not set to REPLACE and source,
 	// destination are same objects. Apply this restriction also when
 	// metadataOnly is true indicating that we are not overwriting the object.
 	// if encryption is enabled we do not need explicit "REPLACE" metadata to
 	// be enabled as well - this is to allow for key-rotation.
 	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) &&
-		srcInfo.metadataOnly && srcOpts.VersionID == "" &&
+		metadataOnlyForCopyValidation && srcOpts.VersionID == "" &&
 		!crypto.Requested(r.Header) &&
 		!crypto.IsSourceEncrypted(srcInfo.UserDefined) {
 		// If x-amz-metadata-directive is not set to REPLACE then we need
 		// to error out if source and destination are same.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidCopyDest), r.URL)
 		return
-	}
-
-	// After we've checked for an invalid copy (above), if a server-side checksum type
-	// is requested, we need to read the source to recompute the checksum.
-	if dstOpts.WantServerSideChecksumType.IsSet() {
-		srcInfo.metadataOnly = false
 	}
 
 	var objInfo ObjectInfo
@@ -1940,12 +2040,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Validate storage class metadata if present
-	if sc := r.Header.Get(xhttp.AmzStorageClass); sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
 	}
 
 	clientETag, err := etag.FromContentMD5(r.Header)
@@ -2187,7 +2285,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
-	retentionMode, retentionDate, legalHold, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms)
+	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+		opts:    &opts,
+		replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
+	})
 	if s3Err == ErrNone && retentionMode.Valid() {
 		metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 		metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
@@ -2435,13 +2536,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Validate storage class metadata if present
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if err := validateRequestStorageClass(r); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
 	sc := r.Header.Get(xhttp.AmzStorageClass)
 	if sc != "" {
-		if !storageclass.IsValid(sc) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
 		requested := []string{sc}
 		setStorageClassCondition(r, func(*http.Request) []string { return requested })
 	} else {
@@ -2576,6 +2677,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	// First entry denied s3:PutObject. It decides the response even if entry
 	// errors are ignored.
 	var putDenied atomic.Pointer[extractEntryError]
+	// Set when an entry has several or an invalid storage class (#147). Like
+	// putDenied, it decides the response even if entry errors are ignored.
+	var invalidStorageClass atomic.Bool
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		r := entryReq.Clone(entryReq.Context())
@@ -2626,6 +2730,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
 			versionID = tarHdrs.PAXRecords["minio.versionId"]
 			hdrs = make(http.Header)
+			// archive/tar collapses identical PAX keys within one header to the last
+			// value, and consecutive extended headers replace the earlier PAX map.
+			// Records lost before this map is returned do not cause a 400 solely
+			// for repetition (owner-accepted #147 exception b; no raw PAX scanner).
+			// We validate and write the surviving value and pass that same value
+			// to policy conditions, so this does not bypass authorization. Only
+			// distinct storage-class keys within the surviving map, including case
+			// aliases, can be preserved by Add for multi-value rejection here.
 			for k, v := range tarHdrs.PAXRecords {
 				if strings.EqualFold(k, "minio.versionId") {
 					versionSet = true
@@ -2633,8 +2745,18 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 				}
 				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
 					k = after
-					hdrs.Set(k, v)
+					if strings.EqualFold(k, xhttp.AmzStorageClass) {
+						hdrs.Add(k, v)
+					} else {
+						hdrs.Set(k, v)
+					}
 				}
+			}
+			// Outer headers and PAX are sources for the same entry. Even empty
+			// or identical values in both sources are multiple values, not overrides.
+			if _, err := validatedStorageClass(r.Header, hdrs); err != nil {
+				invalidStorageClass.Store(true)
+				return newExtractEntryError(ErrInvalidStorageClass)
 			}
 			m, err := extractMetadata(ctx, textproto.MIMEHeader(hdrs))
 			if err != nil {
@@ -2705,9 +2827,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
-		// putOpts synthesizes a null version for directory markers. Only an
-		// explicit entry selector requires the strict overwrite lock check.
-		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowedForVersion(ctx, authReq, bucket, object, &versionID, getObjectInfo, retPerms, holdPerms, versionID != "")
+		retentionMode, retentionDate, legalHold, s3err := checkObjectLockWriteAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
+			opts:    &opts,
+			replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
+		})
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
 			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(retentionDate.UTC())
@@ -2807,8 +2930,12 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	}
 
 	err = untar(ctx, hreader, putObjectTar, opts)
-	if denied := putDenied.Load(); opts.ignoreErrs && denied != nil {
-		err = denied
+	if opts.ignoreErrs {
+		if invalidStorageClass.Load() {
+			err = newExtractEntryError(ErrInvalidStorageClass)
+		} else if denied := putDenied.Load(); denied != nil {
+			err = denied
+		}
 	}
 	if err != nil {
 		var (
@@ -2885,6 +3012,24 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
+	}
+	// A force-delete permanently removes every object and version under the
+	// name, so besides s3:DeleteObject it needs the permission of a bucket
+	// force-delete, evaluated against the bucket (#199). A separate ReqInfo
+	// keeps the object name in this request's audit and trace records. It has
+	// no Region, like for a bucket force-delete: delOpts may have recorded the
+	// site region, which must not become an s3:LocationConstraint value.
+	if opts.DeletePrefix {
+		reqInfo := logger.GetReqInfo(ctx)
+		bucketCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{
+			BucketName: bucket,
+			Cred:       reqInfo.Cred,
+			Owner:      reqInfo.Owner,
+		})
+		if s3Error := authorizeRequest(bucketCtx, r, policy.ForceDeleteBucketAction); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
+		}
 	}
 	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
 	// Keep the authenticated headers available for retention-bypass checks.
@@ -3886,7 +4031,7 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 	}
 	// set or upgrade restore expiry
 	restoreExpiry := lifecycle.ExpectedExpiryTime(time.Now().UTC(), rreq.Days)
-	metadata := cloneMSS(objInfo.UserDefined)
+	metadata := restoreMetadata(objInfo)
 
 	// update self with restore metadata
 	if rreq.Type != SelectRestoreRequest {

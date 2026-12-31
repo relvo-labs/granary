@@ -397,16 +397,20 @@ func putOpts(ctx context.Context, bucket, object, vid string, hdrs http.Header, 
 		}
 	}
 
-	opts.VersionID = vid
+	opts.VersionID = putVersionID(object, vid)
 	opts.Versioned = versioned
 	opts.VersionSuspended = versionSuspended
 
+	return opts, nil
+}
+
+// putVersionID returns the version that a PUT selecting vid writes.
+func putVersionID(object, vid string) string {
 	// For directory objects skip creating new versions.
 	if isDirObject(object) && vid == "" {
-		opts.VersionID = nullVersionID
+		return nullVersionID
 	}
-
-	return opts, nil
+	return vid
 }
 
 func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[string]string, authorizedReplication bool) (opts ObjectOptions, err error) {
@@ -471,6 +475,10 @@ func putOptsFromHeaders(ctx context.Context, hdr http.Header, metadata map[strin
 			UserDefined:          metadata,
 			MTime:                mtime,
 			PreserveETag:         etag,
+
+			ReplicationSourceLegalholdTimestamp: lholdtimestmp,
+			ReplicationSourceRetentionTimestamp: retaintimestmp,
+			ReplicationSourceTaggingTimestamp:   taggingtimestmp,
 		}
 		return op, nil
 	}

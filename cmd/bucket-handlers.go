@@ -738,6 +738,21 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 }
 
+// storedBucketLockState sets the object lock state for the site replication
+// hook to the stored one, as an existing bucket ignores the requested state.
+func storedBucketLockState(ctx context.Context, bucket string, opts *MakeBucketOptions) error {
+	if !globalSiteReplicationSys.isEnabled() {
+		return nil
+	}
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
+	if err != nil {
+		replLogIf(ctx, errBucketSettingsUnreadable)
+		return errBucketSettingsUnreadable
+	}
+	opts.LockEnabled = meta.ObjectLocking()
+	return nil
+}
+
 // PutBucketHandler - PUT Bucket
 // ----------
 // This implementation of the PUT operation creates a new bucket for authenticated request
@@ -833,10 +848,15 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 				}
 
 				if err = globalDNSConfig.Put(bucket); err != nil {
-					objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
-						Force:      true,
-						SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
-					})
+					// Undo only a creation of this request. With force create
+					// the bucket may have existed before; it is kept, and the
+					// request can be repeated. Do not force the deletion, other
+					// clients may have added objects since.
+					if !forceCreate {
+						objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
+							SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
+						})
+					}
 					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 					return
 				}
@@ -877,7 +897,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	// Proceed to creating a bucket.
 	if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); ok {
+		if _, ok := err.(BucketExists); ok && storedBucketLockState(ctx, bucket, &opts) == nil {
 			// Though bucket exists locally, we send the site-replication
 			// hook to ensure all sites have this bucket. If the hook
 			// succeeds, the client will still receive a bucket exists
@@ -890,6 +910,12 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	// Load updated bucket metadata into memory.
 	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+
+	if forceCreate && storedBucketLockState(ctx, bucket, &opts) != nil {
+		// Repeating the request is safe, and calls the hook.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSlowDownRead), r.URL)
+		return
+	}
 
 	// Call site replication hook
 	replLogIf(ctx, globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts))
@@ -1165,6 +1191,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	logger.GetReqInfo(ctx).Owner = globalActiveCred.AccessKey == cred.AccessKey
 	r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
 
+	// Reject ambiguous or invalid storage classes before authorization or writes.
+	if _, err := validatedStorageClass(r.Header, r.URL.Query(), formValues); err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+		return
+	}
+
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
 	// Bound decoded entries across all list parts, including repeated names.
@@ -1179,8 +1211,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 				writeErrorResponse(ctx, w, apiErr, r.URL)
 				return
 			}
-			var entry minio.PutObjectFanOutEntry
-			if err := dec.Decode(&entry); err != nil {
+			entry, err := decodeStorageClassFanOutEntry(dec)
+			if errors.Is(err, errInvalidStorageClass) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+				return
+			}
+			if err != nil {
 				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
 				writeErrorResponse(ctx, w, apiErr, r.URL)
@@ -1249,6 +1285,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// s3:ReplicateObject, as for PutObject (CVE-2026-55800, #138).
 		actions = append(actions, policy.ReplicateObjectAction)
 	}
+	postGovernanceBypass := ErrAccessDenied
 	for i, target := range authTargets {
 		authReq := r.Clone(r.Context())
 		var entryMetadata map[string]string
@@ -1325,6 +1362,14 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		if tagErr != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, tagErr), r.URL)
 			return
+		}
+		if len(fanOutEntries) == 0 && objectlock.IsObjectLockGovernanceBypassSet(r.Header) {
+			// Use the authenticated POST principal and the same effective
+			// destination conditions as PutObject authorization above.
+			args.Action = policy.BypassGovernanceRetentionAction
+			if globalIAMSys.IsAllowed(args) {
+				postGovernanceBypass = ErrNone
+			}
 		}
 		if len(fanOutEntries) > 0 {
 			retPerms, holdPerms := ErrNone, ErrNone
@@ -1445,6 +1490,24 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if err != nil {
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
+	}
+	if len(fanOutEntries) == 0 {
+		// Ordinary POST is a content write to opts.VersionID. Outer lock
+		// metadata headers are not stored by POST; only its bypass header
+		// participates in checking the existing destination version.
+		lockReq := r.Clone(r.Context())
+		lockReq.Header = make(http.Header)
+		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
+			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
+		}
+		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+			opts:             &opts,
+			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
+		}); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 	opts.WantChecksum = checksum
 

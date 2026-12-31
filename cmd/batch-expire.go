@@ -26,7 +26,9 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -34,9 +36,11 @@ import (
 	"github.com/minio/pkg/v3/wildcard"
 	"github.com/minio/pkg/v3/workers"
 	"github.com/minio/pkg/v3/xtime"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
+	"github.com/relvo-labs/granary/internal/logger"
 	"gopkg.in/yaml.v3"
 )
 
@@ -294,9 +298,7 @@ func (r *BatchJobExpire) RedactSensitive() {
 	if r == nil {
 		return
 	}
-	if r.NotificationCfg.Token != "" {
-		r.NotificationCfg.Token = redactedText
-	}
+	r.NotificationCfg.redactSensitive()
 }
 
 // UnmarshalYAML - BatchJobExpire extends default unmarshal to extract line, col information.
@@ -345,7 +347,132 @@ func (r BatchJobExpire) Notify(ctx context.Context, body io.Reader) error {
 	return nil
 }
 
-// Expire expires object versions which have already matched supplied filter conditions
+// errBatchExpireLockedBucket is returned for a delete of all versions at once.
+var errBatchExpireLockedBucket = errors.New("bucket has Object Lock enabled, versions must be expired one by one")
+
+// mayHaveProtectedVersions returns false only if the bucket is known to have
+// Object Lock disabled.
+func (r *BatchJobExpire) mayHaveProtectedVersions() bool {
+	lcfg, err := globalBucketObjectLockSys.Get(r.Bucket)
+	return err != nil || lcfg.LockEnabled
+}
+
+// walkPrefixes returns the prefixes to list. If versions can be protected they
+// are sorted and free of overlaps, so that objects are visited once and in name
+// order, which counting protected versions relies on.
+func (r *BatchJobExpire) walkPrefixes() []string {
+	prefixes := r.Prefix.F()
+	if len(prefixes) == 0 {
+		return []string{""}
+	}
+	if !r.mayHaveProtectedVersions() {
+		return prefixes
+	}
+	var distinct []string
+	for _, prefix := range slices.Sorted(slices.Values(prefixes)) {
+		if len(distinct) == 0 || !strings.HasPrefix(prefix, distinct[len(distinct)-1]) {
+			distinct = append(distinct, prefix)
+		}
+	}
+	return distinct
+}
+
+// errBatchExpireInvalidLock is returned for a version whose lock metadata is
+// incomplete or cannot be parsed.
+var errBatchExpireInvalidLock = errors.New("invalid retention or legal hold metadata")
+
+// checkBatchExpireLockMeta returns an error if meta has lock settings that
+// the parsers would ignore because they are not valid. Removing the retention
+// leaves both of its fields empty, which is valid.
+func checkBatchExpireLockMeta(meta map[string]string) error {
+	for k := range meta {
+		for _, key := range []string{objectlock.AmzObjectLockLegalHold, objectlock.AmzObjectLockMode, objectlock.AmzObjectLockRetainUntilDate} {
+			// The parsers only know these two forms.
+			if strings.EqualFold(k, key) && k != key && k != strings.ToLower(key) {
+				return errBatchExpireInvalidLock
+			}
+		}
+	}
+	lookup := func(key string) (string, bool) { // same as the parsers
+		v, ok := meta[strings.ToLower(key)]
+		if !ok {
+			v, ok = meta[key]
+		}
+		return v, ok
+	}
+	if _, ok := lookup(objectlock.AmzObjectLockLegalHold); ok && !objectlock.GetObjectLegalHoldMeta(meta).Status.Valid() {
+		return errBatchExpireInvalidLock
+	}
+	mode, hasMode := lookup(objectlock.AmzObjectLockMode)
+	until, hasUntil := lookup(objectlock.AmzObjectLockRetainUntilDate)
+	if hasMode != hasUntil {
+		return errBatchExpireInvalidLock
+	}
+	if mode == "" && until == "" {
+		return nil
+	}
+	if ret := objectlock.GetObjectRetentionMeta(meta); !ret.Mode.Valid() || ret.RetainUntilDate.IsZero() {
+		return errBatchExpireInvalidLock
+	}
+	return nil
+}
+
+// evalBatchExpireRetention returns ObjectLocked for a version under retention
+// or legal hold, and any other error if that cannot be determined. A batch job
+// cannot bypass governance retention.
+//
+// The rules are those of enforceRetentionForDeletion, but the time is requested
+// only once, by this function. It can take a network request, which must not be
+// repeated for every version while the objects are locked.
+func evalBatchExpireRetention(ctx context.Context) EvalRetentionBypassFn {
+	now, timeErr := objectlock.UTCNowNTP()
+	if timeErr != nil {
+		timeErr = fmt.Errorf("unable to check the retention without the time: %w", timeErr)
+		batchLogIf(ctx, timeErr)
+	}
+	return func(oi ObjectInfo, gerr error) error {
+		// An object version waiting for its deletion to be replicated is
+		// presented as a delete marker, but has data and its protection.
+		// Only object versions are erasure coded.
+		if !oi.DeleteMarker || oi.DataBlocks > 0 {
+			ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
+			if objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn ||
+				timeErr == nil && ret.Mode.Valid() && ret.RetainUntilDate.After(now) {
+				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
+			}
+			if err := checkBatchExpireLockMeta(oi.UserDefined); err != nil {
+				return err
+			}
+			if timeErr != nil && ret.Mode.Valid() {
+				return timeErr
+			}
+		}
+		if isErrMethodNotAllowed(gerr) && (oi.DeleteMarker || !oi.VersionPurgeStatus.Empty()) {
+			return nil
+		}
+		return gerr
+	}
+}
+
+// expireAllVersions deletes all versions of an object at once, without looking
+// at them. It refuses to do so if the bucket has Object Lock enabled.
+func (r *BatchJobExpire) expireAllVersions(ctx context.Context, api ObjectLayer, object string) error {
+	lcfg, err := globalBucketObjectLockSys.Get(r.Bucket)
+	if err != nil {
+		return err
+	}
+	if lcfg.LockEnabled {
+		return errBatchExpireLockedBucket
+	}
+	_, err = api.DeleteObject(ctx, r.Bucket, encodeDirObject(object), ObjectOptions{
+		DeletePrefix:       true,
+		DeletePrefixObject: true, // use prefix delete on exact object (this is an optimization to avoid fan-out calls)
+	})
+	return err
+}
+
+// Expire expires object versions which have already matched supplied filter conditions.
+// The error of a version kept because of its retention or legal hold is ObjectLocked.
 func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete) []error {
 	opts := ObjectOptions{
 		PrefixEnabledFn:  vc.PrefixEnabled,
@@ -354,6 +481,13 @@ func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versio
 
 	allErrs := make([]error, 0, len(objsToDel))
 
+	lcfg, err := globalBucketObjectLockSys.Get(r.Bucket)
+	if err != nil {
+		for range objsToDel {
+			allErrs = append(allErrs, err)
+		}
+		return allErrs
+	}
 	for {
 		count := len(objsToDel)
 		if count == 0 {
@@ -362,6 +496,11 @@ func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versio
 		if count > maxDeleteList {
 			count = maxDeleteList
 		}
+		if lcfg.LockEnabled {
+			// Evaluated under the object lock, protection may have
+			// been set after the version was listed.
+			opts.EvalRetentionBypassFn = evalBatchExpireRetention(ctx)
+		}
 		_, errs := api.DeleteObjects(ctx, r.Bucket, objsToDel[:count], opts)
 		allErrs = append(allErrs, errs...)
 		// Next batch of deletion
@@ -369,6 +508,56 @@ func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versio
 	}
 
 	return allErrs
+}
+
+// errBatchExpireOtherVersions is returned for a latest version that is kept
+// because another version of the object could not be expired.
+var errBatchExpireOtherVersions = errors.New("other versions of the object could not be expired")
+
+// expireLatestLast calls Expire for the given latest versions after all others,
+// and only if no other version of the same object failed. The rules apply to the
+// latest version, without it nothing would match the versions left behind.
+// done is called with every result as soon as it is known, and returns whether
+// to try again after an error. These versions are returned in retry, and the
+// latest versions that were not tried because they wait for one in waiting.
+func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete, latest map[ObjectV]bool, done func(ObjectToDelete, error) bool) (retry, waiting []ObjectToDelete) {
+	// Objects with a failed version, true if all of them are tried again.
+	failed := make(map[string]bool)
+	for _, wantLatest := range []bool{false, true} {
+		var objs []ObjectToDelete
+		for _, obj := range objsToDel {
+			if latest[obj.ObjectV] != wantLatest {
+				continue
+			}
+			if again, ok := failed[obj.ObjectName]; ok {
+				if again {
+					waiting = append(waiting, obj)
+				} else {
+					done(obj, errBatchExpireOtherVersions)
+				}
+				continue
+			}
+			objs = append(objs, obj)
+		}
+		if len(objs) == 0 {
+			continue
+		}
+		// The names in the slice passed to Expire may be changed.
+		for i, err := range r.Expire(ctx, api, vc, slices.Clone(objs)) {
+			again := done(objs[i], err)
+			if err == nil || errors.As(err, &ObjectLocked{}) {
+				continue
+			}
+			if again {
+				retry = append(retry, objs[i])
+			}
+			if prev, ok := failed[objs[i].ObjectName]; ok {
+				again = again && prev
+			}
+			failed[objs[i].ObjectName] = again
+		}
+	}
+	return retry, waiting
 }
 
 const (
@@ -421,12 +610,14 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 		}
 		i++
 		wk.Take()
-		go func(toExpire []expireObjInfo) {
+		ri.startExpireBatch(i, toExpire)
+		go func(seq int, toExpire []expireObjInfo) {
 			defer wk.Give()
 
 			toExpireAll := make([]expireObjInfo, 0, len(toExpire))
 			toDel := make([]ObjectToDelete, 0, len(toExpire))
 			oiCache := newObjInfoCache()
+			latest := make(map[ObjectV]bool)
 			for _, exp := range toExpire {
 				if exp.ExpireAll {
 					toExpireAll = append(toExpireAll, exp)
@@ -442,6 +633,9 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 					},
 				}
 				toDel = append(toDel, od)
+				if exp.ExpireLast {
+					latest[od.ObjectV] = true
+				}
 				oiCache.Add(od, &exp.ObjectInfo)
 			}
 
@@ -456,10 +650,7 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 					default:
 					}
 					stopFn := globalBatchJobsMetrics.trace(batchJobMetricExpire, ri.JobID, attempts)
-					_, err := api.DeleteObject(ctx, exp.Bucket, encodeDirObject(exp.Name), ObjectOptions{
-						DeletePrefix:       true,
-						DeletePrefixObject: true, // use prefix delete on exact object (this is an optimization to avoid fan-out calls)
-					})
+					err := r.expireAllVersions(ctx, api, exp.Name)
 					if err != nil {
 						stopFn(exp, err)
 						batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s due to %v (attempts=%d)", exp.Bucket, exp.Name, err, attempts))
@@ -472,62 +663,73 @@ func batchObjsForDelete(ctx context.Context, r *BatchJobExpire, ri *batchJobInfo
 				ri.trackMultipleObjectVersions(exp, success)
 			}
 
-			// DeleteMultiple objects
-			toDelCopy := make([]ObjectToDelete, len(toDel))
-			for attempts := 1; attempts <= retryAttempts; attempts++ {
+			// DeleteMultiple objects. Every version is tried up to
+			// retryAttempts times. A latest version first waits for
+			// the others, at most until their last attempt, in which
+			// it can be tried for the first time. So this ends once no
+			// version is left to be tried again.
+			waited := make(map[ObjectV]int)
+			for round := 1; ; round++ {
 				select {
 				case <-ctx.Done():
 					return
 				default:
 				}
 
-				stopFn := globalBatchJobsMetrics.trace(batchJobMetricExpire, ri.JobID, attempts)
-				// Copying toDel to select from objects whose
-				// deletion failed
-				copy(toDelCopy, toDel)
-				var failed int
-				errs := r.Expire(ctx, api, vc, toDel)
-				// reslice toDel in preparation for next retry attempt
-				toDel = toDel[:0]
-				for i, err := range errs {
-					if err != nil {
-						stopFn(toDelCopy[i], err)
-						batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s versionID=%s due to %v (attempts=%d)", ri.Bucket, toDelCopy[i].ObjectName, toDelCopy[i].VersionID,
-							err, attempts))
-						failed++
-						if oi, ok := oiCache.Get(toDelCopy[i]); ok {
-							ri.trackCurrentBucketObject(r.Bucket, *oi, false, attempts)
-						}
-						if attempts != retryAttempts {
-							// retry
-							toDel = append(toDel, toDelCopy[i])
-						}
-					} else {
-						stopFn(toDelCopy[i], nil)
-						if oi, ok := oiCache.Get(toDelCopy[i]); ok {
-							ri.trackCurrentBucketObject(r.Bucket, *oi, true, attempts)
-						}
+				stopFns := make(map[int]func(objTraceInfoer, error)) // by attempt
+				for _, obj := range toDel {
+					if n := round - waited[obj.ObjectV]; stopFns[n] == nil {
+						stopFns[n] = globalBatchJobsMetrics.trace(batchJobMetricExpire, ri.JobID, n)
 					}
 				}
+				retry, waiting := r.expireLatestLast(ctx, api, vc, toDel, latest, func(obj ObjectToDelete, err error) bool {
+					attempts := round - waited[obj.ObjectV]
+					stopFns[attempts](obj, err)
+					// Objects of this batch can still have
+					// their latest version pending.
+					handled := len(latest) == 0 || latest[obj.ObjectV]
+					oi, ok := oiCache.Get(obj)
+					if errors.As(err, &ObjectLocked{}) {
+						if ok {
+							ri.trackProtectedObject(r.Bucket, *oi, handled, attempts)
+						}
+						return false
+					}
+					switch {
+					case ok && handled:
+						ri.trackCurrentBucketObject(r.Bucket, *oi, err == nil, attempts)
+					case ok:
+						ri.trackObjectVersion(*oi, err == nil, attempts)
+					}
+					if err != nil {
+						batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s versionID=%s due to %v (attempts=%d)", r.Bucket, obj.ObjectName, obj.VersionID,
+							err, attempts))
+					}
+					return err != nil && attempts < retryAttempts
+				})
+				for _, obj := range waiting {
+					waited[obj.ObjectV] = round
+				}
+				toDel = slices.Concat(retry, waiting)
 
 				globalBatchJobsMetrics.save(ri.JobID, ri)
 
-				if failed == 0 {
+				if len(toDel) == 0 {
 					break
 				}
 
 				// Add a delay between retry attempts
-				if attempts < retryAttempts {
-					time.Sleep(delay)
-				}
+				time.Sleep(delay)
 			}
-		}(toExpire)
+			ri.finishExpireBatch(seq)
+		}(i, toExpire)
 	}
 }
 
 type expireObjInfo struct {
 	ObjectInfo
-	ExpireAll         bool
+	ExpireAll         bool // delete all versions at once
+	ExpireLast        bool // delete after all other versions of the object
 	DeleteMarkerCount int64
 }
 
@@ -563,11 +765,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 
 	results := make(chan itemOrErr[ObjectInfo], workerSize)
 	go func() {
-		prefixes := r.Prefix.F()
-		if len(prefixes) == 0 {
-			prefixes = []string{""}
-		}
-		for _, prefix := range prefixes {
+		for _, prefix := range r.walkPrefixes() {
 			prefixResultCh := make(chan itemOrErr[ObjectInfo], workerSize)
 			err := api.Walk(ctx, r.Bucket, prefix, prefixResultCh, WalkOptions{
 				Marker:       lastObject,
@@ -625,21 +823,11 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 		matchedFilter BatchJobExpireFilter
 		versionsCount int
 		toDel         []expireObjInfo
+		expireAll     bool // all versions of prevObj are deleted at once
 		failed        bool
 		done          bool
 	)
-	deleteMarkerCountMap := map[string]int64{}
 	pushToExpire := func() {
-		// set preObject deleteMarkerCount
-		if len(toDel) > 0 {
-			lastDelIndex := len(toDel) - 1
-			lastDel := toDel[lastDelIndex]
-			if lastDel.ExpireAll {
-				toDel[lastDelIndex].DeleteMarkerCount = deleteMarkerCountMap[lastDel.Name]
-				// delete the key
-				delete(deleteMarkerCountMap, lastDel.Name)
-			}
-		}
 		// send down filtered entries to be deleted using
 		// DeleteObjects method
 		if len(toDel) > 10 { // batch up to 10 objects/versions to be expired simultaneously.
@@ -664,9 +852,6 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 				failed = true
 				batchLogIf(ctx, result.Err)
 				continue
-			}
-			if result.Item.DeleteMarker {
-				deleteMarkerCountMap[result.Item.Name]++
 			}
 			// Apply filter to find the matching rule to apply expiry
 			// actions accordingly.
@@ -695,15 +880,34 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 				versionsCount = 1
 				// Include the latest version
 				if matchedFilter.Purge.RetainVersions == 0 {
-					toDel = append(toDel, expireObjInfo{
+					// Versions of buckets with Object Lock are
+					// checked one by one. They stay in one batch,
+					// which handles the latest version last.
+					expireAll = !r.mayHaveProtectedVersions()
+					exp := expireObjInfo{
 						ObjectInfo: result.Item,
-						ExpireAll:  true,
-					})
+						ExpireAll:  expireAll,
+						ExpireLast: !expireAll,
+					}
+					if expireAll && result.Item.DeleteMarker {
+						exp.DeleteMarkerCount = 1
+					}
+					toDel = append(toDel, exp)
 					continue
 				}
 			} else if prevObj.Name == result.Item.Name {
 				if matchedFilter.Purge.RetainVersions == 0 {
-					continue // including latest version in toDel suffices, skipping other versions
+					// Including the latest version in toDel suffices
+					// if all versions are deleted at once.
+					if !expireAll {
+						toDel = append(toDel, expireObjInfo{
+							ObjectInfo: result.Item,
+						})
+					} else if last := len(toDel) - 1; result.Item.DeleteMarker && last >= 0 && toDel[last].ExpireAll && toDel[last].Name == result.Item.Name {
+						// The entry added for the latest version.
+						toDel[last].DeleteMarkerCount++
+					}
+					continue
 				}
 				versionsCount++
 			} else {
@@ -746,16 +950,24 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 	<-expireDoneCh // waits for the expire goroutine to complete
 	wk.Wait()      // waits for all expire workers to retire
 
-	ri.Complete = !failed && ri.ObjectsFailed == 0
-	ri.Failed = failed || ri.ObjectsFailed > 0
+	ri.mu.Lock()
+	ri.Failed = failed || ri.ObjectsFailed > 0 || ri.DeleteMarkersFailed > 0
+	ri.Complete = !ri.Failed
+	ri.mu.Unlock()
 	globalBatchJobsMetrics.save(job.ID, ri)
+	if ri.ObjectsProtected > 0 {
+		logger.Event(ctx, "batch", "expire job %s on bucket %s kept %d object versions under retention or legal hold (expired=%d, failed=%d)",
+			job.ID, r.Bucket, ri.ObjectsProtected, ri.Objects, ri.ObjectsFailed)
+	}
 
 	// Close the saverQuitCh - this also triggers saving in-memory state
 	// immediately one last time before we exit this method.
 	xioutil.SafeClose(saverQuitCh)
 
 	// Notify expire jobs final status to the configured endpoint
+	ri.mu.RLock() // the state is being saved concurrently
 	buf, _ := json.Marshal(ri)
+	ri.mu.RUnlock()
 	if err := r.Notify(context.Background(), bytes.NewReader(buf)); err != nil {
 		batchLogIf(context.Background(), fmt.Errorf("unable to notify %v", err))
 	}

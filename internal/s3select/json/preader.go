@@ -20,6 +20,7 @@ package json
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"runtime"
 	"sync"
@@ -43,7 +44,7 @@ type PReader struct {
 	bufferPool  bpool.Pool[[]byte]        // pool of []byte objects for input
 	kvDstPool   bpool.Pool[[]jstream.KVS] // pool of []jstream.KVS used for output
 	close       chan struct{}             // used for shutting down the splitter before end of stream
-	readerWg    sync.WaitGroup            // used to keep track of async reader.
+	readerWg    sync.WaitGroup            // waits for the splitter and parsers
 }
 
 // queueItem is an item in the queue.
@@ -168,15 +169,26 @@ func (r *PReader) startReaders() {
 	}
 
 	// Create queue
-	r.queue = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.input = make(chan *queueItem, runtime.GOMAXPROCS(0))
-	r.readerWg.Add(1)
+	workers := runtime.GOMAXPROCS(0)
+	r.queue = make(chan *queueItem, workers)
+	r.input = make(chan *queueItem, workers)
+	r.readerWg.Add(1 + workers)
 
 	// Start splitter
 	go func() {
-		defer close(r.input)
-		defer close(r.queue)
 		defer r.readerWg.Done()
+		defer close(r.queue)
+		defer close(r.input)
+		defer func() {
+			if recover() != nil {
+				result := make(chan []jstream.KVS)
+				close(result)
+				select {
+				case <-r.close:
+				case r.queue <- &queueItem{dst: result, err: errors.New("panic while splitting JSON input")}:
+				}
+			}
+		}()
 		for {
 			next, err := r.nextSplit(jsonSplitSize, r.bufferPool.Get())
 			q := queueItem{
@@ -184,16 +196,17 @@ func (r *PReader) startReaders() {
 				dst:   make(chan []jstream.KVS, 1),
 				err:   err,
 			}
+			// Give the item to a parser before exposing it to Read.
 			select {
 			case <-r.close:
 				return
-			case r.queue <- &q:
+			case r.input <- &q:
 			}
 
 			select {
 			case <-r.close:
 				return
-			case r.input <- &q:
+			case r.queue <- &q:
 			}
 			if err != nil {
 				// Exit on any error.
@@ -202,46 +215,56 @@ func (r *PReader) startReaders() {
 		}
 	}()
 
-	// Start parsers
-	for range runtime.GOMAXPROCS(0) {
+	// Start parsers.
+	for range workers {
 		go func() {
+			defer r.readerWg.Done()
 			for in := range r.input {
-				if len(in.input) == 0 {
-					in.dst <- nil
-					continue
-				}
-				dst := r.kvDstPool.Get()
-				if len(dst) < 1000 {
-					dst = make([]jstream.KVS, 0, 1000)
-				}
-
-				d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().MaxDepth(100)
-				stream := d.Stream()
-				all := dst[:0]
-				for mv := range stream {
-					var kvs jstream.KVS
-					if mv.ValueType == jstream.Object {
-						// This is a JSON object type (that preserves key
-						// order)
-						kvs, _ = mv.Value.(jstream.KVS)
-					} else {
-						// To be AWS S3 compatible Select for JSON needs to
-						// output non-object JSON as single column value
-						// i.e. a map with `_1` as key and value as the
-						// non-object.
-						kvs = jstream.KVS{jstream.KV{Key: "_1", Value: mv.Value}}
-					}
-					all = append(all, kvs)
-				}
-				// We don't need the input any more.
-				//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
-				r.bufferPool.Put(in.input)
-				in.input = nil
-				in.err = d.Err()
-				in.dst <- all
+				r.parse(in)
 			}
 		}()
 	}
+}
+
+func (r *PReader) parse(in *queueItem) {
+	defer func() {
+		if recover() != nil {
+			in.err = errors.New("panic while parsing JSON input")
+		}
+		close(in.dst)
+	}()
+	if len(in.input) == 0 {
+		return
+	}
+	dst := r.kvDstPool.Get()
+	if len(dst) < 1000 {
+		dst = make([]jstream.KVS, 0, 1000)
+	}
+
+	d := jstream.NewDecoder(bytes.NewBuffer(in.input), 0).ObjectAsKVS().MaxDepth(100)
+	stream := d.Stream()
+	defer func() {
+		// The decoder must finish even if the consumer panics.
+		for range stream {
+		}
+	}()
+	all := dst[:0]
+	for mv := range stream {
+		var kvs jstream.KVS
+		if mv.ValueType == jstream.Object {
+			// This is a JSON object type (that preserves key order).
+			kvs, _ = mv.Value.(jstream.KVS)
+		} else {
+			// S3 Select outputs non-object JSON as a single column named _1.
+			kvs = jstream.KVS{{Key: "_1", Value: mv.Value}}
+		}
+		all = append(all, kvs)
+	}
+	//nolint:staticcheck // SA6002 Using pointer would allocate more since we would have to copy slice header before taking a pointer.
+	r.bufferPool.Put(in.input)
+	in.input = nil
+	in.err = d.Err()
+	in.dst <- all
 }
 
 // NewPReader - creates new parallel JSON reader using readCloser.

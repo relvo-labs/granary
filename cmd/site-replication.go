@@ -911,15 +911,19 @@ func (c *SiteReplicationSys) PeerBucketMakeWithVersioningHandler(ctx context.Con
 		globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 	}
 
-	meta, err := globalBucketMetadataSys.Get(bucket)
+	// The settings in memory may be outdated, do not write those back.
+	meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 	if err != nil {
-		return wrapSRErr(c.annotateErr(makeBucketWithVersion, err))
+		return wrapSRErr(c.annotateErr(makeBucketWithVersion, errBucketSettingsUnreadable))
 	}
 
 	meta.SetCreatedAt(opts.CreatedAt)
 
-	meta.VersioningConfigXML = enabledBucketVersioningConfig
-	if opts.LockEnabled {
+	// Keep excluded prefixes and a default retention.
+	if !meta.versioningConfig.Enabled() {
+		meta.VersioningConfigXML = enabledBucketVersioningConfig
+	}
+	if opts.LockEnabled && !meta.ObjectLocking() {
 		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
 	}
 

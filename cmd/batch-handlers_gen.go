@@ -568,6 +568,68 @@ func (z *batchJobInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "BytesFailed")
 				return
 			}
+		case "obp":
+			z.ObjectsProtected, err = dc.ReadInt64()
+			if err != nil {
+				err = msgp.WrapError(err, "ObjectsProtected")
+				return
+			}
+		case "pbf":
+			z.ProtectedBefore, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedBefore")
+				return
+			}
+		case "psn":
+			var zb0002 uint32
+			zb0002, err = dc.ReadMapHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedSeen")
+				return
+			}
+			if z.ProtectedSeen == nil {
+				z.ProtectedSeen = make(map[string]map[string]bool, zb0002)
+			} else if len(z.ProtectedSeen) > 0 {
+				clear(z.ProtectedSeen)
+			}
+			for zb0002 > 0 {
+				zb0002--
+				var za0001 string
+				za0001, err = dc.ReadString()
+				if err != nil {
+					err = msgp.WrapError(err, "ProtectedSeen")
+					return
+				}
+				var za0002 map[string]bool
+				var zb0003 uint32
+				zb0003, err = dc.ReadMapHeader()
+				if err != nil {
+					err = msgp.WrapError(err, "ProtectedSeen", za0001)
+					return
+				}
+				if za0002 == nil {
+					za0002 = make(map[string]bool, zb0003)
+				} else if len(za0002) > 0 {
+					clear(za0002)
+				}
+				for zb0003 > 0 {
+					zb0003--
+					var za0003 string
+					za0003, err = dc.ReadString()
+					if err != nil {
+						err = msgp.WrapError(err, "ProtectedSeen", za0001)
+						return
+					}
+					var za0004 bool
+					za0004, err = dc.ReadBool()
+					if err != nil {
+						err = msgp.WrapError(err, "ProtectedSeen", za0001, za0003)
+						return
+					}
+					za0002[za0003] = za0004
+				}
+				z.ProtectedSeen[za0001] = za0002
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -581,9 +643,9 @@ func (z *batchJobInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *batchJobInfo) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 17
+	// map header, size 20
 	// write "v"
-	err = en.Append(0xde, 0x0, 0x11, 0xa1, 0x76)
+	err = en.Append(0xde, 0x0, 0x14, 0xa1, 0x76)
 	if err != nil {
 		return
 	}
@@ -752,15 +814,69 @@ func (z *batchJobInfo) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "BytesFailed")
 		return
 	}
+	// write "obp"
+	err = en.Append(0xa3, 0x6f, 0x62, 0x70)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt64(z.ObjectsProtected)
+	if err != nil {
+		err = msgp.WrapError(err, "ObjectsProtected")
+		return
+	}
+	// write "pbf"
+	err = en.Append(0xa3, 0x70, 0x62, 0x66)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.ProtectedBefore)
+	if err != nil {
+		err = msgp.WrapError(err, "ProtectedBefore")
+		return
+	}
+	// write "psn"
+	err = en.Append(0xa3, 0x70, 0x73, 0x6e)
+	if err != nil {
+		return
+	}
+	err = en.WriteMapHeader(uint32(len(z.ProtectedSeen)))
+	if err != nil {
+		err = msgp.WrapError(err, "ProtectedSeen")
+		return
+	}
+	for za0001, za0002 := range z.ProtectedSeen {
+		err = en.WriteString(za0001)
+		if err != nil {
+			err = msgp.WrapError(err, "ProtectedSeen")
+			return
+		}
+		err = en.WriteMapHeader(uint32(len(za0002)))
+		if err != nil {
+			err = msgp.WrapError(err, "ProtectedSeen", za0001)
+			return
+		}
+		for za0003, za0004 := range za0002 {
+			err = en.WriteString(za0003)
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedSeen", za0001)
+				return
+			}
+			err = en.WriteBool(za0004)
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedSeen", za0001, za0003)
+				return
+			}
+		}
+	}
 	return
 }
 
 // MarshalMsg implements msgp.Marshaler
 func (z *batchJobInfo) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 17
+	// map header, size 20
 	// string "v"
-	o = append(o, 0xde, 0x0, 0x11, 0xa1, 0x76)
+	o = append(o, 0xde, 0x0, 0x14, 0xa1, 0x76)
 	o = msgp.AppendInt(o, z.Version)
 	// string "jid"
 	o = append(o, 0xa3, 0x6a, 0x69, 0x64)
@@ -810,6 +926,23 @@ func (z *batchJobInfo) MarshalMsg(b []byte) (o []byte, err error) {
 	// string "bf"
 	o = append(o, 0xa2, 0x62, 0x66)
 	o = msgp.AppendInt64(o, z.BytesFailed)
+	// string "obp"
+	o = append(o, 0xa3, 0x6f, 0x62, 0x70)
+	o = msgp.AppendInt64(o, z.ObjectsProtected)
+	// string "pbf"
+	o = append(o, 0xa3, 0x70, 0x62, 0x66)
+	o = msgp.AppendString(o, z.ProtectedBefore)
+	// string "psn"
+	o = append(o, 0xa3, 0x70, 0x73, 0x6e)
+	o = msgp.AppendMapHeader(o, uint32(len(z.ProtectedSeen)))
+	for za0001, za0002 := range z.ProtectedSeen {
+		o = msgp.AppendString(o, za0001)
+		o = msgp.AppendMapHeader(o, uint32(len(za0002)))
+		for za0003, za0004 := range za0002 {
+			o = msgp.AppendString(o, za0003)
+			o = msgp.AppendBool(o, za0004)
+		}
+	}
 	return
 }
 
@@ -933,6 +1066,68 @@ func (z *batchJobInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "BytesFailed")
 				return
 			}
+		case "obp":
+			z.ObjectsProtected, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ObjectsProtected")
+				return
+			}
+		case "pbf":
+			z.ProtectedBefore, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedBefore")
+				return
+			}
+		case "psn":
+			var zb0002 uint32
+			zb0002, bts, err = msgp.ReadMapHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ProtectedSeen")
+				return
+			}
+			if z.ProtectedSeen == nil {
+				z.ProtectedSeen = make(map[string]map[string]bool, zb0002)
+			} else if len(z.ProtectedSeen) > 0 {
+				clear(z.ProtectedSeen)
+			}
+			for zb0002 > 0 {
+				var za0002 map[string]bool
+				zb0002--
+				var za0001 string
+				za0001, bts, err = msgp.ReadStringBytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "ProtectedSeen")
+					return
+				}
+				var zb0003 uint32
+				zb0003, bts, err = msgp.ReadMapHeaderBytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "ProtectedSeen", za0001)
+					return
+				}
+				if za0002 == nil {
+					za0002 = make(map[string]bool, zb0003)
+				} else if len(za0002) > 0 {
+					clear(za0002)
+				}
+				for zb0003 > 0 {
+					var za0004 bool
+					zb0003--
+					var za0003 string
+					za0003, bts, err = msgp.ReadStringBytes(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "ProtectedSeen", za0001)
+						return
+					}
+					za0004, bts, err = msgp.ReadBoolBytes(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "ProtectedSeen", za0001, za0003)
+						return
+					}
+					za0002[za0003] = za0004
+				}
+				z.ProtectedSeen[za0001] = za0002
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -947,6 +1142,18 @@ func (z *batchJobInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *batchJobInfo) Msgsize() (s int) {
-	s = 3 + 2 + msgp.IntSize + 4 + msgp.StringPrefixSize + len(z.JobID) + 3 + msgp.StringPrefixSize + len(z.JobType) + 3 + msgp.TimeSize + 3 + msgp.TimeSize + 3 + msgp.IntSize + 3 + msgp.IntSize + 4 + msgp.BoolSize + 4 + msgp.BoolSize + 5 + msgp.StringPrefixSize + len(z.Bucket) + 5 + msgp.StringPrefixSize + len(z.Object) + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 4 + msgp.Int64Size + 4 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.Int64Size
+	s = 3 + 2 + msgp.IntSize + 4 + msgp.StringPrefixSize + len(z.JobID) + 3 + msgp.StringPrefixSize + len(z.JobType) + 3 + msgp.TimeSize + 3 + msgp.TimeSize + 3 + msgp.IntSize + 3 + msgp.IntSize + 4 + msgp.BoolSize + 4 + msgp.BoolSize + 5 + msgp.StringPrefixSize + len(z.Bucket) + 5 + msgp.StringPrefixSize + len(z.Object) + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 4 + msgp.Int64Size + 4 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 4 + msgp.Int64Size + 4 + msgp.StringPrefixSize + len(z.ProtectedBefore) + 4 + msgp.MapHeaderSize
+	if z.ProtectedSeen != nil {
+		for za0001, za0002 := range z.ProtectedSeen {
+			_ = za0002
+			s += msgp.StringPrefixSize + len(za0001) + msgp.MapHeaderSize
+			if za0002 != nil {
+				for za0003, za0004 := range za0002 {
+					_ = za0004
+					s += msgp.StringPrefixSize + len(za0003) + msgp.BoolSize
+				}
+			}
+		}
+	}
 	return
 }

@@ -148,6 +148,107 @@ Also:
 - Unlike MinIO AIStor's `trusted_upstream_proxies`, an empty value does not
   keep the old behavior; `-` is accepted and also trusts no proxy.
 
+## Replication into Object Lock protected versions
+
+Since issue #178, `s3:ReplicateObject` and `X-Amz-Replication-Status: REPLICA`
+do not permit replacing the content of an existing version protected by active
+COMPLIANCE retention or legal hold. Active GOVERNANCE retention requires both
+`X-Amz-Bypass-Governance-Retention: true` and
+`s3:BypassGovernanceRetention`; replication sends no bypass. The GOVERNANCE
+check covers every request that writes to an existing version, not only those
+marked `REPLICA`: replication requests without that status, such as batch
+replication, and multipart completion are checked too. The check uses the
+version actually written, including the null version of a directory object
+(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
+
+Only metadata-only CopyObject replication within the same bucket, object and
+version may synchronize tags, retention, legal hold and other metadata.
+Copies that rewrite data (including storage class or checksum changes) are
+content writes and are subject to the lock. Missing destination versions and
+unprotected versions continue to accept replica content.
+
+Synchronizing the metadata of a destination version that a lifecycle rule has
+moved to a remote tier leaves its content in that tier. If the version was
+restored, the temporary copy and its expiry date are kept as well. The requested
+storage class, from the header or the query, is compared with the class stored
+for the version. A tier name, which a restore stores in its place, counts as the
+default class. Asking for another class is a content write.
+
+Restoring a version from a remote tier no longer changes what identifies it: the
+ETag, size, parts, `Expires` and modification time stay the same, also after the
+restored copy expired. Earlier releases changed the ETag of encrypted and
+compressed versions, and the reported size of some multipart ones, so that
+replication sent their content again. They also lost `Expires`, could fail to
+restore compressed multipart versions, and restored a null version as a new
+version if the bucket was versioned. A restore still removes the tags of the
+version.
+
+Metadata replication treats the lock of the destination version as follows
+(issues #178 and #194):
+
+- A lock that the request does not mention, or that has no newer source
+  timestamp, is kept. Earlier releases dropped the retention when the same
+  version was synchronized again.
+- A retention with a newer source timestamp follows the rules of
+  PutObjectRetention. Extending it is replicated. Shortening or removing
+  COMPLIANCE, or changing its mode, is rejected. Shortening, removing or
+  changing the mode of GOVERNANCE (including to COMPLIANCE) needs a bypass,
+  which replication does not send. After such a change on the source, the
+  replication of that version fails until the destination is changed by hand.
+- A legal hold follows the newer explicit `ON` or `OFF`, and still requires
+  `s3:PutObjectLegalHold`.
+
+When upgrading:
+
+- **Compare the retention of replicated versions on both sides.** A replica
+  that already lost its retention does not get it back by itself; set the
+  retention again, on the source with a new timestamp or on the destination.
+- **Check encrypted and compressed versions that an earlier release restored from
+  a tier, on either side.** They keep the changed ETag, also after the restored
+  copy expired, and cannot be repaired automatically. Replication still takes
+  them for new content, which a protected destination version rejects: tag
+  changes, retention extensions and legal holds do not reach it, and the
+  replication status is `FAILED`. Such versions have a different ETag or size on
+  each side. Set the retention and the legal hold on the destination by hand,
+  and repeat that for every later change. Unprotected destination versions are
+  replaced by the next synchronization, which moves their content out of the
+  tier.
+- Review replication failures and resync or repair workflows that previously
+  replaced protected destination content. Such conflicts now fail with the
+  existing WORM error and require manual resolution; periodic retries do not
+  override the lock.
+
+Known limitations for protected destination versions:
+
+- **Servers started with `--no-compat`.** SSE-S3 objects uploaded in a single
+  request can have different ETags on both sites: always if the destination
+  runs in this mode, and if the source does, when the client sent no
+  `Content-MD5`. Replication then sends the whole object for every metadata
+  change. This is rejected for a protected version, so tag changes, retention
+  extensions and legal holds do not reach it. Apply them on the destination as
+  well. This one concerns only that mode and SSE-S3; the limitations below apply
+  in the default mode too.
+- **Restored source versions.** After a source version of the default storage
+  class was restored from a remote tier, replication sends the name of the tier
+  as its storage class, also when the restored copy has expired (issue #229). The
+  destination rejects such metadata updates with `InvalidStorageClass`, whether
+  or not the version is protected. Setting a storage class for the replication
+  target avoids this; otherwise apply the changes on the destination as well.
+  Earlier releases also rejected them for unencrypted versions, but accepted them
+  for some encrypted and compressed ones by writing the content again.
+- **Identical content.** Sending the content of an existing protected version
+  again as a replica returns the WORM error (`400`) instead of `412
+  PreconditionFailed`. The stored version is unchanged in both cases.
+- **Directory objects (`prefix/`).** Replication always sends them as a whole,
+  so metadata changes of an existing directory object do not reach the
+  destination. For a protected one the status is now `FAILED`; earlier releases
+  reported `COMPLETED` without applying the change.
+
+Earlier releases stored the time of a replicated legal hold as the retention
+time. Such versions are read as they are and corrected by the next
+synchronization. This change adds no configuration or storage-format
+migration.
+
 ## Root access off requires strong root credentials
 
 Since [issue #161](https://github.com/relvo-labs/granary/issues/161), the
@@ -187,3 +288,326 @@ Turning root access off only through the stored `api` setting `root_access`
 (`mc admin config set ALIAS api root_access=off`) is not covered by this
 check; see [issue #185](https://github.com/relvo-labs/granary/issues/185).
 Set strong root credentials before doing so.
+
+## Remote credentials in admin API responses
+
+Since [issue #212](https://github.com/relvo-labs/granary/issues/212), these
+admin API responses no longer contain credentials of remote systems:
+
+- `DescribeBatchJob` (`mc batch describe`) returns `**REDACTED**` for the
+  secret keys and session tokens of both source and target and for
+  notification tokens. Earlier releases redacted only the target credentials
+  of `replicate` jobs and the token of `expire` jobs.
+- `ExportBucketMetadata` (`mc admin cluster bucket export`) leaves the secret
+  key and session token of replication targets empty, as listing the remote
+  targets does. Import has always ignored the targets file.
+- In both, and in the list of remote targets, `user:password@` in an endpoint
+  becomes `**REDACTED**@`. The user name is hidden too, as it may be an API
+  token. An endpoint that contains `@` but is not a valid URL is replaced
+  completely. Endpoints without credentials are returned unchanged.
+- Setting or updating a remote target that cannot be reached returns the same
+  error code and HTTP status as before, but the message now names only the
+  redacted endpoint and the kind of failure, such as `connection refused` or
+  `AccessDenied (HTTP 403)`. The original error text quotes the endpoint URL
+  with the user name. Do not parse this message.
+
+Access keys are still returned. Secrets in the path or query of a notification
+URL are also still returned; use the `token` field instead.
+
+Stored jobs, running or resumed jobs and bucket replication are unaffected.
+To resubmit a job from describe output, put the credentials back first. Do not
+rely on an export as a backup of replication target secrets; keep them
+separately. Do not copy a redacted endpoint from a response into a new
+configuration.
+
+## PutObjectRetention requires its own permission
+
+Since [issue #187](https://github.com/relvo-labs/granary/issues/187), every
+`PutObjectRetention` request requires `s3:PutObjectRetention`, as on AWS.
+Accounts that hold only `s3:BypassGovernanceRetention` can no longer change
+retention.
+
+Removing or shortening an active GOVERNANCE retention, or changing its mode,
+requires the `x-amz-bypass-governance-retention: true` header,
+`s3:BypassGovernanceRetention` and `s3:PutObjectRetention`. Extending a
+GOVERNANCE retention requires only `s3:PutObjectRetention`; the header is then
+ignored.
+
+When upgrading, add `s3:PutObjectRetention` to policies of accounts that
+change retention but hold only `s3:BypassGovernanceRetention`, and
+`s3:BypassGovernanceRetention` to those that weaken GOVERNANCE retention but
+hold only `s3:PutObjectRetention`. Deny statements and conditions on either
+action now also apply to requests with the header.
+
+For a request that removes the retention,
+`s3:object-lock-remaining-retention-days` is now 0. Earlier releases evaluated
+a very large number of days. Check policies that use this key:
+
+- Minimum days: a Deny with `NumericLessThan` now also denies removing a
+  retention, including an expired one, and an Allow with
+  `NumericGreaterThanEquals` no longer allows it.
+- Maximum days: a Deny with `NumericGreaterThan` no longer denies removing a
+  retention, and an Allow with `NumericLessThanEquals` now allows it. An
+  active GOVERNANCE retention still also requires the header and
+  `s3:BypassGovernanceRetention`. To deny every removal, add a Deny with
+  `NumericEquals` 0.
+
+Such a request has no mode and no date. Conditions on `s3:object-lock-mode`
+and `s3:object-lock-retain-until-date` are evaluated twice for it, for each
+required action: with the empty mode and zero date (`0001-01-01T00:00:00.000Z`)
+that earlier releases used, and with both keys absent. Both evaluations must
+allow the request:
+
+- A Deny that matches either form denies removing a retention, for example
+  `Null` true or `DateLessThan` a past date.
+- Each form must be matched by an Allow. `Null` false, `StringEquals` with an empty
+  mode, or `DateLessThan` alone no longer allows it. An Allow with
+  `NumericEquals` 0 on `s3:object-lock-remaining-retention-days` matches
+  removals. It also matches a new date that expires while the request is
+  processed, so it is not limited to removals.
+
+The number of days is calculated from the retain-until date in milliseconds,
+as it is stored, and has no upper limit. Earlier releases never evaluated more
+than 106752 days (about 292 years), so a higher maximum had no effect. Identity claims with the name of an Object Lock condition key
+do not affect `PutObjectRetention`, and `s3:object-lock-legal-hold` has no
+value for it, because the request does not change the legal hold.
+
+## Retain-until dates must be storable
+
+Since [issue #193](https://github.com/relvo-labs/granary/issues/193), a
+retain-until date is converted to UTC with millisecond precision when it is
+parsed, and is rejected with HTTP 400 if the stored form could not be read
+back. The latest accepted date is `9999-12-31T23:59:59.999Z`. Earlier releases
+accepted a few dates outside this range, and the retention then counted as
+expired. This applies to `PutObjectRetention` and to the Object Lock headers of
+S3 API writes, including replicas. Dates with a four-digit year in UTC behave as
+before, with one exception: the date is cut to milliseconds before the check
+that it is in the future, so a date less than one millisecond ahead can now be
+rejected with HTTP 400.
+
+An Extract (Snowball) request that ignores errors
+(`X-Amz-Meta-Minio-Snowball-Ignore-Errors: true`) can still return HTTP 200
+with such a date: every entry is skipped and logged, and none is written.
+Check that the objects exist before you delete the source.
+
+Retention that an earlier release stored with such a date is not repaired: it
+still counts as expired. Set a new retain-until date on affected versions.
+
+The same applies to a multipart upload that was started with such a date before
+the upgrade. Completing it is not rejected, and the retention of the new
+version counts as expired. After the upgrade, abort these uploads and start
+them again.
+
+A `PutObjectRetention` body with a date but no mode is always rejected with
+HTTP 400. Earlier releases took the date `0001-01-01T00:00:00Z` without a mode
+as a request to remove the retention.
+
+## SFTP uploads are limited to 625 GiB
+
+Since [issue #207](https://github.com/relvo-labs/granary/issues/207), a file
+uploaded over SFTP can be at most 625 GiB (10,000 parts of 64 MiB). Earlier
+releases accepted up to 5 TiB, but allocated a part buffer of about 528 MiB for
+every active upload; it is now 64 MiB. A larger upload fails with an error, and
+an existing object with the same name is kept. Upload larger files through the
+S3 API, whose limits are unchanged. SFTP uploads larger than 64 MiB are now
+stored in more parts, so their multipart ETags differ from those of earlier
+releases. Existing objects are not affected.
+
+## Version IDs in s3:versionid conditions
+
+Since [issue #238](https://github.com/relvo-labs/granary/issues/238),
+`s3:versionid` treats all forms of a version ID alike. Its value is the standard
+form of the ID that the request selects: a lowercase UUID with hyphens, or
+`null`. Requests may still write the ID in other forms, such as uppercase, with
+braces or surrounding spaces, or the all-zero UUID for the `null` version.
+Earlier releases compared the text of the request, so these forms did not match
+a condition for the same version. Identity claims named `versionid` no longer
+replace the value.
+
+Without a version ID, the value is still empty, with one exception that already
+existed: listing the members of a ZIP archive checks `s3:GetObject` with the
+version of the archive that the server reads.
+
+In a few cases, a request with replication permission can write a version other
+than the one in the condition value. Earlier releases do the same; see
+[issue #237](https://github.com/relvo-labs/granary/issues/237).
+
+When upgrading, check that policies use the standard form. With another form,
+such as an uppercase ID, `StringEquals` no longer matches any request, so a Deny
+that uses it has no effect, and `StringNotEquals` always matches. Copy the ID
+from a version listing, a `HeadObject` response, or the response to a
+`PutObject` for which the server generated the ID. Responses to `DeleteObject`,
+`DeleteObjects` and `GetObjectTagging`, and to a replicated `PutObject`, which
+selects its own version ID, can repeat the form used in the request.
+
+`DeleteObjects` does not remove spaces around a version ID, unlike the other
+operations. It still rejects IDs such as `" null "` with `NoSuchVersion`, or
+with `AccessDenied` if the policy does not allow deleting that version.
+
+## Object force-delete requires s3:ForceDeleteBucket
+
+Since [issue #199](https://github.com/relvo-labs/granary/issues/199), a
+`DELETE` of an object with `x-minio-force-delete: true` (for example
+`mc rm --purge --force`) requires `s3:ForceDeleteBucket` on the bucket in
+addition to `s3:DeleteObject` on the requested name, and is otherwise rejected
+with `AccessDenied`. The request permanently removes every object and version
+under the name, but earlier releases checked only `s3:DeleteObject` on the name
+itself. Identities with `s3:*` on the bucket, and deletes without the header or
+with a false value, are not affected.
+
+Before upgrading, add the permission to restricted identities that use
+force-delete:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ForceDeleteBucket",
+      "Resource": "arn:aws:s3:::BUCKET"
+    }
+  ]
+}
+```
+
+`s3:ForceDeleteBucket` applies to the whole bucket and can't be limited to a
+prefix. Together with `s3:DeleteBucket` it also allows force-deleting the
+bucket with all its contents. A `Deny` on individual names below the requested
+one is still not evaluated.
+
+With bucket federation, the server that receives a request forwards it to the
+cluster that owns the bucket before authorizing it, like other S3 requests. The
+owning cluster checks the new permission, so upgrade every federated cluster.
+
+## Batch expiration keeps versions protected by Object Lock
+
+Since [issue #206](https://github.com/relvo-labs/granary/issues/206), batch
+expiration skips object versions under `COMPLIANCE` or `GOVERNANCE` retention
+or legal hold, and continues with the others. Earlier releases permanently
+deleted them. The state at the time of deletion counts, including protection
+set after the job listed the version. Existing jobs need no changes, but in
+buckets with Object Lock enabled:
+
+- Scheduled jobs can leave protected versions behind, also more than
+  `retainVersions`. They are not retried once the job has ended; a job started
+  after the protection has ended expires them if the object still matches its
+  rules. Rules look at the latest version, so a job that only has rules of
+  `type: deleted` does not select them again once the delete marker is gone.
+  Use a rule of `type: object` for them.
+- A version with incomplete or invalid lock metadata on any drive is kept and
+  reported as failed. Setting a valid value while all drives are online
+  replaces it.
+- With `MINIO_NTP_SERVER` set, versions with a retention are kept and reported
+  as failed while the server does not answer.
+- An object version waiting for its deletion to be replicated is kept while it
+  is protected. Delete markers in that state are expired as before.
+- A version is kept as long as the copy on any drive that can be read shows
+  protection. After a legal hold or governance retention has been removed, the
+  version can therefore be kept longer if a drive missed that change, until its
+  copy is repaired. Healing does not yet replace a copy that differs only in its
+  lock settings ([issue #246](https://github.com/relvo-labs/granary/issues/246));
+  remove the protection again while all drives are online to update it.
+- When a delete marker or a newer unprotected version is expired, a remaining
+  protected version becomes the current version and is visible to `GET` and
+  listings again.
+- `retainVersions: 0` deletes the listed versions one by one instead of the
+  whole object at once. This is slower, and versions written after the listing
+  are kept. The latest version is deleted last, and kept if another version of
+  the object could not be deleted. It has its own `retry` attempts, which start
+  after the other versions are done.
+- Several prefixes of a job are processed in sorted order, and prefixes
+  covered by another one are ignored.
+
+Skipped versions count neither as deleted nor as failed, and a job that only
+skipped versions completes. Their number is `objectsProtected` in the JSON
+result sent to the job's `notify` endpoint (`0` for other job types), and in the
+server log when a job ends. The admin API type used by `mc batch status` has no
+field for it. See [batch jobs](../batch-jobs/README.md#buckets-with-object-lock).
+
+For any bucket, a job no longer deletes anything while it cannot read the
+bucket's Object Lock configuration; the affected versions are reported as
+failed. A job that could not delete a delete marker is now reported as failed
+instead of complete, even if everything else was deleted.
+
+Servers can read the progress of jobs saved by earlier releases and the other
+way around. An earlier release that resumes a job still deletes protected
+versions, so upgrade all servers before running expiration jobs on buckets with
+Object Lock, and cancel such jobs before a downgrade.
+
+## Deleting all versions keeps nested objects
+
+Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
+lifecycle and batch expiration of all versions, decommissioning and
+rebalancing delete exactly the named object. Earlier releases also deleted
+all objects nested below its name, such as `a/b` for `a`. Force delete still
+deletes everything below the given name. Drives that fail or are offline are
+handled as before. This has some consequences:
+
+- On each drive the metadata of the object is removed first, then its data.
+  If the server stops in between, or a drive fails, data files can be left on
+  the drive. No version refers to them and nothing removes them later, so they
+  take up space. The same applies to data directories that the metadata on
+  that drive doesn't refer to, for example because it is damaged. They are
+  kept, since they may belong to another object.
+- Listing an erasure set doesn't descend into an object, so `a/b` in the same
+  erasure set as `a` is only found once `a` has been moved. A decommission
+  then ends as failed and has to be started again to move the rest. A
+  rebalance can end as completed while `a/b` remains in the source pool. It
+  stays readable, and the next rebalance considers it again. This is tracked
+  in [issue #222](https://github.com/relvo-labs/granary/issues/222).
+
+## Background cleanup keeps nested objects
+
+S3 allows an object `a` next to `a/<uuid>`. On the drives, the latter is stored
+below the directory of `a`, where the data directories of `a` also have UUID
+names. Since [issue #251](https://github.com/relvo-labs/granary/issues/251), the
+cleanup of abandoned data, which is part of scanning and healing, no longer
+removes such objects. A directory is only removed if it has nothing but object
+data in it. If it has anything else, such as a symbolic link, or can't be read,
+it is kept, so some abandoned data may continue to take up space.
+
+One gap remains: an object that is written to `a/<uuid>` just between this check
+and the removal, which is usually a very short time, can still be removed along
+with abandoned data of the same name. Earlier releases always removed it.
+
+Objects in the early `xl.json` format are not covered. Deleting or overwriting
+one can still remove objects nested below its name; see
+[issue #255](https://github.com/relvo-labs/granary/issues/255).
+
+## Repeated bucket creation keeps existing settings
+
+Since [issue #205](https://github.com/relvo-labs/granary/issues/205), `PUT`
+bucket requests with `x-minio-force-create: true` no longer reset an existing
+bucket to default settings. They still return HTTP 200 and create missing
+volumes, but keep the stored settings and ignore an object lock request. To
+get default settings, delete and recreate the bucket.
+
+- Only a bucket without any stored settings, such as one from a very old
+  release that was never configured, is initialized as requested.
+- If the stored settings cannot be read before the creation, the request fails
+  with HTTP 500. No volumes have been created then and the settings keep their
+  values, but settings in legacy files may already have been migrated to the
+  current format.
+- If the drives of several pools disagree about whether there are settings, the
+  request can fail with HTTP 503 instead of replacing any. Volumes may have been
+  created by then. Repeat the request.
+- With site replication, creating a bucket again sends the peers its stored
+  object lock state, not the requested one. An existing default retention and
+  excluded versioning prefixes are kept. As before, peers take over the
+  creation time and enable versioning.
+- With site replication, a force create reads the settings a second time after
+  the creation. If that fails it returns HTTP 503 and does not contact the
+  peers. Missing volumes may have been created by then; the settings are
+  unchanged. Repeat the request to complete it.
+- Metadata import skips a bucket, and reports it as failed, if its settings
+  cannot be read after it was created or found to exist.
+- Importing an object lock configuration also enables versioning if the bucket
+  does not have it. An archive cannot suspend versioning together with it.
+- With bucket federation, a failed DNS update after a force create no longer
+  deletes the bucket. Repeat the request with the header to register it.

@@ -3,6 +3,7 @@ package jstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strconv"
 	"sync/atomic"
@@ -149,6 +150,14 @@ func (d *Decoder) MaxDepth(n int) *Decoder {
 // Decode parses the JSON-encoded data and returns an interface value
 func (d *Decoder) decode() {
 	defer close(d.metaCh)
+	defer close(d.done)
+	defer func() {
+		if recover() != nil {
+			d.err = errors.New("panic while decoding JSON input")
+		} else if atomic.LoadInt64(&d.end) != maxInt && d.panicErr != nil {
+			d.err = d.panicErr
+		}
+	}()
 	d.skipSpaces()
 	for d.remaining() > 0 {
 		_, err := d.emitAny()
@@ -670,6 +679,9 @@ func (d *Decoder) mkError(err DecoderError, context ...string) error {
 	err.atChar = d.cur()
 	err.pos[0] = d.lineNo + 1
 	err.pos[1] = int(d.pos - d.lineStart)
-	err.readerErr = d.readerErr
+	// The scanner can still be reading ahead when a syntax error occurs.
+	if atomic.LoadInt64(&d.end) != maxInt {
+		err.readerErr = d.readerErr
+	}
 	return err
 }

@@ -1833,6 +1833,87 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	return dobjects, errs
 }
 
+// evalRetentionForDelete reads the version that deleting object would remove and
+// calls opts.EvalRetentionBypassFn for it. The object must be locked by the
+// caller. It returns whether there is anything to delete.
+//
+// It is called for the copy of every drive, because reading the version picks
+// one of them and that drive may have missed an update of the retention or
+// legal hold. One protected copy is enough, ObjectLocked is returned for it
+// before any other error.
+//
+// The version must not be deleted if there is an error, which includes a state
+// that cannot be determined reliably. An earlier deletion that reached only some
+// drives can leave fewer copies than a read quorum. These are enough if every
+// drive answered and all copies agree.
+//
+// Unlike getObjectInfo this never removes or heals dangling versions, and tells
+// them apart from missing ones.
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
+	versioned := opts.Versioned
+	if opts.PrefixEnabledFn != nil {
+		versioned = opts.PrefixEnabledFn(object.ObjectName)
+	}
+	versionID := object.VersionID
+	if versionID == "" {
+		if versioned {
+			return true, nil // only adds a delete marker
+		}
+		versionID = nullVersionID
+	}
+
+	disks := er.getDisks()
+	metaArr, errs := readAllFileInfo(ctx, disks, "", bucket, object.ObjectName, versionID, false, false)
+	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
+	copies := countErrs(errs, nil)
+	if missing > len(disks)/2 && copies == 0 {
+		return false, nil
+	}
+
+	pick := func(quorum int) error {
+		_, modTime, etag := listOnlineDisks(disks, metaArr, errs, quorum)
+		_, err := pickValidFileInfo(ctx, metaArr, modTime, etag, quorum)
+		return err
+	}
+	err = func() error {
+		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
+		if err != nil {
+			return err
+		}
+		if err := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum); err != nil {
+			return err
+		}
+		return pick(readQuorum)
+	}()
+	if err != nil && copies > 0 && copies+missing == len(disks) {
+		err = pick(copies)
+	}
+	if err != nil {
+		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
+			err = errErasureReadQuorum // some drives have it
+		}
+		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+	}
+
+	for i, fi := range metaArr {
+		if errs[i] != nil {
+			continue
+		}
+		var gerr error
+		if fi.Deleted || !fi.VersionPurgeStatus().Empty() {
+			gerr = toObjectErr(errMethodNotAllowed, bucket, object.ObjectName) // same as getObjectInfo
+		}
+		cerr := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
+		if errors.As(cerr, &ObjectLocked{}) {
+			return true, cerr
+		}
+		if err == nil {
+			err = cerr
+		}
+	}
+	return true, err
+}
+
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {
 	if dataDir == "" {
 		return nil
@@ -1968,6 +2049,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 			}
 		} // Delete marker and any latest that qualifies shall be expired permanently.
 
+		if opts.DeletePrefixObject {
+			return ObjectInfo{}, toObjectErr(er.deleteAllVersions(ctx, bucket, object), bucket, object)
+		}
 		return ObjectInfo{}, toObjectErr(er.deletePrefix(ctx, bucket, object), bucket, object)
 	}
 
@@ -2467,6 +2551,7 @@ func (er erasureObjects) RestoreTransitionedObject(ctx context.Context, bucket, 
 func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, object string, objInfo ObjectInfo, opts ObjectOptions) error {
 	oi := objInfo.Clone()
 	oi.metadataOnly = true // Perform only metadata updates.
+	oi.UserDefined = restoreMetadata(objInfo)
 
 	// allow retry in the case of failure to restore
 	delete(oi.UserDefined, xhttp.AmzRestore)
@@ -2475,11 +2560,20 @@ func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, obje
 		VersionID: oi.VersionID,
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
+		MTime:     oi.ModTime,
 	}); err != nil {
 		storageLogIf(ctx, fmt.Errorf("Unable to update transition restore metadata for %s/%s(%s): %s", bucket, object, oi.VersionID, err))
 		return err
 	}
 	return nil
+}
+
+// canRestoreWithPutObject returns true if PutObject stores the given parts
+// without changes: it always writes one part with number 1 and no ETag, and
+// uses the actual size to decide on inlining the content.
+func canRestoreWithPutObject(parts []ObjectPartInfo) bool {
+	return len(parts) == 1 && parts[0].Number == 1 && parts[0].ETag == "" &&
+		(parts[0].ActualSize > 0 || parts[0].Size == 0)
 }
 
 // restoreTransitionedObject for multipart object chunks the file stream from remote tier into the same number of parts
@@ -2496,22 +2590,27 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	// get the file info on disk for transitioned object
 	actualfi, _, _, err := er.getObjectFileInfo(ctx, bucket, object, opts, false)
 	if err != nil {
-		return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
+		// There is no version whose restore status could be updated.
+		return toObjectErr(err, bucket, object)
 	}
 
-	oi = actualfi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+	// Always name the null version. Without a version ID, the restored copy
+	// becomes a new version if the bucket is versioned.
+	oi = actualfi.ToObjectInfo(bucket, object, true)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
-	if len(oi.Parts) == 1 {
+	if canRestoreWithPutObject(oi.Parts) {
+		part := oi.Parts[0]
 		var rs *HTTPRangeSpec
 		gr, err := getTransitionedObjectReader(ctx, bucket, object, rs, http.Header{}, oi, opts)
 		if err != nil {
 			return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
 		}
 		defer gr.Close()
-		hashReader, err := hash.NewReader(ctx, gr, gr.ObjInfo.Size, "", "", gr.ObjInfo.Size)
+		hashReader, err := hash.NewReader(ctx, gr, gr.ObjInfo.Size, "", "", part.ActualSize)
 		if err != nil {
 			return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
 		}
+		ropts.IndexCB = func() []byte { return part.Index }
 		pReader := NewPutObjReader(hashReader)
 		_, err = er.PutObject(ctx, bucket, object, pReader, ropts)
 		return setRestoreHeaderFn(oi, toObjectErr(err, bucket, object))
@@ -2533,7 +2632,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 
 	// rehydrate the parts back on disk as per the original xl.meta prior to transition
 	for _, partInfo := range oi.Parts {
-		hr, err := hash.NewReader(ctx, io.LimitReader(gr, partInfo.Size), partInfo.Size, "", "", partInfo.Size)
+		hr, err := hash.NewReader(ctx, io.LimitReader(gr, partInfo.Size), partInfo.Size, "", "", partInfo.ActualSize)
 		if err != nil {
 			return setRestoreHeaderFn(oi, err)
 		}
@@ -2549,9 +2648,9 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 			ETag:       pInfo.ETag,
 		})
 	}
-	_, err = er.CompleteMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
+	_, err = er.completeMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
 		MTime: oi.ModTime,
-	})
+	}, oi.Parts)
 	return setRestoreHeaderFn(oi, err)
 }
 
