@@ -119,35 +119,44 @@ func checkLockMeta(meta map[string]string) error {
 	return nil
 }
 
+// expiryTime returns the time for evalRetentionForExpiry. It can take a network
+// request, which times out after some seconds.
+func expiryTime() (time.Time, error) {
+	now, err := objectlock.UTCNowNTP()
+	if err != nil {
+		err = fmt.Errorf("unable to check the retention without the time: %w", err)
+	}
+	return now, err
+}
+
 // evalRetentionForExpiry returns a function for expiring versions in the
 // background, as part of a batch job or by lifecycle rules. It returns
 // ObjectLocked for a version under retention or legal hold, and any other error
 // if that cannot be determined. Governance retention cannot be bypassed.
 //
-// The rules are those of enforceRetentionForDeletion, but the time is requested
-// only once, by evalRetentionForExpiry. It can take a network request, which
-// must not be repeated for every version while the objects are locked. Failing
-// to get it is logged with logIf.
-func evalRetentionForExpiry(ctx context.Context, logIf func(ctx context.Context, err error, errKind ...any)) EvalRetentionBypassFn {
-	now, timeErr := objectlock.UTCNowNTP()
-	if timeErr != nil {
-		timeErr = fmt.Errorf("unable to check the retention without the time: %w", timeErr)
-		logIf(ctx, timeErr)
-	}
+// The rules are those of enforceRetentionForDeletion, but the time is given by
+// getTime. It is called for every version with a retention while the objects are
+// locked, and must not send a request each time.
+func evalRetentionForExpiry(getTime func() (time.Time, error)) EvalRetentionBypassFn {
 	return func(oi ObjectInfo, gerr error) error {
 		// An object version waiting for its deletion to be replicated is
 		// presented as a delete marker, but has data and its protection.
 		// Only object versions are erasure coded.
 		if !oi.DeleteMarker || oi.DataBlocks > 0 {
-			ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
-			if objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn ||
-				timeErr == nil && ret.Mode.Valid() && ret.RetainUntilDate.After(now) {
+			locked := objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn
+			var timeErr error
+			if ret := objectlock.GetObjectRetentionMeta(oi.UserDefined); !locked && ret.Mode.Valid() {
+				var now time.Time
+				now, timeErr = getTime()
+				locked = timeErr == nil && ret.RetainUntilDate.After(now)
+			}
+			if locked {
 				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
 			}
 			if err := checkLockMeta(oi.UserDefined); err != nil {
 				return err
 			}
-			if timeErr != nil && ret.Mode.Valid() {
+			if timeErr != nil {
 				return timeErr
 			}
 		}

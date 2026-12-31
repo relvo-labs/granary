@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -385,25 +386,32 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h htt
 // them earlier, from the metadata of a single drive, which can be outdated. It
 // selects versions that are kept, or that failed, again in its next cycle.
 func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event) {
+	// The time is only requested for the first version with a retention, and
+	// is good enough for the others: an earlier time keeps more of them. This
+	// way the server that is asked delays each object at most once.
+	evalRetention := evalRetentionForExpiry(sync.OnceValues(expiryTime))
 	for len(toDel) > 0 {
+		lcfg, err := globalBucketObjectLockSys.Get(bucket)
+		if err != nil {
+			for i, obj := range toDel {
+				oi := ObjectInfo{Bucket: bucket, Name: decodeDirObject(obj.ObjectName), VersionID: obj.VersionID}
+				globalLifecycleSys.trace(oi)(ILMExpiry, newLifecycleAuditEvent(lcEventSrc_Scanner, lcEvent[i]).Tags(), err)
+			}
+			ilmLogOnceIf(ctx, fmt.Errorf("Keeping expired noncurrent versions, unable to read the Object Lock configuration of %s: %w", bucket, err), "noncurrent-expiry-lock-config"+bucket)
+			return
+		}
 		n := min(len(toDel), maxDeleteList)
 		batch, events := toDel[:n], lcEvent[:n]
 		toDel, lcEvent = toDel[n:], lcEvent[n:]
 
-		lcfg, err := globalBucketObjectLockSys.Get(bucket)
-		if err != nil {
-			ilmLogOnceIf(ctx, fmt.Errorf("Keeping expired noncurrent versions, unable to read the Object Lock configuration of %s: %w", bucket, err), "noncurrent-expiry-lock-config"+bucket)
-			return
-		}
 		vc, _ := globalBucketVersioningSys.Get(bucket)
 		opts := ObjectOptions{
-			PrefixEnabledFn:  vc.PrefixEnabled,
-			VersionSuspended: vc.Suspended(),
+			PrefixEnabledFn:    vc.PrefixEnabled,
+			VersionSuspended:   vc.Suspended(),
+			FailOnAnyPoolError: true, // the version may still exist in that pool
 		}
 		if lcfg.LockEnabled {
-			opts.EvalRetentionBypassFn = evalRetentionForExpiry(ctx, func(ctx context.Context, err error, errKind ...any) {
-				ilmLogOnceIf(ctx, err, "noncurrent-expiry-time", errKind...)
-			})
+			opts.EvalRetentionBypassFn = evalRetention
 		}
 		_, errs := o.DeleteObjects(ctx, bucket, batch, opts)
 

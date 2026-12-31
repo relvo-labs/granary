@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/madmin-go/v3/logger/audit"
 	xnet "github.com/minio/pkg/v3/net"
+	"github.com/relvo-labs/granary/internal/amztime"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/event"
@@ -39,6 +41,7 @@ import (
 const (
 	noncurrentWORMError   = "Object is WORM protected"
 	noncurrentQuorumError = "Storage resources are insufficient for the write operation"
+	noncurrentConfigError = "bucket metadata not initialized yet"
 )
 
 const noncurrentLogEnv = "_GRANARY_TEST_NONCURRENT_LOG"
@@ -61,7 +64,7 @@ func TestScannerNoncurrentServerLog(t *testing.T) {
 	}
 	tests := []string{
 		"TestScannerNoncurrentProtectionMissingOnAnyDisk", "TestScannerNoncurrentProtectedInOtherPool", "TestScannerNoncurrentReports",
-		"TestScannerNoncurrentWriteQuorum", "TestScannerNoncurrentInvalidProtection", "TestScannerNoncurrentUnknownBucketLock", "TestDeleteObjectVersionsSplit",
+		"TestScannerNoncurrentWriteQuorum", "TestScannerNoncurrentPoolWriteQuorum", "TestScannerNoncurrentInvalidProtection", "TestScannerNoncurrentUnknownBucketLock", "TestDeleteObjectVersionsSplit",
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v", "-test.timeout=5m")
 	cmd.Env = append(os.Environ(), noncurrentLogEnv+"=1")
@@ -272,36 +275,50 @@ func TestScannerNoncurrentProtectionMissingOnAnyDisk(t *testing.T) {
 	}
 }
 
+// newNoncurrentPoolFixtures returns the same bucket as seen by the disks of each
+// of two pools. S3 requests and expiry use both pools.
+func newNoncurrentPoolFixtures(t *testing.T, lockEnabled bool) (pools [2]*noncurrentLockFixture) {
+	t.Helper()
+	noncurrentLogEnabled()
+	resetTestGlobals()
+	obj, dirs, err := prepareErasurePools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newNoncurrentLockBackendWithLayer(t, obj, dirs)
+	f := b.newFixture(t, lockEnabled)
+	for i, sets := range obj.(*erasureServerPools).serverPools {
+		backend := *b
+		backend.sets = sets
+		pools[i] = &noncurrentLockFixture{noncurrentLockBackend: &backend, bucket: f.bucket, age: f.age}
+	}
+	return pools
+}
+
+// putInPool writes a version to the pool of the fixture only.
+func (f *noncurrentLockFixture) putInPool(t *testing.T, versionID string, opts ObjectOptions) {
+	t.Helper()
+	opts.VersionID = versionID
+	if _, err := f.sets.PutObject(t.Context(), f.bucket, noncurrentLockObject, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A version with copies in several pools, which can happen while data is moved
 // between them, must be kept in all of them if one copy is protected.
 func TestScannerNoncurrentProtectedInOtherPool(t *testing.T) {
 	for protectedPool := range 2 {
 		t.Run(fmt.Sprintf("pool %d", protectedPool), func(t *testing.T) {
-			noncurrentLogEnabled()
-			resetTestGlobals()
-			obj, dirs, err := prepareErasurePools()
-			if err != nil {
-				t.Fatal(err)
-			}
-			b := newNoncurrentLockBackendWithLayer(t, obj, dirs)
-			f := b.newFixture(t, true)
-			// The same bucket, as seen by the disks of each pool.
-			var pools [2]*noncurrentLockFixture
+			pools := newNoncurrentPoolFixtures(t, true)
 			versionID, unprotected, latest := mustGetUUID(), mustGetUUID(), mustGetUUID()
-			ages := []ObjectOptions{f.nextOpts(), f.nextOpts(), f.nextOpts()}
-			for i, sets := range obj.(*erasureServerPools).serverPools {
-				backend := *b
-				backend.sets = sets
-				pools[i] = &noncurrentLockFixture{noncurrentLockBackend: &backend, bucket: f.bucket}
+			ages := []ObjectOptions{pools[0].nextOpts(), pools[0].nextOpts(), pools[0].nextOpts()}
+			for i, f := range pools {
 				for n, id := range []string{versionID, unprotected, latest} {
 					opts := ages[n]
-					opts.VersionID = id
 					if i == protectedPool && id == versionID {
 						opts.UserDefined = map[string]string{strings.ToLower(xhttp.AmzObjectLockLegalHold): "ON"}
 					}
-					if _, err := sets.PutObject(t.Context(), f.bucket, noncurrentLockObject, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), opts); err != nil {
-						t.Fatal(err)
-					}
+					f.putInPool(t, id, opts)
 				}
 			}
 
@@ -432,6 +449,74 @@ func TestScannerNoncurrentWriteQuorum(t *testing.T) {
 	}
 }
 
+// noncurrentNoDeleteDisk can be read, but fails to delete versions.
+type noncurrentNoDeleteDisk struct{ StorageAPI }
+
+func (d noncurrentNoDeleteDisk) DeleteVersions(_ context.Context, _ string, versions []FileInfoVersions, _ DeleteOptions) []error {
+	errs := make([]error, len(versions))
+	for i := range errs {
+		errs[i] = errDiskNotFound
+	}
+	return errs
+}
+
+// A version that is deleted from one pool, but not from another one, still
+// exists. It must only be reported as deleted once it is gone from both.
+func TestScannerNoncurrentPoolWriteQuorum(t *testing.T) {
+	for _, lockEnabled := range []bool{true, false} {
+		for failing := range 2 {
+			t.Run(fmt.Sprintf("lock=%v/pool %d", lockEnabled, failing), func(t *testing.T) {
+				pools := newNoncurrentPoolFixtures(t, lockEnabled)
+				f, other := pools[failing], pools[1-failing]
+				version, byClient, current := mustGetUUID(), mustGetUUID(), mustGetUUID()
+				for _, id := range []string{version, byClient, current} {
+					opts := f.nextOpts()
+					for _, pool := range pools {
+						pool.putInPool(t, id, opts)
+					}
+				}
+
+				// The other half is one disk less than the write quorum.
+				restore := f.offline(0)
+				f.sets.erasureDisksMu.Lock()
+				disks := f.sets.erasureDisks[0]
+				for i := range len(disks) / 2 {
+					disks[i] = noncurrentNoDeleteDisk{disks[i]}
+				}
+				f.sets.erasureDisksMu.Unlock()
+				got := f.report(t, func() {
+					deleteObjectVersions(t.Context(), f.obj, f.bucket,
+						[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: version}}},
+						[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+				})
+				// Clients get the same result as before.
+				_, errs := f.obj.DeleteObjects(t.Context(), f.bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: byClient}}}, ObjectOptions{Versioned: true})
+				restore()
+
+				if errs[0] != nil {
+					t.Errorf("DeleteObjects without the option of the lifecycle expiration: %v", errs[0])
+				}
+				other.assertVersions(t, current)
+				if left := f.versionsOn(t, 0); len(left) != 3 {
+					t.Fatalf("setup: %d versions left in the failing pool, want 3", len(left))
+				}
+				got.assertRemoved(t)
+				got.assertKept(t, version, noncurrentQuorumError)
+				got.assertLogged(t, 1, noncurrentQuorumError)
+
+				// The next scan of the pool finds the version again.
+				f.scan(t, 0, version, byClient)
+				got = f.expireAndReport(t)
+				for _, pool := range pools {
+					pool.assertVersions(t, current)
+				}
+				got.assertRemoved(t, version, byClient)
+				got.assertLogged(t, 0, "")
+			})
+		}
+	}
+}
+
 // A version is kept if its lock metadata is not valid, which can't be told apart
 // from damaged protection.
 func TestScannerNoncurrentInvalidProtection(t *testing.T) {
@@ -508,6 +593,19 @@ func TestScannerNoncurrentUnknownBucketLock(t *testing.T) {
 			f.assertVersions(t, first, second, current)
 			got.assertRemoved(t)
 			got.assertLogged(t, 1, f.bucket)
+			got.assertKept(t, first, noncurrentConfigError)
+			got.assertKept(t, second, noncurrentConfigError)
+
+			// All versions are traced, not only those of the first batch.
+			toDel := make([]ObjectToDelete, maxDeleteList+1)
+			for i := range toDel {
+				toDel[i] = ObjectToDelete{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: mustGetUUID()}}
+			}
+			got = f.report(t, func() { deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel))) })
+			got.assertRemoved(t)
+			if len(got.traces) != len(toDel) {
+				t.Errorf("%d versions with a trace, want %d", len(got.traces), len(toDel))
+			}
 
 			layer.broken.Store(false)
 			f.scan(t, 0, first, second)
@@ -570,4 +668,114 @@ func TestDeleteObjectVersionsSplit(t *testing.T) {
 			got.assertLogged(t, 0, "")
 		})
 	}
+}
+
+// The time is only needed for versions with a retention, and must not be
+// requested, or waited for, more than once for all versions of an object. The
+// server address is only read when a process starts, so the test runs itself
+// again with one.
+func TestDeleteObjectVersionsNTP(t *testing.T) {
+	const childEnv = "_GRANARY_TEST_NONCURRENT_NTP"
+	addr := os.Getenv(childEnv)
+	if addr == "" {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = conn.LocalAddr().String()
+		conn.Close()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDeleteObjectVersionsNTP$", "-test.v", "-test.timeout=2m")
+		cmd.Env = append(os.Environ(), childEnv+"="+addr, "MINIO_NTP_SERVER="+addr)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestDeleteObjectVersionsNTP/available") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+
+	b := newNoncurrentLockBackend(t)
+	// Two versions of each kind, in different batches.
+	setup := func(t *testing.T, kinds ...map[string]string) (f *noncurrentLockFixture, ids [][]string, current string, expire func()) {
+		f = b.newFixture(t, true)
+		var toDel []ObjectToDelete
+		add := func(id string) {
+			toDel = append(toDel, ObjectToDelete{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: id}})
+		}
+		ids = make([][]string, len(kinds))
+		for n := range 2 {
+			for i, meta := range kinds {
+				opts := f.nextOpts()
+				opts.UserDefined = maps.Clone(meta)
+				id, _ := f.put(t, opts)
+				ids[i] = append(ids[i], id)
+				add(id)
+			}
+			for n == 0 && len(toDel) < maxDeleteList {
+				add(mustGetUUID())
+			}
+		}
+		current, _ = f.put(t, f.nextOpts())
+		return f, ids, current, func() {
+			deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel)))
+		}
+	}
+	retention := func(d time.Duration) map[string]string {
+		return map[string]string{
+			strings.ToLower(xhttp.AmzObjectLockMode):            "COMPLIANCE",
+			strings.ToLower(xhttp.AmzObjectLockRetainUntilDate): amztime.ISO8601Format(UTCNow().Add(d)),
+		}
+	}
+	lapsed, active := retention(-time.Hour), retention(time.Hour)
+	held := map[string]string{strings.ToLower(xhttp.AmzObjectLockLegalHold): "ON"}
+
+	t.Run("unavailable", func(t *testing.T) {
+		// Receives requests without ever answering, like a server that is down.
+		conn, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		requests := func() (n int) {
+			buf := make([]byte, 512)
+			for {
+				conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				if _, _, err := conn.ReadFrom(buf); err != nil {
+					return n
+				}
+				n++
+			}
+		}
+
+		f, ids, current, expire := setup(t, nil, held)
+		got := f.report(t, expire)
+		f.assertVersions(t, append(ids[1], current)...)
+		for _, id := range ids[1] {
+			got.assertKept(t, id, noncurrentWORMError)
+		}
+		if n := requests(); n != 0 {
+			t.Errorf("%d requests without a version with a retention, want 0", n)
+		}
+
+		f, ids, current, expire = setup(t, nil, lapsed, active)
+		got = f.report(t, expire)
+		f.assertVersions(t, slices.Concat(ids[1], ids[2], []string{current})...)
+		for _, id := range slices.Concat(ids[1], ids[2]) {
+			got.assertKept(t, id, "unable to check the retention without the time")
+		}
+		if n := requests(); n != 1 {
+			t.Errorf("%d requests, want 1", n)
+		}
+	})
+	t.Run("available", func(t *testing.T) {
+		requests := serveBatchExpireNTP(t, addr)
+		f, ids, current, expire := setup(t, nil, lapsed, active)
+		got := f.report(t, expire)
+		f.assertVersions(t, append(ids[2], current)...)
+		for _, id := range ids[2] {
+			got.assertKept(t, id, noncurrentWORMError)
+		}
+		if n := requests.Load(); n != 1 {
+			t.Errorf("%d requests, want 1", n)
+		}
+	})
 }

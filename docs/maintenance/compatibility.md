@@ -544,8 +544,8 @@ Object Lock, and cancel such jobs before a downgrade.
 
 Since [issue #210](https://github.com/relvo-labs/granary/issues/210), the
 lifecycle expiration of noncurrent versions checks the retention and legal hold
-again when it deletes a version, on all drives and in all pools. Earlier
-releases only looked at the drive that was scanned. They permanently deleted a
+again shortly before it deletes a version, on all drives and in all pools.
+Earlier releases only looked at the drive that was scanned. They permanently deleted a
 version that was protected after the scan, or whose protection that drive had
 missed. No configuration is needed, but in buckets with Object Lock enabled:
 
@@ -557,7 +557,17 @@ missed. No configuration is needed, but in buckets with Object Lock enabled:
   be read, the lock metadata on a drive is incomplete or invalid, or the version
   has a retention and the server set with `MINIO_NTP_SERVER` does not answer.
 - Deleting many versions of one object takes longer, because each version is
-  read from all drives first. The object is locked during that time.
+  read from all drives first. The object is locked during that time. If versions
+  have a retention, this includes one request to the server set with
+  `MINIO_NTP_SERVER`, which can take several seconds if it does not answer.
+
+Two limitations remain:
+
+- Protection that is set between the check and the deletion, usually a very
+  short time, can still be missed in some distributed deployments, see
+  [issue #263](https://github.com/relvo-labs/granary/issues/263).
+- A server that has not yet received the change that enabled Object Lock for a
+  bucket does not check the versions in it.
 
 If the Object Lock configuration of a bucket cannot be read, none of its
 noncurrent versions are deleted. This applies to any bucket. Versions that are
@@ -565,10 +575,14 @@ kept are considered again by the next scan, and expire once nothing prevents it.
 
 For any bucket, `s3:ObjectRemoved:Delete` events and `ILMExpiry` audit entries
 are no longer sent for noncurrent versions that could not be deleted. Earlier
-releases sent them in this case, without any sign of the failure. Receivers can
-see fewer events than before; those that remain are for versions that are gone.
-Failures are written to the server log, and both failures and protected versions
-show up with an error in ILM traces (`mc admin trace --call ilm`). Audit entries
+releases sent them in this case, without any sign of the failure. With several
+pools, the deletion has to succeed in all of them. It also counts as failed if a
+pool without the version has too few drives online to confirm that; no event
+follows later in this case. Receivers can see fewer events than before; those
+that remain are for versions that are gone. Failures are written to the server
+log. Every version that is kept or could not be deleted shows up with an error in
+ILM traces (`mc admin trace --call ilm`), also if the Object Lock configuration
+cannot be read. Audit entries
 for objects with more than 1000 expired versions now name the right rule for all
 of them.
 

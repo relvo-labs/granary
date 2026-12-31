@@ -377,8 +377,13 @@ func (r *BatchJobExpire) walkPrefixes() []string {
 }
 
 // evalBatchExpireRetention returns the retention check for a batch of versions.
+// It gets the time in advance, so that the objects aren't locked meanwhile.
 func evalBatchExpireRetention(ctx context.Context) EvalRetentionBypassFn {
-	return evalRetentionForExpiry(ctx, batchLogIf)
+	now, err := expiryTime()
+	if err != nil {
+		batchLogIf(ctx, err)
+	}
+	return evalRetentionForExpiry(func() (time.Time, error) { return now, err })
 }
 
 // expireAllVersions deletes all versions of an object at once, without looking
