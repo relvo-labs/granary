@@ -556,7 +556,8 @@ func TestDeleteAllVersionsLegacyFormat(t *testing.T) {
 	})
 	t.Run("legacy data directory", func(t *testing.T) {
 		// Drives without xl.json have their parts moved to a/legacy, the
-		// directory of the nested object of that name.
+		// directory of the nested object of that name. The metadata of these
+		// drives doesn't refer to them, so they have to be left there.
 		f, before := setup(t)
 		f.putLegacy(t, delAllObject)
 		for _, dir := range f.dirs[2:] {
@@ -571,7 +572,15 @@ func TestDeleteAllVersionsLegacyFormat(t *testing.T) {
 		f.deleteAll(t, delAllObject)
 		f.requireGone(t, delAllObject)
 		f.requireNested(t, 3)
-		requireSameTree(t, before, f.tree(t))
+		after := f.tree(t)
+		for _, drive := range []string{"drive02:", "drive03:"} {
+			path := drive + delAllObject + "/" + legacyDataDir + "/" + legacyPart
+			if _, ok := after[path]; !ok {
+				t.Errorf("removed %s", path)
+			}
+			delete(after, path)
+		}
+		requireSameTree(t, before, after)
 	})
 }
 
@@ -1610,6 +1619,40 @@ func TestDeleteAllVersionsConcurrentRewrite(t *testing.T) {
 	}
 }
 
+// TestDeleteAllVersionsRewriteBeforeDelete stores a new version right before the
+// metadata is removed. That version is deleted as well, like it was when the
+// whole directory was removed.
+func TestDeleteAllVersionsRewriteBeforeDelete(t *testing.T) {
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exact %v", exact), func(t *testing.T) {
+			f := newDelAllFixture(t, 4)
+			f.putVersions(t)
+			var (
+				once  sync.Once
+				id    string
+				ready sync.WaitGroup
+			)
+			ready.Add(4)
+			restore := f.hookDisks(0, func(_ int, _, path string, do func() error) error {
+				if path == delAllObject || isMetadataPath(path) {
+					ready.Done()
+					once.Do(func() {
+						ready.Wait()
+						id = delAllPut(t, f.set(), delAllObject, delAllLarge, ObjectOptions{Versioned: true, NoLock: true}).VersionID
+					})
+				}
+				return do()
+			})
+			_, err := f.set().DeleteObject(t.Context(), delAllBucket, delAllObject, ObjectOptions{DeletePrefix: true, DeletePrefixObject: exact})
+			restore()
+			if err != nil || id == "" {
+				t.Fatalf("new version %q, err %v", id, err)
+			}
+			f.requireGone(t, delAllObject)
+		})
+	}
+}
+
 // delAllHangingDisk doesn't return from listing a directory until released.
 type delAllHangingDisk struct {
 	StorageAPI
@@ -1668,6 +1711,37 @@ func TestDeleteAllVersionsSlowDrive(t *testing.T) {
 		defer restore()
 		deleted(t, f)
 	})
+}
+
+// delAllCanceledDisk reports every other listing as canceled.
+type delAllCanceledDisk struct {
+	StorageAPI
+	calls atomic.Int32
+}
+
+func (d *delAllCanceledDisk) ListDir(ctx context.Context, origvolume, volume, dirPath string, count int) ([]string, error) {
+	if d.calls.Add(1)%2 == 1 {
+		return nil, context.Canceled
+	}
+	return d.StorageAPI.ListDir(ctx, origvolume, volume, dirPath, count)
+}
+
+// TestDeleteAllVersionsListingCanceled verifies that a listing is tried again if
+// it is reported as canceled without a reason. Listing remote drives does that
+// about once in 200,000 calls, and there is one call for every version.
+func TestDeleteAllVersionsListingCanceled(t *testing.T) {
+	f := newDelAllFixture(t, 4)
+	before := f.tree(t)
+	f.putVersions(t)
+	disks := slices.Clone(f.set().getDisks())
+	for i, disk := range disks {
+		disks[i] = &delAllCanceledDisk{StorageAPI: disk}
+	}
+	f.setDisks(disks)
+	if _, err := f.set().DeleteObject(t.Context(), delAllBucket, delAllObject, delAllOpts); err != nil {
+		t.Error(err)
+	}
+	requireSameTree(t, before, f.tree(t))
 }
 
 // TestDeleteAllVersionsUnrelatedDegradedPool verifies that a pool that doesn't

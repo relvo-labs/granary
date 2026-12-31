@@ -11,15 +11,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/minio/pkg/v3/sync/errgroup"
+	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 )
-
-// maxUnreferencedDirChecks limits how many directories that merely look like
-// data directories are inspected per drive. Objects may be nested below the
-// deleted one under any number of UUID names.
-const maxUnreferencedDirChecks = 1000
 
 // objectDriveState is what one drive stores in the directory of an object.
 type objectDriveState struct {
@@ -29,132 +25,97 @@ type objectDriveState struct {
 	corrupt  bool     // has metadata that can't be parsed
 }
 
-// deleteAllVersions permanently deletes all versions of exactly one object.
+// objectDataDir is a directory with parts of an object.
+type objectDataDir struct {
+	path  string
+	parts []string // full paths
+}
+
+// deleteAllVersions permanently deletes all versions of exactly one object. It
+// treats drives that fail or are offline like deletePrefix, which removes the
+// whole directory of the object. That can't be done here, since the directory
+// also holds the objects whose names have this one as a path prefix.
 //
-// The directory of the object can't be removed as a whole, since it also holds
-// the objects whose names have this one as a path prefix. Only the metadata of
-// the object and its parts are removed, using storage calls that all nodes of a
-// cluster support. DeleteVersions isn't used because it removes the whole
-// directory of an xl.json object, and adds free versions for transitioned ones,
-// while their remote object may still be used by another pool.
-//
-// Moving the metadata away on a write quorum of drives commits the delete. If
-// that fails the metadata is moved back, and no data has been touched. Once it
-// is committed, data that can't be removed merely takes up space.
+// DeleteVersions isn't used because it removes the whole directory of an xl.json
+// object, and adds free versions for transitioned ones, while their remote
+// object may still be used by another pool.
 func (er erasureObjects) deleteAllVersions(ctx context.Context, bucket, object string) error {
 	disks := er.getDisks()
-	// Same write quorum as for any other delete, see deleteObjectVersion.
-	writeQuorum := len(disks)/2 + 1
-
-	states := make([]objectDriveState, len(disks))
 	g := errgroup.WithNErrs(len(disks))
 	for index := range disks {
-		g.Go(func() (err error) {
+		g.Go(func() error {
 			if disks[index] == nil {
-				return errDiskNotFound
+				return nil
 			}
-			states[index], err = readObjectDriveState(ctx, disks[index], bucket, object)
-			return err
+			return deleteAllVersionsOnDisk(ctx, disks[index], bucket, object)
 		}, index)
 	}
-	errs := g.Wait()
-	// Modify nothing unless enough drives can take part.
-	if err := reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum); err != nil {
+	// Same write quorum as in deletePrefix.
+	return reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, len(disks)/2+1)
+}
+
+// deleteAllVersionsOnDisk removes the metadata of object from disk, and then the
+// parts it refers to.
+//
+// Metadata goes first. An object that has been moved to another pool is read
+// from this one as long as it has metadata here, which fails without its data.
+// So once the metadata is gone the object is deleted, and data that can't be
+// removed merely takes up space.
+func deleteAllVersionsOnDisk(ctx context.Context, disk StorageAPI, bucket, object string) error {
+	state, err := readObjectDriveState(ctx, disk, bucket, object)
+	if err != nil {
+		return err
+	}
+	// The object isn't locked while it is moved to another pool. Only remove
+	// what is found now, which can't be part of a later upload.
+	dirs, err := listObjectData(ctx, disk, bucket, object, state)
+	if err != nil {
 		return err
 	}
 
-	// A drive may have data of versions that are missing in its own metadata.
-	var legacy bool
-	dataDirs := make(map[string]struct{})
-	for _, state := range states {
-		legacy = legacy || state.legacy
-		for _, dataDir := range state.dataDirs {
-			dataDirs[dataDir] = struct{}{}
+	// Recursive makes it move the file to the trash, as for a directory. This
+	// also removes parent directories that are empty.
+	opts := DeleteOptions{Recursive: true, Immediate: true}
+	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
+		if slices.Contains(state.entries, name) {
+			if err = disk.Delete(ctx, bucket, pathJoin(object, name), opts); err != nil {
+				return err
+			}
 		}
 	}
 
-	// Don't stop halfway if the caller goes away.
-	ctx = context.WithoutCancel(ctx)
-	tmpID := mustGetUUID()
-
-	g = errgroup.WithNErrs(len(disks))
-	for index := range disks {
-		g.Go(func() error {
-			if errs[index] != nil {
-				return errs[index]
-			}
-			return forObjectMetadata(states[index].entries, func(name string) error {
-				return disks[index].RenameFile(ctx, bucket, pathJoin(object, name), minioMetaTmpBucket, pathJoin(tmpID, name))
-			})
-		}, index)
+	// Don't leave data behind just because the caller goes away.
+	if err = deleteObjectData(context.WithoutCancel(ctx), disk, bucket, dirs, opts); err != nil {
+		// Not an error for the caller. The object is deleted on this drive,
+		// and trying again wouldn't find what remains.
+		storageLogIf(ctx, fmt.Errorf("unable to remove all data of deleted object %s/%s on %s: %w", bucket, object, disk, err))
 	}
-	commitErrs := g.Wait()
-	// A full drive may have no space for the temporary directory. Remove its
-	// metadata directly, but only if this is going to commit the delete.
-	if full := countErrs(commitErrs, errDiskFull); full > 0 && countErrs(commitErrs, nil)+full >= writeQuorum {
-		g = errgroup.WithNErrs(len(disks))
-		for index := range disks {
-			g.Go(func() error {
-				if !errors.Is(commitErrs[index], errDiskFull) {
-					return commitErrs[index]
-				}
-				return forObjectMetadata(states[index].entries, func(name string) error {
-					return disks[index].Delete(ctx, bucket, pathJoin(object, name), DeleteOptions{})
-				})
-			}, index)
-		}
-		commitErrs = g.Wait()
-	}
-	if err := reduceWriteQuorumErrs(ctx, commitErrs, objectOpIgnoredErrs, writeQuorum); err != nil {
-		g = errgroup.WithNErrs(len(disks))
-		for index := range disks {
-			g.Go(func() error {
-				if errs[index] != nil {
-					return nil
-				}
-				// Includes failed drives, which may have moved some of it.
-				return forObjectMetadata(states[index].entries, func(name string) error {
-					err := disks[index].RenameFile(ctx, minioMetaTmpBucket, pathJoin(tmpID, name), bucket, pathJoin(object, name))
-					if errors.Is(err, errFileNotFound) {
-						return nil // wasn't moved
-					}
-					return err
-				})
-			}, index)
-		}
-		for index, uerr := range g.Wait() {
-			if uerr != nil {
-				storageLogIf(ctx, fmt.Errorf("unable to restore the metadata of %s/%s on %s, it needs healing: %w", bucket, object, disks[index], uerr))
-			}
-		}
-		return err
-	}
-
-	g = errgroup.WithNErrs(len(disks))
-	for index := range disks {
-		g.Go(func() error {
-			if commitErrs[index] != nil {
-				return nil // still has its metadata, to be healed
-			}
-			return deleteObjectData(ctx, disks[index], bucket, object, states[index].entries, dataDirs, legacy)
-		}, index)
-	}
-	for index, derr := range g.Wait() {
-		if derr != nil {
-			storageLogIf(ctx, fmt.Errorf("unable to remove all data of deleted object %s/%s on %s: %w", bucket, object, disks[index], derr))
-		}
-	}
-	er.deleteAll(ctx, minioMetaTmpBucket, tmpID)
 	return nil
 }
 
-// forObjectMetadata calls fn for all metadata files in entries, the listing of
-// an object directory. It returns the first error.
-func forObjectMetadata(entries []string, fn func(name string) error) (err error) {
-	for _, name := range []string{xlStorageFormatFileV1, xlStorageFormatFile} {
-		if slices.Contains(entries, name) {
-			if merr := fn(name); merr != nil && err == nil {
-				err = merr
+// deleteObjectData removes the parts in dirs, and directories that are empty
+// then. It carries on after an error and returns the first one.
+func deleteObjectData(ctx context.Context, disk StorageAPI, bucket string, dirs []objectDataDir, opts DeleteOptions) (err error) {
+	start := time.Now()
+	for _, dir := range dirs {
+		if len(dir.parts) == 0 {
+			// Not recursive, it is kept unless it is empty.
+			if derr := disk.Delete(ctx, bucket, dir.path, DeleteOptions{}); derr != nil && err == nil {
+				err = derr
+			}
+			continue
+		}
+		parts := dir.parts
+		if last := len(parts) - 1; last > 0 && disk.DeleteBulk(ctx, bucket, parts[:last]...) == nil {
+			parts = parts[last:] // otherwise try them one by one
+		}
+		for _, part := range parts {
+			if derr := disk.Delete(ctx, bucket, part, opts); derr != nil && err == nil {
+				err = derr
+			}
+			if err != nil && time.Since(start) > globalDriveConfig.GetMaxTimeout() {
+				// Don't wait for a drive that hangs again and again.
+				return err
 			}
 		}
 	}
@@ -164,7 +125,17 @@ func forObjectMetadata(entries []string, fn func(name string) error) (err error)
 // readObjectDriveState returns what disk stores for object. Metadata that is
 // missing or corrupted is not an error, such an object must be deletable.
 func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object string) (state objectDriveState, err error) {
-	state.entries, err = disk.ListDir(ctx, "", bucket, object, -1)
+	list := func() ([]string, error) {
+		// A local drive has no timeout for this call by itself.
+		return xioutil.WithDeadline(ctx, globalDriveConfig.GetMaxTimeout(), func(ctx context.Context) ([]string, error) {
+			return disk.ListDir(ctx, "", bucket, object, -1)
+		})
+	}
+	state.entries, err = list()
+	if errors.Is(err, context.Canceled) && !contextCanceled(ctx) {
+		// Remote drives rarely report this for a call that has succeeded.
+		state.entries, err = list()
+	}
 	if err != nil {
 		if errors.Is(err, errFileNotFound) {
 			err = nil
@@ -182,16 +153,11 @@ func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object s
 		// Read the plain file to tell corruption from a failing drive.
 		raw, err = disk.ReadXL(ctx, bucket, object, true)
 	}
-	if errors.Is(err, errFileNotFound) || errors.Is(err, errFileCorrupt) {
-		state.corrupt = true
-		return state, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errFileNotFound) && !errors.Is(err, errFileCorrupt) {
 		return state, err
 	}
-
 	var xl xlMetaV2
-	if xl.LoadOrConvert(raw.Buf) != nil {
+	if err != nil || xl.LoadOrConvert(raw.Buf) != nil {
 		state.corrupt = true
 		return state, nil
 	}
@@ -211,87 +177,48 @@ func readObjectDriveState(ctx context.Context, disk StorageAPI, bucket, object s
 	return state, nil
 }
 
-// deleteObjectData removes the parts of object from disk. entries lists the
-// directory of the object, dataDirs has the names of its data directories. It
-// carries on after an error and returns the first one.
-func deleteObjectData(ctx context.Context, disk StorageAPI, bucket, object string, entries []string, dataDirs map[string]struct{}, legacy bool) (err error) {
-	failed := func(derr error) {
-		if err == nil {
-			err = derr
-		}
-	}
-	if legacy {
+// listObjectData returns the parts of object that are on disk. Directories that
+// its metadata doesn't refer to are not included, as they may belong to another
+// object.
+func listObjectData(ctx context.Context, disk StorageAPI, bucket, object string, state objectDriveState) (dirs []objectDataDir, err error) {
+	if state.legacy {
 		// Parts of xl.json objects are stored next to it.
-		if derr := deleteParts(ctx, disk, bucket, object, entries); derr != nil {
-			failed(derr)
-		}
+		dirs = append(dirs, newObjectDataDir(object, state.entries))
 	}
-
-	var checked int
-	for _, entry := range entries {
-		dir, isDir := strings.CutSuffix(entry, SlashSeparator)
-		if !isDir {
-			continue
+	entries := make(map[string]struct{}, len(state.entries))
+	for _, entry := range state.entries {
+		entries[entry] = struct{}{}
+	}
+	for _, dataDir := range state.dataDirs {
+		entry := dataDir + SlashSeparator
+		if _, ok := entries[entry]; !ok {
+			continue // not on this drive, or listed already
 		}
-		_, referenced := dataDirs[dir]
-		if !referenced {
-			// Possibly left behind by an interrupted upload, or unknown
-			// because the metadata is corrupted.
-			if _, perr := uuid.Parse(dir); perr != nil || len(dir) != 36 || checked >= maxUnreferencedDirChecks {
-				continue
-			}
-			checked++
-		}
-
+		delete(entries, entry)
 		// The directory may be the path of another object, too, which is
 		// likely for "legacy". Its parts are in the same place if that
 		// object is in the old format itself, so keep them all.
-		nested, derr := readObjectDriveState(ctx, disk, bucket, pathJoin(object, dir))
-		if derr != nil {
-			failed(derr)
-			continue
+		dir := pathJoin(object, dataDir)
+		nested, err := readObjectDriveState(ctx, disk, bucket, dir)
+		if err != nil {
+			return nil, err
 		}
-		if nested.legacy || nested.corrupt {
-			continue
-		}
-		if !referenced && slices.ContainsFunc(nested.entries, func(name string) bool {
-			return !isPartFile(name) && name != xlStorageFormatFileBackup
-		}) {
-			continue
-		}
-		if derr = deleteParts(ctx, disk, bucket, pathJoin(object, dir), nested.entries); derr != nil {
-			failed(derr)
+		if !nested.legacy && !nested.corrupt {
+			dirs = append(dirs, newObjectDataDir(dir, nested.entries))
 		}
 	}
-	return err
+	return dirs, nil
 }
 
-// deleteParts removes the parts listed in entries from dir, and dir itself if
-// it is empty then. It never removes a directory recursively, because another
-// object may be stored below it at the same time.
-func deleteParts(ctx context.Context, disk StorageAPI, bucket, dir string, entries []string) error {
-	var paths []string
+// newObjectDataDir selects the parts in entries, the listing of the directory
+// path. Directories have a trailing slash there, and are never removed with
+// their content because another object may be stored below them at any time.
+func newObjectDataDir(path string, entries []string) objectDataDir {
+	dir := objectDataDir{path: path}
 	for _, name := range entries {
-		if isPartFile(name) || name == xlStorageFormatFileBackup {
-			paths = append(paths, pathJoin(dir, name))
+		if (strings.HasPrefix(name, "part.") || name == xlStorageFormatFileBackup) && !HasSuffix(name, SlashSeparator) {
+			dir.parts = append(dir.parts, pathJoin(path, name))
 		}
 	}
-	if len(paths) == 0 {
-		return disk.Delete(ctx, bucket, dir, DeleteOptions{})
-	}
-	last := len(paths) - 1
-	if last > 0 {
-		if err := disk.DeleteBulk(ctx, bucket, paths[:last]...); err != nil {
-			return err
-		}
-	}
-	// This also removes empty parent directories. Recursive just makes it
-	// move the file to the trash, instead of waiting for its removal.
-	return disk.Delete(ctx, bucket, paths[last], DeleteOptions{Recursive: true, Immediate: true})
-}
-
-// isPartFile reports whether name, an entry returned by ListDir, is a file with
-// object data. Directories have a trailing slash.
-func isPartFile(name string) bool {
-	return strings.HasPrefix(name, "part.") && !HasSuffix(name, SlashSeparator)
+	return dir
 }

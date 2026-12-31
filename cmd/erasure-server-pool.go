@@ -1116,29 +1116,21 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 
 // deletePrefix deletes everything at and below prefix in all pools. If exact is
 // set, only the versions of the object named prefix are deleted.
-func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, exact bool) (err error) {
+func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, exact bool) error {
 	for _, pool := range z.serverPools {
-		// A failing pool doesn't keep the others from being processed.
-		if _, perr := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{
-			DeletePrefix:       true,
-			DeletePrefixObject: exact,
-		}); perr != nil && err == nil {
-			err = perr
+		_, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true, DeletePrefixObject: exact})
+		// The erasure sets of a pool don't report errors of a force delete.
+		// Treat this the same, the pool may not even have the object.
+		if err != nil && !exact {
+			return err
 		}
 	}
-	return err
+	return nil
 }
 
 func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
 	if err = checkDelObjArgs(ctx, bucket, object); err != nil {
 		return objInfo, err
-	}
-
-	if bucket == minioMetaBucket {
-		// Internal files such as IAM users are deleted from all drives that
-		// are online, even without write quorum. An error for a degraded pool
-		// would keep callers from telling other servers about the deletion.
-		opts.DeletePrefixObject = false
 	}
 
 	if !opts.DeletePrefix || opts.DeletePrefixObject { // DeletePrefix handles dir object encoding differently.

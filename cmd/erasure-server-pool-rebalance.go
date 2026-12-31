@@ -27,7 +27,6 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -583,12 +582,6 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 		return err
 	}
 
-	// First failure to remove a rebalanced object from this pool.
-	var (
-		cleanupMu  sync.Mutex
-		cleanupErr error
-	)
-
 	for setIdx, set := range pool.sets {
 		filterLifecycle := func(bucket, object string, fi FileInfo) bool {
 			if lc == nil {
@@ -627,7 +620,6 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 			versionsSorter(fivs.Versions).reverse()
 
 			var rebalanced, expired int
-			var moved []FileInfo
 			for _, version := range fivs.Versions {
 				stopFn := globalRebalanceMetrics.log(rebalanceMetricRebalanceObject, poolIdx, bucket, version.Name, version.VersionID)
 
@@ -690,7 +682,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 					rebalanceLogIf(ctx, err)
 					failure = err != nil
 					if !failure {
-						moved = append(moved, version)
+						z.updatePoolStats(poolIdx, bucket, version)
 						rebalanced++
 					}
 					auditLogRebalance(ctx, "Rebalance:DeleteMarker", bucket, version.Name, versionID, err)
@@ -747,7 +739,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				if failure {
 					break // break out on first error
 				}
-				moved = append(moved, version)
+				z.updatePoolStats(poolIdx, bucket, version)
 				rebalanced++
 			}
 
@@ -767,16 +759,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				auditLogRebalance(ctx, "Rebalance:DeleteObject", bucket, entry.name, "", err)
 				if err != nil {
 					rebalanceLogIf(ctx, err)
-					cleanupMu.Lock()
-					if cleanupErr == nil {
-						cleanupErr = fmt.Errorf("unable to remove rebalanced object %s/%s from pool %d: %w", bucket, entry.name, poolIdx+1, err)
-					}
-					cleanupMu.Unlock()
-					return // still takes up space in this pool
 				}
-			}
-			for _, version := range moved {
-				z.updatePoolStats(poolIdx, bucket, version)
 			}
 		}
 
@@ -798,7 +781,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 	}
 
 	wk.Wait()
-	return cleanupErr
+	return nil
 }
 
 type rebalSaveOpts uint8
