@@ -36,6 +36,7 @@ type restoreEncoding struct {
 	header     http.Header
 	compressed bool
 	multipart  bool
+	empty      bool
 	numbers    []int // part numbers, if not 1 and 2
 }
 
@@ -63,12 +64,19 @@ func restoreEncodings() (all []restoreEncoding) {
 		{name: "sse-c", header: replicaSSECHeader("X-Amz-", 1)},
 		{name: "compressed", compressed: true},
 		{name: "compressed-sse-s3", header: sseS3, compressed: true},
+		{name: "compressed-sse-kms", header: sseKMS, compressed: true},
 	} {
 		for _, e.multipart = range []bool{false, true} {
 			all = append(all, e)
 		}
 	}
-	return all
+	return append(
+		all,
+		restoreEncoding{name: "empty-plain", empty: true},
+		restoreEncoding{name: "empty-sse-s3", header: sseS3, empty: true},
+		restoreEncoding{name: "empty-sse-kms", header: sseKMS, empty: true},
+		restoreEncoding{name: "empty-sse-c", header: replicaSSECHeader("X-Amz-", 1), empty: true},
+	)
 }
 
 // setCompression configures compression of all new objects.
@@ -88,9 +96,11 @@ func (e restoreEncoding) setCompression(t *testing.T) {
 	})
 }
 
+func (e restoreEncoding) sseC() bool { return strings.HasSuffix(e.name, "sse-c") }
+
 // readHeader returns the headers needed to read the object.
 func (e restoreEncoding) readHeader() http.Header {
-	if e.name == "sse-c" {
+	if e.sseC() {
 		return e.header.Clone()
 	}
 	return http.Header{}
@@ -110,6 +120,8 @@ func (e restoreEncoding) parts() [][]byte {
 		large = 9<<20 + 7
 	}
 	switch {
+	case e.empty:
+		return [][]byte{nil}
 	case e.multipart:
 		return [][]byte{content(large, 'a'), content(100<<10+3, 'b')}[:len(e.partNumbers())]
 	case e.compressed:
@@ -175,10 +187,11 @@ func restoreSnapshot(t *testing.T, router http.Handler, cred auth.Credentials, e
 	reads := []restoreRead{
 		{http.MethodHead, "", ""},
 		{http.MethodGet, "", ""},
-		{http.MethodGet, "", "bytes=0-99"},
-		{http.MethodGet, "", "bytes=70000-140001"},
-		{http.MethodGet, "", "bytes=-1000"},
 		{http.MethodGet, "&attributes", ""},
+	}
+	if !e.empty {
+		reads = append(reads, restoreRead{http.MethodGet, "", "bytes=0-99"}, restoreRead{http.MethodGet, "", "bytes=70000-140001"},
+			restoreRead{http.MethodGet, "", "bytes=-1000"})
 	}
 	// Parts are read by position, whatever number they were uploaded with.
 	for i := range oi.Parts {
@@ -487,25 +500,19 @@ func restoreRaw(t *testing.T, w *replicaWorker, oi ObjectInfo) string {
 }
 
 // Changes of tags, retention and legal hold reach a protected replica without
-// writing its content, however the version is stored, and also if the source or
-// the replica was restored from a tier (#178).
+// writing its content or its stored ETag, however the version is stored, and
+// also if the source or the replica was restored from a tier (#178).
 func TestReplicateRestoredLockedEncodings(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
 		w := newReplicaWorker(t, obj, bucket, router, root)
 		replicator := newSSEReplTestUser(t, w.dst, replicaLockActions...)
 		for i, e := range restoreEncodings() {
-			if e.name == "compressed-sse-s3" && !e.multipart {
-				// The worker always writes the content of these versions, even
-				// if they never were in a tier: it does not decrypt the ETag of
-				// the source before comparing it.
-				continue
-			}
 			for j, side := range []struct {
 				name     string
 				src, dst bool
 			}{{"destination", false, true}, {"source", true, false}, {"both", true, true}} {
 				for k, mode := range []string{"COMPLIANCE", "GOVERNANCE"} {
-					if !restoreTestAll && (instance != "Erasure" || j != i/2%3 && side.name != "both" || k != i/2%2) {
+					if !restoreTestAll && (instance != "Erasure" || j != i%3 && side.name != "both" || k != i/2%2) {
 						continue
 					}
 					t.Run(fmt.Sprintf("%s/%s/%s/%s", instance, e, side.name, mode), func(t *testing.T) {
@@ -534,11 +541,9 @@ func TestReplicateRestoredLockedEncodings(t *testing.T) {
 						}
 						initial := w.info(t, w.dst, src)
 						raw := restoreRaw(t, w, src)
-						each(func(bucket string) { w.transition(t, bucket, src) })
-						transitioned := w.info(t, w.dst, src).TransitionedObject
+						transitioned := initial.TransitionedObject
 
 						days := 2
-						etag := func(oi ObjectInfo) string { return getDecryptedETag(http.Header{}, oi, false) }
 						sync := func(state string) {
 							t.Helper()
 							days++
@@ -573,7 +578,7 @@ func TestReplicateRestoredLockedEncodings(t *testing.T) {
 								if got.TransitionedObject != transitioned || got.UserDefined[xhttp.AmzRestore] != restore {
 									t.Errorf("%s/%s: replica tier %+v restore %q, want %+v %q", state, step.name, got.TransitionedObject, got.UserDefined[xhttp.AmzRestore], transitioned, restore)
 								}
-								if etag(got) != etag(initial) || got.Size != initial.Size || !got.ModTime.Equal(initial.ModTime) {
+								if got.ETag != initial.ETag || got.Size != initial.Size || !got.ModTime.Equal(initial.ModTime) {
 									t.Errorf("%s/%s: replica is %s, %d bytes, %s, want %s, %d bytes, %s", state, step.name, got.ETag, got.Size, got.ModTime, initial.ETag, initial.Size, initial.ModTime)
 								}
 							}
@@ -583,11 +588,16 @@ func TestReplicateRestoredLockedEncodings(t *testing.T) {
 							if got := restoreRaw(t, w, src); got != raw {
 								t.Errorf("%s: replica content was rewritten", state)
 							}
-							if e.name != "sse-c" { // the key is bound to the name of the source bucket
+							if !e.sseC() { // the key is bound to the name of the source bucket
 								w.assertContent(t, src, content)
 							}
 						}
 
+						sync("local")
+						read("local")
+
+						each(func(bucket string) { w.transition(t, bucket, src) })
+						transitioned = w.info(t, w.dst, src).TransitionedObject
 						sync("transitioned")
 						read("transitioned")
 

@@ -1362,8 +1362,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectNInfo := objectAPI.GetObjectNInfo
 
 	sourceAuthChecked := false
+	var storedETag string // not decrypted
 	checkCopyPrecondFn := func(o ObjectInfo) bool {
 		sourceAuthChecked = true
+		storedETag = o.ETag
 		// Preserve destination RequestObjectTag inputs on the original request.
 		authReq := r.Clone(r.Context())
 		setRequestObjectTags(authReq, "")
@@ -1754,6 +1756,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if metadataReplication && srcInfo.metadataOnly {
+		if !srcInfo.keyRotation {
+			// Reading the version unsealed its ETag. Keep it as stored.
+			srcInfo.ETag = storedETag
+		}
 		// REPLACE also drops the restore state and, if the request has none,
 		// the storage class. Both describe the content, which does not change.
 		keep := []string{xhttp.AmzRestore, xhttp.AmzRestoreExpiryDays, xhttp.AmzRestoreRequestDate}

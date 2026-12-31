@@ -10,12 +10,14 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -730,6 +732,99 @@ func TestAPIReplicaKeyRotation(t *testing.T) {
 						get(t, before, nil, true)
 					})
 				}
+			}
+		}
+	}})
+}
+
+// The worker compares and sends the ETag that clients see. If it cannot unseal
+// the ETag of an SSE-S3 object it must not send the sealed one.
+func TestReplicationSourceETag(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		w := newReplicaWorker(t, obj, bucket, router, root)
+		for _, broken := range []bool{false, true} {
+			for _, e := range restoreEncodings() {
+				if !e.empty && (e.multipart || e.compressed) {
+					continue
+				}
+				if broken && !strings.HasSuffix(e.name, "sse-s3") {
+					continue // needs no key to return the ETag
+				}
+				t.Run(fmt.Sprintf("%s/%s/broken=%t", instance, e, broken), func(t *testing.T) {
+					src, _ := e.put(t, obj, router, root, w.src, fmt.Sprintf("etag-%s-%t", e.name, broken), nil)
+					visible := getDecryptedETag(http.Header{}, src, false)
+					if broken {
+						key := base64.StdEncoding.EncodeToString(make([]byte, 64))
+						w.setMetadata(t, w.src, src, map[string]string{crypto.MetaSealedKeyS3: key})
+						src = w.info(t, w.src, src)
+						visible = ""
+					}
+					if e.sseC() {
+						visible = src.ETag // the destination stores it as it is
+					}
+					got := src
+					got.ETag = replicationSourceETag(src)
+					if got.ETag != visible {
+						t.Errorf("ETag %q, want %q", got.ETag, visible)
+					}
+					opts, _, err := putReplicationOpts(t.Context(), "", got)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if sent := opts.Header().Get(xhttp.MinIOSourceETag); sent != visible {
+						t.Errorf("sends the ETag %q, want %q", sent, visible)
+					}
+					// Empty objects can be read without the key.
+					if !broken || e.empty {
+						if res := w.replicate(t, src, ""); res.ReplicationStatus != replication.Completed {
+							t.Errorf("replication: %+v", res)
+						}
+					}
+				})
+			}
+		}
+	}})
+}
+
+// Updating the metadata of a replica leaves its ETag on disk as it is, e.g.
+// sealed, and still returns the ETag that clients see.
+func TestAPIReplicaCopyKeepsStoredETag(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+		zipListTestEnableKMS(t)
+		replicaRepairBucket(t, bucket)
+		replicator := newSSEReplTestUser(t, bucket, replicaLockActions...)
+		for _, e := range restoreEncodings() {
+			if e.sseC() {
+				continue // see TestAPIReplicaKeyRotation
+			}
+			for _, directive := range []string{"", "REPLACE"} {
+				t.Run(fmt.Sprintf("%s/%s/metadata=%s", instance, e, directive), func(t *testing.T) {
+					e.setCompression(t)
+					before, _ := e.put(t, obj, router, root, bucket, fmt.Sprintf("stored-%s-%t-%s", e.name, e.multipart, directive), nil)
+					head := func() string {
+						return mpReplicaDo(t, router, http.MethodHead, getGetObjectURL("", bucket, before.Name)+"?versionId="+before.VersionID, nil, nil, root).Header()[xhttp.ETag][0]
+					}
+					visible := head()
+					src := before
+					src.UserTags = "synced=yes"
+					h := replicaLockSync(src)
+					if directive != "" {
+						h.Set(xhttp.AmzMetadataDirective, directive)
+					}
+					rec := replicaLockCopy(t, router, src, h, replicator)
+					replicaLockOK(t, rec)
+					var res CopyObjectResponse
+					if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+						t.Fatal(err)
+					}
+					after := replicaLockInfo(t, obj, before)
+					if after.UserTags != "synced=yes" || after.ETag != before.ETag {
+						t.Errorf("tags %q, stored ETag %q, want %q", after.UserTags, after.ETag, before.ETag)
+					}
+					if got := head(); got != visible || res.ETag != visible {
+						t.Errorf("HEAD returns %s, copy returned %s, want %s", got, res.ETag, visible)
+					}
+				})
 			}
 		}
 	}})
