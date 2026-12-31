@@ -208,6 +208,13 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 		versionID = ""
 	}
 	if srcObjInfo.DeleteMarker {
+		if retry && versionID != "" {
+			// Replicating a delete marker again would delete it.
+			oi, err := api.GetObjectInfo(ctx, tgtBucket, tgtObject, ObjectOptions{VersionID: versionID, KeepDangling: true})
+			if isErrMethodNotAllowed(err) && oi.DeleteMarker && oi.VersionPurgeStatus.Empty() {
+				return nil
+			}
+		}
 		opts := ObjectOptions{
 			VersionID: versionID,
 			// Since we are preserving a delete marker, we have to make sure this is always true.
@@ -217,15 +224,13 @@ func (r *BatchJobReplicateV1) ReplicateFromSource(ctx context.Context, api Objec
 			MTime:              srcObjInfo.ModTime,
 			DeleteMarker:       srcObjInfo.DeleteMarker,
 			ReplicationRequest: true,
+			// The delete marker must not replace a protected version (#195).
+			EvalRetentionAllPools: true,
 		}
-		// The delete marker must not replace a protected version (#195). There is no
-		// request that could ask to bypass governance.
-		opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) error {
-			target, err := replicaDeleteTarget(ctx, api, tgtBucket, tgtObject, opts, goi, gerr)
-			if err != nil {
-				return err
-			}
-			return enforceRetentionBypassForDelete(ctx, &http.Request{}, tgtBucket, ObjectToDelete{}, target, nil)
+		opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, _ error) error {
+			// There is no request that could ask to bypass governance. The error only says
+			// that the version is a delete marker, or waits for its deletion to be replicated.
+			return enforceRetentionBypassForDelete(ctx, &http.Request{}, tgtBucket, ObjectToDelete{}, goi, nil)
 		})
 		_, err := api.DeleteObject(ctx, tgtBucket, tgtObject, opts)
 		return err
@@ -558,7 +563,8 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 				} else {
 					stopFn(oi, nil)
 				}
-				ri.trackCurrentBucketObject(r.Target.Bucket, oi, success, attempts)
+				// Each attempt goes through all objects and counts them from zero.
+				ri.trackCurrentBucketObject(r.Target.Bucket, oi, success, 1)
 				globalBatchJobsMetrics.save(job.ID, ri)
 				// persist in-memory state to disk after every 10secs.
 				batchLogIf(ctx, ri.updateAfter(ctx, api, 10*time.Second, job))
@@ -571,8 +577,8 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		wk.Wait()
 
 		ri.RetryAttempts = attempts
-		ri.Complete = ri.ObjectsFailed == 0
-		ri.Failed = ri.ObjectsFailed > 0
+		ri.Failed = ri.ObjectsFailed > 0 || ri.DeleteMarkersFailed > 0
+		ri.Complete = !ri.Failed
 
 		globalBatchJobsMetrics.save(job.ID, ri)
 		// persist in-memory state to disk.
@@ -585,9 +591,11 @@ func (r *BatchJobReplicateV1) StartFromSource(ctx context.Context, api ObjectLay
 		cancel()
 		if ri.Failed {
 			ri.ObjectsFailed = 0
+			ri.DeleteMarkersFailed = 0
 			ri.Bucket = ""
 			ri.Object = ""
 			ri.Objects = 0
+			ri.DeleteMarkers = 0
 			ri.BytesFailed = 0
 			ri.BytesTransferred = 0
 			retry = true // indicate we are retrying..
@@ -711,7 +719,9 @@ func (r *BatchJobReplicateV1) ReplicateToTarget(ctx context.Context, api ObjectL
 	s3Type := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
 
 	if srcObjInfo.DeleteMarker || !srcObjInfo.VersionPurgeStatus.Empty() {
-		if retry && !s3Type {
+		// Don't send a delete marker again that is already there. A permanent delete must be
+		// sent, the same answer can come from a version that is still protected (#195).
+		if retry && !s3Type && srcObjInfo.VersionPurgeStatus.Empty() {
 			if _, err := c.StatObject(ctx, tgtBucket, pathJoin(tgtPrefix, srcObject), minio.StatObjectOptions{
 				VersionID: srcObjInfo.VersionID,
 				Internal: minio.AdvancedGetOptions{
@@ -1484,7 +1494,8 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 				} else {
 					stopFn(result, nil)
 				}
-				ri.trackCurrentBucketObject(r.Source.Bucket, result, success, attempts)
+				// Each attempt goes through all objects and counts them from zero.
+				ri.trackCurrentBucketObject(r.Source.Bucket, result, success, 1)
 				globalBatchJobsMetrics.save(job.ID, ri)
 				// persist in-memory state to disk after every 10secs.
 				batchLogOnceIf(ctx, ri.updateAfter(ctx, api, 10*time.Second, job), job.ID+"updateAfter2")
@@ -1500,8 +1511,8 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 			return context.Cause(ctx)
 		}
 		ri.RetryAttempts = attempts
-		ri.Complete = ri.ObjectsFailed == 0
-		ri.Failed = ri.ObjectsFailed > 0
+		ri.Failed = ri.ObjectsFailed > 0 || ri.DeleteMarkersFailed > 0
+		ri.Complete = !ri.Failed
 
 		globalBatchJobsMetrics.save(job.ID, ri)
 		// persist in-memory state to disk.
@@ -1514,9 +1525,11 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		cancelCause(nil)
 		if ri.Failed {
 			ri.ObjectsFailed = 0
+			ri.DeleteMarkersFailed = 0
 			ri.Bucket = ""
 			ri.Object = ""
 			ri.Objects = 0
+			ri.DeleteMarkers = 0
 			ri.BytesFailed = 0
 			ri.BytesTransferred = 0
 			retry = true // indicate we are retrying..

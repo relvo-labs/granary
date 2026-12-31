@@ -913,7 +913,7 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 	if err != nil {
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
-		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
+		if totalResp == er.setDriveCount && !opts.KeepDangling && shouldCheckForDangling(err, errs, bucket) {
 			_, derr := er.deleteIfDangling(context.Background(), bucket, object, metaArr, errs, nil, opts)
 			if derr == nil {
 				if opts.VersionID != "" {

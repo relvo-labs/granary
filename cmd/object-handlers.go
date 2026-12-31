@@ -3031,7 +3031,18 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			return
 		}
 	}
-	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
+	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	authOpts := opts
+	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok || replica {
+		// Replication must not remove anything before Object Lock is checked (#195).
+		lcfg, lerr := globalBucketObjectLockSys.Get(bucket)
+		authOpts.KeepDangling = lerr != nil || lcfg.LockEnabled
+	}
+	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, authOpts)
+	if authOpts.KeepDangling && isErrReadQuorum(err) {
+		// Can be a dangling version. DeleteObject checks this again.
+		err = nil
+	}
 	// Keep the authenticated headers available for retention-bypass checks.
 	authReq := r.Clone(r.Context())
 	if err == nil {
@@ -3044,7 +3055,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
 	if replica {
 		if s3Error := authorizeRequest(ctx, authReq, policy.ReplicateDeleteAction); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -3106,13 +3116,17 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	if replica {
 		opts.SetReplicaStatus(replication.Replica)
 	}
+	// What a replicated delete says about itself does not matter: a delete marker may be
+	// sent for a version ID that does not exist yet, but not for that of a protected
+	// version (#195).
+	opts.EvalRetentionAllPools = replica || opts.ReplicationRequest
 	opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) (err error) {
 		err = nil
 		check := vID != ""
-		if replica || opts.ReplicationRequest {
-			if goi, err = replicaDeleteTarget(ctx, objectAPI, bucket, object, opts, goi, gerr); err != nil {
-				return err
-			}
+		if opts.EvalRetentionAllPools && (gerr == nil || isErrMethodNotAllowed(gerr)) {
+			// The version was read. The error only says that it is a delete marker, which
+			// has no lock, or that its deletion waits to be replicated. In that case it
+			// looks like a delete marker too, but still has its content and its lock.
 			check, gerr = true, nil
 		}
 		if check {
