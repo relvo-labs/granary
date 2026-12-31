@@ -617,29 +617,30 @@ func TestExpireAllVersionsRemains(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			bgSeq, ok := globalBackgroundHealState.getHealSequenceByToken(bgHealingUUID)
-			if !ok {
-				t.Fatal("no background healing")
-			}
-			// Let it finish what earlier tests have queued, each takes a second.
-			healed := bgSeq.getScannedItemsCount()
-			for quiet := time.Now(); time.Since(quiet) < 3*time.Second; time.Sleep(50 * time.Millisecond) {
-				if n := bgSeq.getScannedItemsCount(); n != healed {
-					healed, quiet = n, time.Now()
-				}
+			// Every object layer has a goroutine that takes queued heals and
+			// waits a second for each. Keep them busy to see what is queued.
+			for len(globalMRFState.opCh) < 5000 {
+				globalMRFState.addPartialOp(PartialOperation{Bucket: "no-such-bucket", Object: "object", Queued: time.Now()})
 			}
 			if failed := f.requireKept(t, delAllObject, versions...); len(failed) != 1 {
 				t.Errorf("expected one error, got %v", failed)
 			}
 
-			// Background healing may use the object layer of another test, so
-			// only verify that it got something to do, and do the same here.
-			for start := time.Now(); bgSeq.getScannedItemsCount() == healed; time.Sleep(50 * time.Millisecond) {
-				if time.Since(start) > 30*time.Second {
-					t.Fatal("no heal was queued")
+			var heals []string
+			for done := false; !done; {
+				select {
+				case op := <-globalMRFState.opCh:
+					if op.Bucket == delAllBucket {
+						heals = append(heals, op.Object+" "+op.VersionID)
+					}
+				default:
+					done = true
 				}
 			}
-			f.obj.HealObject(t.Context(), delAllBucket, delAllObject, remains.VersionID, bgSeq.settings)
+			if want := []string{delAllObject + " " + remains.VersionID}; !slices.Equal(heals, want) {
+				t.Errorf("expected queued heals %v, got %v", want, heals)
+			}
+			f.obj.HealObject(t.Context(), delAllBucket, delAllObject, remains.VersionID, newBgHealSequence().settings)
 			requireSameTree(t, clean, f.tree(t))
 			f.requireContent(t, delAllObject, versions...)
 		})
