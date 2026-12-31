@@ -176,12 +176,31 @@ func (b BucketMetadata) ObjectLocking() bool {
 
 // SetCreatedAt preserves the CreatedAt time for bucket across sites in site replication. It defaults to
 // creation time of bucket on this cluster in all other cases.
+//
+// A setting that was not changed since the creation has that time as update
+// time. It must not look like a change because of the new creation time.
 func (b *BucketMetadata) SetCreatedAt(createdAt time.Time) {
 	if b.Created.IsZero() {
 		b.Created = UTCNow()
 	}
 	if !createdAt.IsZero() {
+		created := b.Created
 		b.Created = createdAt.UTC()
+		for _, s := range []struct {
+			initial   bool
+			updatedAt *time.Time
+		}{
+			{len(b.PolicyConfigJSON) == 0, &b.PolicyConfigUpdatedAt},
+			{len(b.TaggingConfigXML) == 0, &b.TaggingConfigUpdatedAt},
+			{len(b.EncryptionConfigXML) == 0, &b.EncryptionConfigUpdatedAt},
+			{len(b.QuotaConfigJSON) == 0, &b.QuotaConfigUpdatedAt},
+			{len(b.VersioningConfigXML) == 0 || bytes.Equal(b.VersioningConfigXML, enabledBucketVersioningConfig), &b.VersioningConfigUpdatedAt},
+			{len(b.ObjectLockConfigXML) == 0 || bytes.Equal(b.ObjectLockConfigXML, enabledBucketObjectLockConfig), &b.ObjectLockConfigUpdatedAt},
+		} {
+			if s.initial && s.updatedAt.Equal(created) {
+				*s.updatedAt = b.Created
+			}
+		}
 	}
 }
 

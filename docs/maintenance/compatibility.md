@@ -747,3 +747,82 @@ exception, but unless it is empty it could not be read before either, by
 either name. Unfinished multipart uploads with such a name can no longer be
 completed or aborted, and are removed by the cleanup of stale uploads. Upgrade
 all servers, since earlier releases still accept these names.
+
+## Deleting a bucket with Object Lock on several sites
+
+With site replication, a bucket that is deleted on one site is also deleted on
+the others. Since [issue #213](https://github.com/relvo-labs/granary/issues/213),
+a site keeps such a bucket if Object Lock is enabled and the bucket has any
+version or delete marker, protected or not. It also keeps it if it cannot read
+the bucket settings. Earlier releases deleted the bucket with all its versions,
+for example if it was still empty on the site where it was deleted. They still
+do so when asked by a newer release, so upgrade all sites. Buckets without
+Object Lock are deleted as before.
+
+The sites then differ until this is resolved. `mc admin replicate status`
+reports a mismatch for the bucket: some sites have it, others have marked it as
+deleted. The deletion is tried again about every 30 seconds by one of the sites
+that have deleted the bucket. With more than two sites, this is not always the
+one that received the request to delete it. That site logs `unable to delete
+bucket` with the name of each site that kept it, and the latter log `Bucket not
+empty`. Other buckets are not affected.
+
+First find out which site is right, then:
+
+1. Save the bucket policy, default retention and other settings of the bucket
+   that was kept.
+2. Create the bucket again, with Object Lock, on a site that deleted it. This
+   is also needed to delete the bucket everywhere: versions deleted before that
+   are no longer listed, but wait for the other site and keep the bucket from
+   becoming empty.
+3. Wait until the objects are replicated, and check the settings on all sites.
+   The settings of the bucket that was kept are copied to the new one, usually
+   within a minute. If a site runs a release without the fix for issue #272,
+   creating the bucket can still reset settings such as the policy and the
+   default retention everywhere. The protection of existing versions does not
+   change. Apply the saved settings again if necessary.
+4. To delete the bucket after all, delete all versions once their protection
+   allows it, then delete the empty bucket.
+
+## Repairing bucket settings on several sites
+
+If a setting of a bucket differs between sites, site replication copies it from
+the site that changed it last. Since
+[issue #272](https://github.com/relvo-labs/granary/issues/272), a site that has
+not changed the setting since its bucket was created is never the source.
+Before, a new bucket could remove the policy and the default retention from the
+other sites. This applies to the policy, tags, encryption, quota, versioning,
+Object Lock settings and replicated lifecycle expiry rules.
+
+- Removing a policy, tags, encryption or quota is now also copied to a site that
+  was not available at that time. Before, tags, encryption and quota came back
+  from that site.
+- Object Lock settings are now also sent to other sites, not only fetched by
+  them. A newer change of the default retention applies to all sites, including
+  a shorter one or its removal. An empty or older setting does not replace one
+  that was changed, and Object Lock itself is never disabled.
+- If no site has changed a setting since the bucket was created, existing
+  settings are not replaced, even if the sites differ. A site that has no
+  versioning or Object Lock settings at all, for example because the server
+  stopped while creating the bucket, adds them from another site. It does not add
+  Object Lock if versioning is suspended or excludes prefixes there, and logs
+  this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
+  because it may have been removed.
+- Adding a site now also sends the Object Lock settings of existing buckets
+  immediately, not only with the next repair. Object Lock without a default
+  retention that was not changed since the bucket was created does not replace a
+  retention on another site.
+- Object Lock settings are not repaired on a site where versioning of the bucket
+  is missing, suspended or excludes prefixes. The site that tries it logs this.
+  Missing versioning is added by the site itself, and Object Lock follows with
+  the next repair. In the other cases enable versioning without exclusions.
+- Importing bucket metadata sends only the imported settings to other sites.
+  Before, all settings of the bucket were sent and replaced later changes there.
+- If two sites changed a setting at exactly the same time, all sites choose the
+  same one.
+- Before the upgrade, check that tags, encryption and quota of each bucket are
+  the same on all sites. Older releases can leave a time that looks like the
+  setting was removed. If it is only present on another site and was not copied
+  yet, it could be removed there.
+- Upgrade all sites. An older release still uses the old rules for its own
+  repairs, and does not report when it removed tags, encryption or quota.
