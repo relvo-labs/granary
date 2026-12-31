@@ -1199,17 +1199,15 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
-	var fanOutEntries []minio.PutObjectFanOutEntry
+	// Decoding needs a multiple of the size, so each entry is only decoded below,
+	// after the ones before it were authorized.
+	var rawFanOutEntries []string
 	if len(fanOutLists) > 0 {
 		if apiErr, ok := checkFanOutPolicy(formValues.Get("Policy"), fanOutLists); !ok {
 			writeErrorResponse(ctx, w, apiErr, r.URL)
 			return
 		}
-		fanOutEntries, err = decodeFanOutLists(fanOutLists)
-		if errors.Is(err, errInvalidStorageClass) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-			return
-		}
+		rawFanOutEntries, err = splitFanOutLists(fanOutLists)
 		if err != nil {
 			apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
 			apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
@@ -1217,6 +1215,8 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			return
 		}
 	}
+
+	fanOutEntries := make([]minio.PutObjectFanOutEntry, len(rawFanOutEntries))
 
 	// Keep the signed form untouched until its POST policy is checked. Both
 	// ordinary and fan-out writes reuse this snapshot so bucket defaults cannot
@@ -1287,6 +1287,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// returns and the write stores; never from the HTTP header or URL query.
 		var storageClass []string
 		if len(fanOutEntries) > 0 {
+			var err error
+			target, err = decodeStorageClassFanOutEntry([]byte(rawFanOutEntries[i]))
+			if errors.Is(err, errInvalidStorageClass) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+				return
+			}
+			if err != nil {
+				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return
+			}
 			var code APIErrorCode
 			entryMetadata, lockHeaders, code = fanOutEntryMetadata(ctx, target.UserMetadata)
 			if code != ErrNone {
@@ -1400,7 +1412,8 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			if hold.Status.Valid() {
 				entryMetadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(hold.Status)
 			}
-			fanOutEntries[i].UserMetadata = entryMetadata
+			// Keep only what is written, not everything the entry contained.
+			fanOutEntries[i] = minio.PutObjectFanOutEntry{Key: target.Key, UserMetadata: entryMetadata, UserTags: target.UserTags}
 		}
 	}
 

@@ -88,12 +88,8 @@ func (values *fanOutStorageClasses) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-func decodeStorageClassFanOutEntry(dec *json.Decoder) (minio.PutObjectFanOutEntry, error) {
-	var raw json.RawMessage
+func decodeStorageClassFanOutEntry(raw []byte) (minio.PutObjectFanOutEntry, error) {
 	var entry minio.PutObjectFanOutEntry
-	if err := dec.Decode(&raw); err != nil {
-		return entry, err
-	}
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return entry, err
 	}

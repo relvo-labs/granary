@@ -21,10 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"mime/multipart"
 	"net/http"
@@ -49,7 +46,7 @@ const (
 	postPolicyFanOutList = "x-minio-fanout-list"
 
 	// envPostFanOutWithoutPolicy set to "on" accepts fan-out lists that the
-	// signed POST policy doesn't mention, as earlier releases did (#196).
+	// signed POST policy has no condition for, as earlier releases did (#196).
 	envPostFanOutWithoutPolicy = "MINIO_API_POST_FANOUT_WITHOUT_POLICY"
 
 	maxFanOutEntries = 1000
@@ -80,9 +77,6 @@ func checkFanOutPolicy(encodedPolicy string, lists []string) (APIError, bool) {
 			return errorCodes.ToAPIErrWithErr(ErrAccessDenied, errPostPolicyExpired), false
 		}
 	}
-	if env.Get(envPostFanOutWithoutPolicy, config.EnableOff) == config.EnableOn {
-		return APIError{}, true
-	}
 	if err = checkFanOutListCondition(lists, postPolicyForm); err != nil {
 		return errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), false
 	}
@@ -93,56 +87,80 @@ func checkFanOutPolicy(encodedPolicy string, lists []string) (APIError, bool) {
 // checkPostPolicy does to other form fields. The list can have many MiB, so
 // it must not become part of an error.
 func checkFanOutListCondition(lists []string, postPolicyForm PostPolicyForm) error {
-	if len(lists) > 1 {
-		return fmt.Errorf("Invalid according to Policy: %s has multiple values", postPolicyFanOutList)
-	}
 	found := false
 	for _, policy := range postPolicyForm.Conditions.Policies {
 		if policy.Key != "$"+postPolicyFanOutList {
 			continue
+		}
+		if len(lists) > 1 {
+			return fmt.Errorf("Invalid according to Policy: %s has multiple values", postPolicyFanOutList)
 		}
 		if !checkPolicyCond(policy.Operator, lists[0], policy.Value) {
 			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s]", policy.Operator, policy.Key)
 		}
 		found = true
 	}
-	if !found {
+	if !found && env.Get(envPostFanOutWithoutPolicy, config.EnableOff) != config.EnableOn {
 		return fmt.Errorf("Each form field that you specify in a form must appear in the list of policy conditions. %q not specified in the policy.", postPolicyFanOutList)
 	}
 	return nil
 }
 
-// decodeFanOutLists decodes the entries of all lists. It returns
-// multipart.ErrMessageTooLarge if there are too many or if one is too large.
-func decodeFanOutLists(lists []string) ([]minio.PutObjectFanOutEntry, error) {
-	var entries []minio.PutObjectFanOutEntry
+// splitFanOutLists returns the undecoded entries of all lists, without copying
+// them. It returns multipart.ErrMessageTooLarge if there are too many or if one
+// is too large. Other errors only show when an entry is decoded.
+func splitFanOutLists(lists []string) ([]string, error) {
+	var entries []string
 	for _, list := range lists {
 		for {
 			// Whitespace between entries doesn't count towards their size.
 			list = strings.TrimLeft(list, " \t\r\n")
-			// The decoder copies what it reads, so don't offer it more than the
-			// largest entry. The extra byte reveals a larger one.
-			window := list[:min(len(list), maxFanOutEntrySize+1)]
-			dec := json.NewDecoder(strings.NewReader(window))
-			if !dec.More() {
+			// A closing bracket ends the list, as for json.Decoder.More.
+			if list == "" || list[0] == '}' || list[0] == ']' {
 				break
 			}
 			if len(entries) >= maxFanOutEntries {
 				return nil, multipart.ErrMessageTooLarge
 			}
-			entry, err := decodeStorageClassFanOutEntry(dec)
-			if dec.InputOffset() > maxFanOutEntrySize ||
-				(errors.Is(err, io.ErrUnexpectedEOF) && len(window) > maxFanOutEntrySize) {
+			// The extra byte reveals a larger entry.
+			size := fanOutEntrySize(list[:min(len(list), maxFanOutEntrySize+1)])
+			if size > maxFanOutEntrySize {
 				return nil, multipart.ErrMessageTooLarge
 			}
-			if err != nil {
-				return nil, err
-			}
-			entries = append(entries, entry)
-			list = list[dec.InputOffset():]
+			entries = append(entries, list[:size])
+			list = list[size:]
 		}
 	}
 	return entries, nil
+}
+
+// fanOutEntrySize returns the size of the JSON value that list starts with, or
+// the size of list if the value doesn't end in it. It doesn't validate the value.
+func fanOutEntrySize(list string) int {
+	if list[0] != '{' && list[0] != '[' {
+		// Not an object, so decoding it fails unless it is null.
+		if end := strings.IndexAny(list, " \t\r\n{}[]"); end >= 0 {
+			return end
+		}
+		return len(list)
+	}
+	depth, inString := 0, false
+	for i := 0; i < len(list); i++ {
+		switch c := list[i]; {
+		case inString && c == '\\':
+			i++ // the escaped character
+		case c == '"':
+			inString = !inString
+		case inString:
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(list)
 }
 
 type fanOutOptions struct {
