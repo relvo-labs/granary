@@ -1,7 +1,7 @@
 # Docker Hub image release (#39)
 
 Granary is an unofficial fork derived from MinIO, without upstream endorsement.
-As of 2026-11-22, **`docker.io/neil0628/granary:v2026.11.22` is public** for
+As of 2026-12-31, **`docker.io/neil0628/granary:v2026.12.31` is public** for
 linux/amd64 and linux/arm64, `:latest` points to it, and Helm defaults to that
 version. Neil's
 2026-11-14 decision in #39 replaces the GHCR proposal with maintainer-host
@@ -14,6 +14,111 @@ does not make chart provisioning fully working.
 
 ## Published releases
 
+### v2026.12.31
+
+Security release. **Upgrade as soon as possible:** in earlier releases a
+presigned V2 URL that names a second account can be used as that account (#248,
+PR #249).
+
+Anonymous read-back on **2026-12-31** (empty Docker config) confirmed:
+
+| Field | Value |
+| --- | --- |
+| Version image | `docker.io/neil0628/granary:v2026.12.31` |
+| Alias | `docker.io/neil0628/granary:latest` (same index at read-back) |
+| OCI index digest (both tags) | `sha256:7b1eb05ce3b02fe027291e2831a4b9619f8483be92f355a36fe3958bddc3f508` |
+| linux/amd64 manifest digest | `sha256:f1ed22ff66b57f50c9561ae3d46acecb5aff4b0fe0e6df72414c750a5c7cae9f` |
+| linux/arm64 manifest digest | `sha256:79d3ea0de5327b0124c2ce43507cbb633c4b1caba4ff040fb72e221caa0d873c` |
+| Source commit | `fbeb6f4eb516237af334fe580f6ca838d1bcea6a` (master) |
+| Binary banner | `granary version RELEASE.2026-12-31T11-15-49Z.v2026.12.31` |
+| Go toolchain | `1.27.5` |
+
+Before upgrading, read the [compatibility exceptions](compatibility.md). Check
+at least these:
+
+- Behind a reverse proxy, set `MINIO_API_TRUSTED_UPSTREAM_PROXIES` if policies
+  use `aws:SourceIp`. By default no proxy is trusted, so these conditions see
+  the proxy's address and can deny valid requests.
+- With root access turned off by `MINIO_API_ROOT_ACCESS`, set strong root
+  credentials. The server doesn't start with the public defaults.
+- SigV4 clients must sign `x-minio-*` headers that affect a write, a delete or
+  authorization. Metadata of presigned V2 uploads must be sent as headers.
+- Compare the retention of replicated versions on both sides. A retention that
+  an earlier release lost is not restored.
+
+Changes since `v2026.11.22` (security fixes unless noted):
+
+- Authentication and identity:
+  - One verified identity per request; `x-minio-*` headers must be signed
+    (#244, #248, PR #249).
+  - OpenID keys are scoped per provider and the issuer is verified
+    (CVE-2026-55802, #75, PR #135).
+  - Default root credentials are refused if root access is disabled by the
+    environment (#161, PR #184).
+  - Console session keys are derived from the root secret
+    (CVE-2026-113466, #109, PR #122).
+  - Forwarding headers count only from trusted proxies (CVE-2026-55820, #108,
+    PR #114).
+- Authorization:
+  - Policy conditions use only the values that handlers use (#90, PR #146),
+    including legal hold and `DurationSeconds` (#148, PR #180) and Object Lock
+    headers (#143, PR #179).
+  - POST policy fan-out requires `s3:PutObject` for every target
+    (CVE-2026-55801, #105, PR #120) and filters entry metadata (#127, PR #136).
+  - POST form parsing is bounded and SSE conditions match the applied
+    encryption (#126, PR #173).
+  - Listing a zip archive requires `s3:GetObject`, and the index of an SSE
+    archive is encrypted (CVE-2026-55816, CVE-2026-55817, #107, PR #121).
+  - Site replication devnull and netperf require authentication
+    (CVE-2026-55815, #106, PR #113).
+- Replication and Object Lock:
+  - Replica status, source flag, modification time, ETag and version ID are
+    accepted only from authorized replication (CVE-2026-55800, #104, PR #115;
+    #84, PR #137; #138, PR #152; #129, PR #145; #139, PR #174; #160, PR #171).
+  - Replication can't replace protected versions or drop their lock
+    (#178, #194, PR #186).
+  - Replication headers don't bypass the filter for reserved metadata
+    (#85, PR #140).
+- Uploads and data:
+  - Ambiguous or invalid storage classes are rejected (#147, PR #157).
+  - Entries of an extracted archive don't share request state (#95, PR #192),
+    and their modification time is capped at the server's time (#151, PR #156).
+  - Remote tier data is kept until the version is removed (#203, PR #218).
+- Credentials in admin responses are redacted for tiers (#221, PR #233), and for
+  batch jobs, bucket metadata exports and remote targets (#212, PR #224).
+- An S3 Select error can't stop the server (#162, PR #188).
+- SFTP: upload staging is bounded, directory removal stays inside the
+  directory, and source addresses in certificates are enforced (#211, PR #225).
+- Go 1.27.5 and updated dependencies and base image (#158, PR #159; #110,
+  PR #112).
+
+Known problems that can lose data. They exist in earlier releases too:
+
+- Decommissioning a pool can lose object versions
+  ([#204](https://github.com/relvo-labs/granary/issues/204)). Don't start one.
+- Batch expiration deletes versions protected by Object Lock
+  ([#206](https://github.com/relvo-labs/granary/issues/206)).
+- Lifecycle rules for noncurrent versions can delete a version that was
+  protected after the scan
+  ([#210](https://github.com/relvo-labs/granary/issues/210)).
+- Rules that delete all versions can also delete a new upload
+  ([#261](https://github.com/relvo-labs/granary/issues/261)) and objects nested
+  below the name ([#209](https://github.com/relvo-labs/granary/issues/209)).
+- Background cleanup can delete an object `a/<uuid>` next to an object `a`
+  ([#251](https://github.com/relvo-labs/granary/issues/251)).
+- Creating a bucket again with `x-minio-force-create` resets its settings,
+  including Object Lock
+  ([#205](https://github.com/relvo-labs/granary/issues/205)).
+
+Qualification: the 14 canonical local gates (including full tagged tests, lint
+and vulncheck) passed on the source commit, and both platform binaries were run
+with `--version` and no network. On linux/amd64, one server with one drive and
+one with four drives were upgraded from `v2026.11.22`, restarted and taken back
+to `v2026.11.22`; objects, versions, retention, bucket policies and temporary
+credentials were checked at every step. The published linux/amd64 binary is
+identical to the tested one. Not tested: several servers, rolling upgrades,
+replication between sites, and a running server on linux/arm64.
+
 ### v2026.11.22
 
 Anonymous read-back on **2026-11-22** (empty Docker config) confirmed:
@@ -21,8 +126,8 @@ Anonymous read-back on **2026-11-22** (empty Docker config) confirmed:
 | Field | Value |
 | --- | --- |
 | Version image | `docker.io/neil0628/granary:v2026.11.22` |
-| Alias | `docker.io/neil0628/granary:latest` (same index at read-back) |
-| OCI index digest (both tags) | `sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9` |
+| Alias | `latest` pointed here until `v2026.12.31` |
+| OCI index digest | `sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9` |
 | linux/amd64 manifest digest | `sha256:b3cbd66caf6c42978b42ab77a74f44693c4d31b032126c4fef9d6db5a8e85965` |
 | linux/arm64 manifest digest | `sha256:0d4b91c8769db0e759d59144e4fb0babc814b38892c1c41fc7d6983dbf2f8785` |
 | Source commit | `ca652414fa81d26bea7bb116a3681c5f00cf78b2` (master) |

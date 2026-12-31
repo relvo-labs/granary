@@ -3,8 +3,8 @@ version: '3.7'
 # Settings and configurations that are common for all containers
 x-minio-common: &minio-common
   # Granary is an unofficial fork derived from MinIO.
-  # Published v2026.11.22; pin the multi-platform index for amd64 and arm64.
-  image: docker.io/neil0628/granary:v2026.11.22@sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9
+  # Published v2026.12.31; pin the multi-platform index for amd64 and arm64.
+  image: docker.io/neil0628/granary:v2026.12.31@sha256:7b1eb05ce3b02fe027291e2831a4b9619f8483be92f355a36fe3958bddc3f508
   command: server --console-address ":9001" http://minio{1...4}/data{1...2}
   expose:
     - "9000"

@@ -12,13 +12,13 @@ With Compose, you use a Compose file to configure MinIO services. Then, using a 
 ## 2. Run Distributed MinIO on Docker Compose
 
 Granary is an unofficial fork derived from MinIO, without MinIO endorsement.
-The checked-in Compose file uses the public `v2026.11.22` image pinned by
+The checked-in Compose file uses the public `v2026.12.31` image pinned by
 index digest; see the [release record](../../maintenance/release.md#published-releases).
 From this fork's repository root, pull the image and use the checked-in
 Compose file and nginx configuration:
 
 ```sh
-docker pull docker.io/neil0628/granary:v2026.11.22@sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9
+docker pull docker.io/neil0628/granary:v2026.12.31@sha256:7b1eb05ce3b02fe027291e2831a4b9619f8483be92f355a36fe3958bddc3f508
 cd docs/orchestration/docker-compose
 ```
 
@@ -54,7 +54,7 @@ Distributed instances are now accessible on the host using the Minio CLI on port
 
 ### Notes
 
-* The Compose file pins `docker.io/neil0628/granary:v2026.11.22` by index
+* The Compose file pins `docker.io/neil0628/granary:v2026.12.31` by index
   digest for linux/amd64 and linux/arm64. Every Swarm node must be able to pull
   that public image.
 

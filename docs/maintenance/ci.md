@@ -190,7 +190,7 @@ before installing certificates:
 | `golang:1.27.5-bookworm` | `sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` |
 | `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 
-`ci-helm-lint` uses `helm/granary`; its server image tag is `v2026.11.22`
+`ci-helm-lint` uses `helm/granary`; its server image tag is `v2026.12.31`
 from the public Docker Hub `docker.io/neil0628/granary` repository. See the
 [published release record](release.md#published-releases) for digests and source
 identity. The [release runbook](release.md) describes host-local publishing
