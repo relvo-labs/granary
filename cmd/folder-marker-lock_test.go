@@ -377,11 +377,8 @@ func TestAPIFolderMarkerDefaultRetention(t *testing.T) {
 					t.Fatalf("first: HTTP %d: %s", rec.Code, rec.Body)
 				}
 				before := folderMarkerGet(t, obj, bucket, object)
-				if operation != "post" && before.Metadata[lockModeKey] != "COMPLIANCE" { // POST ignores the default retention
+				if before.Metadata[lockModeKey] != "COMPLIANCE" {
 					t.Fatalf("default retention not applied: %v", before.Metadata)
-				}
-				if operation == "post" {
-					return
 				}
 				for _, again := range []string{"put", "put-chunked", "copy", "post", "extract"} {
 					if rec := folderMarkerWriteRequest(t, router, again, bucket, object, "", nil, cred); !folderMarkerSuccess(rec) {

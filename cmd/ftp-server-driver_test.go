@@ -20,6 +20,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/textproto"
 	"strings"
@@ -165,6 +166,20 @@ func newDirectoryDriver(t *testing.T, suite *TestSuiteIAM, protocol, accessKey, 
 		}
 		return filecmd("Rmdir"), filecmd("Mkdir")
 	}
+	send := ftpTestSession(t, suite, accessKey, secretKey)
+	command := func(code int, name string) func(string) error {
+		return func(path string) error {
+			_, err := send(code, name+" "+path)
+			return err
+		}
+	}
+	return command(250, "RMD"), command(257, "MKD")
+}
+
+// ftpTestSession logs in to an FTP server. The returned function sends a command
+// and expects the given code.
+func ftpTestSession(t *testing.T, suite *TestSuiteIAM, accessKey, secretKey string) func(code int, command string) (string, error) {
+	t.Helper()
 	driver := &ftpDriver{endpoint: suite.endpoint}
 	server, err := ftp.NewServer(&ftp.Options{
 		Driver: driver, Auth: driver, Perm: ftp.NewSimplePerm("nobody", "nobody"), Logger: &ftp.DiscardLogger{},
@@ -194,21 +209,49 @@ func newDirectoryDriver(t *testing.T, suite *TestSuiteIAM, protocol, accessKey, 
 	if _, _, err := control.ReadResponse(220); err != nil {
 		t.Fatal(err)
 	}
-	send := func(code int, format string, arg string) error {
-		if err := control.PrintfLine(format, arg); err != nil {
-			return err
+	send := func(code int, command string) (string, error) {
+		if err := control.PrintfLine("%s", command); err != nil {
+			return "", err
 		}
-		_, _, err := control.ReadResponse(code)
-		return err
+		_, message, err := control.ReadResponse(code)
+		return message, err
 	}
-	if err := send(331, "USER %s", accessKey); err != nil {
+	if _, err := send(331, "USER "+accessKey); err != nil {
 		t.Fatalf("FTP USER: %v", err)
 	}
-	if err := send(230, "PASS %s", secretKey); err != nil {
+	if _, err := send(230, "PASS "+secretKey); err != nil {
 		t.Fatalf("FTP PASS: %v", err)
 	}
-	return func(path string) error { return send(250, "RMD %s", path) },
-		func(path string) error { return send(257, "MKD %s", path) }
+	return send
+}
+
+// ftpTestUpload stores content as path.
+func ftpTestUpload(t *testing.T, suite *TestSuiteIAM, path, content string) {
+	t.Helper()
+	send := ftpTestSession(t, suite, suite.accessKey, suite.secretKey)
+	message, err := send(229, "EPSV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Split(message, "|") // ... (|||port|)
+	if len(fields) != 5 {
+		t.Fatalf("unexpected response %q", message)
+	}
+	data, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", fields[3]), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if _, err := send(150, "STOR "+path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(data, content); err != nil {
+		t.Fatal(err)
+	}
+	data.Close()
+	if _, err := send(226, "NOOP"); err != nil { // the response to STOR comes first
+		t.Fatal(err)
+	}
 }
 
 // Creating a directory again succeeds, but leaves its marker as it is while
