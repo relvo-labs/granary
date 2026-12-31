@@ -1,0 +1,764 @@
+// Copyright (c) 2026 Granary contributors.
+//
+// This file is part of Granary, an unofficial fork derived from MinIO.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/minio/madmin-go/v3"
+	xnet "github.com/minio/pkg/v3/net"
+	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
+	"github.com/relvo-labs/granary/internal/bucket/versioning"
+	"github.com/relvo-labs/granary/internal/event"
+	xhttp "github.com/relvo-labs/granary/internal/http"
+	"github.com/relvo-labs/granary/internal/logger"
+	loggerhttp "github.com/relvo-labs/granary/internal/logger/target/http"
+	"github.com/relvo-labs/granary/internal/pubsub"
+)
+
+const (
+	expireAllRule    = `<Expiration><Days>1</Days><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>`
+	expireMarkerRule = `<DelMarkerExpiration><Days>1</Days></DelMarkerExpiration>`
+	expireAllTag     = `<Tag><Key>expire</Key><Value>yes</Value></Tag>`
+
+	expireAllAge = 72 * time.Hour // of versions that are due
+)
+
+func expireAllConfig(filter, actions string) string {
+	return `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter>` + filter + `</Filter>` + actions + `</Rule></LifecycleConfiguration>`
+}
+
+// expireAllFixture queues expirations like the scanner, but runs them only on
+// demand, so that tests can change the object or the rules in between.
+type expireAllFixture struct {
+	*delAllFixture
+	state  versioning.State
+	queue  chan expiryOp
+	events chan event.Event
+	traces chan madmin.TraceInfo
+}
+
+func newExpireAllFixture(t *testing.T, state versioning.State, lifecycleXML string, drives ...int) *expireAllFixture {
+	t.Helper()
+	f := &expireAllFixture{
+		delAllFixture: newDelAllFixture(t, drives...),
+		state:         state,
+		events:        make(chan event.Event, 100),
+		traces:        make(chan madmin.TraceInfo, 100),
+	}
+	if err := newTestConfig(globalMinioDefaultRegion, f.obj); err != nil {
+		t.Fatal(err)
+	}
+	f.configure(t, state, lifecycleXML)
+
+	prev := globalExpiryState
+	t.Cleanup(func() { globalExpiryState = prev })
+
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	for _, name := range []event.Name{event.ObjectRemovedAll, event.ILMDelMarkerExpirationDelete} {
+		if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(name), f.events, done, func(ev event.Event) bool {
+			return ev.S3.Bucket.Name == delAllBucket
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := globalTrace.Subscribe(madmin.TraceILM, f.traces, done, func(ti madmin.TraceInfo) bool {
+		return strings.HasPrefix(ti.Path, delAllBucket)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *expireAllFixture) opts(age time.Duration) ObjectOptions {
+	return ObjectOptions{
+		Versioned:        f.state == versioning.Enabled,
+		VersionSuspended: f.state == versioning.Suspended,
+		MTime:            UTCNow().Add(-age),
+		UserDefined:      map[string]string{xhttp.AmzObjectTagging: "expire=yes"},
+	}
+}
+
+// put uploads a version of name, to any pool if pool is negative.
+func (f *expireAllFixture) put(t *testing.T, pool int, name string, age time.Duration) ObjectInfo {
+	t.Helper()
+	size := delAllLarge
+	if HasSuffix(name, SlashSeparator) {
+		size = 0
+	}
+	if pool < 0 {
+		return delAllPut(t, f.obj, name, size, f.opts(age))
+	}
+	return delAllPut(t, f.z.serverPools[pool], encodeDirObject(name), size, f.opts(age))
+}
+
+// mark adds a delete marker to name, in any pool if pool is negative.
+func (f *expireAllFixture) mark(t *testing.T, pool int, name string, age time.Duration) ObjectInfo {
+	t.Helper()
+	opts := f.opts(age)
+	opts.UserDefined = nil
+	var (
+		oi  ObjectInfo
+		err error
+	)
+	if pool < 0 {
+		oi, err = f.obj.DeleteObject(t.Context(), delAllBucket, name, opts)
+	} else {
+		// Like a replicated one, it doesn't need an object in that pool.
+		if opts.Versioned {
+			opts.VersionID, opts.DeleteMarker = mustGetUUID(), true
+		}
+		oi, err = f.z.serverPools[pool].DeleteObject(t.Context(), delAllBucket, encodeDirObject(name), opts)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !oi.DeleteMarker {
+		t.Fatalf("expected a delete marker, got %+v", oi)
+	}
+	return oi
+}
+
+// scan evaluates the object on a drive of pool in the way the scanner does,
+// which must queue the given action.
+func (f *expireAllFixture) scan(t *testing.T, pool int, name string, want lifecycle.Action) {
+	t.Helper()
+	f.queue = make(chan expiryOp, 10)
+	globalExpiryState = &expiryState{ctx: t.Context(), objAPI: f.obj}
+	globalExpiryState.workers.Store(&[]chan expiryOp{f.queue})
+
+	object := encodeDirObject(name)
+	raw, err := f.z.serverPools[pool].getHashedSet(object).getDisks()[0].ReadXL(t.Context(), delAllBucket, object, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fivs, err := getFileInfoVersions(raw.Buf, delAllBucket, object, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ois := make([]ObjectInfo, len(fivs.Versions))
+	for i, fi := range fivs.Versions {
+		ois[i] = fi.ToObjectInfo(delAllBucket, object, f.state == versioning.Enabled)
+	}
+	lc, err := globalLifecycleSys.Get(delAllBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := scannerItem{bucket: delAllBucket, objectName: object, lifeCycle: lc}
+	item.applyActions(t.Context(), f.obj, ois, objectlock.Retention{}, &sizeSummary{}, nil)
+	if len(f.queue) != 1 {
+		t.Fatalf("expected one queued task, got %d", len(f.queue))
+	}
+	task := (<-f.queue).(expiryTask)
+	if task.event.Action != want {
+		t.Fatalf("expected action %v, got %v", want, task.event.Action)
+	}
+	f.queue <- task
+}
+
+// run executes what scan has queued.
+func (f *expireAllFixture) run() {
+	close(f.queue)
+	globalExpiryState.Worker(f.queue)
+}
+
+// requireNotified verifies the events since the last call, and that as many
+// deletions were recorded. It returns the errors of failed ones.
+func (f *expireAllFixture) requireNotified(t *testing.T, want ...event.Name) (failed []string) {
+	t.Helper()
+	var got []event.Name
+	for range len(f.events) {
+		got = append(got, (<-f.events).EventName)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("expected events %v, got %v", want, got)
+	}
+	// auditLogLifecycle writes the audit log and a trace that has the tags.
+	var audits int
+	for range len(f.traces) {
+		ti := <-f.traces
+		if ti.Custom["ilm-action"] != "" {
+			audits++
+		}
+		if ti.Error != "" {
+			failed = append(failed, ti.Error)
+		}
+	}
+	if audits != len(want) {
+		t.Errorf("expected %d audit log entries, got %d", len(want), audits)
+	}
+	return failed
+}
+
+// requireContent verifies that the versions can be read.
+func (f *expireAllFixture) requireContent(t *testing.T, name string, versions ...ObjectInfo) {
+	t.Helper()
+	for _, want := range versions {
+		if want.DeleteMarker {
+			continue
+		}
+		opts := f.opts(0)
+		opts.VersionID = want.VersionID
+		gr, err := f.obj.GetObjectNInfo(t.Context(), delAllBucket, name, nil, http.Header{}, opts)
+		if err != nil {
+			t.Errorf("get %s (%s): %v", name, want.VersionID, err)
+			continue
+		}
+		b, err := io.ReadAll(gr)
+		gr.Close()
+		if err != nil || !bytes.Equal(b, delAllData(name, int(want.Size))) {
+			t.Errorf("read %s (%s): %d bytes, err %v", name, want.VersionID, len(b), err)
+		}
+	}
+}
+
+// requireKept runs what is queued. It must not change anything.
+func (f *expireAllFixture) requireKept(t *testing.T, name string, versions ...ObjectInfo) (failed []string) {
+	t.Helper()
+	before := f.tree(t)
+	f.run()
+	requireSameTree(t, before, f.tree(t))
+	f.requireContent(t, name, versions...)
+	return f.requireNotified(t)
+}
+
+// setPoolDisks replaces the drives in the first set of a pool.
+func (f *expireAllFixture) setPoolDisks(t *testing.T, pool int, replace func(i int, disk StorageAPI) StorageAPI) (restore func()) {
+	t.Helper()
+	sets := f.z.serverPools[pool]
+	sets.erasureDisksMu.Lock()
+	defer sets.erasureDisksMu.Unlock()
+	disks := slices.Clone(sets.erasureDisks[0])
+	for i, disk := range disks {
+		sets.erasureDisks[0][i] = replace(i, disk)
+	}
+	return func() {
+		sets.erasureDisksMu.Lock()
+		defer sets.erasureDisksMu.Unlock()
+		copy(sets.erasureDisks[0], disks)
+	}
+}
+
+// TestExpireAllVersionsRechecksRules changes the object or the rules after the
+// expiration was queued. Every version has to be kept.
+func TestExpireAllVersionsRechecksRules(t *testing.T) {
+	const name = "dir/object"
+	both := expireAllConfig("", expireAllRule+expireMarkerRule)
+	tagged := expireAllConfig(expireAllTag, expireAllRule)
+	setLifecycle := func(config string) func(*testing.T, *expireAllFixture, ObjectInfo) []ObjectInfo {
+		return func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			f.configure(t, f.state, config)
+			return nil
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		config string
+		marker bool // a delete marker is the latest version when scanned
+		change func(t *testing.T, f *expireAllFixture, latest ObjectInfo) (added []ObjectInfo)
+	}{
+		{"upload", both, false, func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			return []ObjectInfo{f.put(t, -1, name, 0)}
+		}},
+		{"upload on delete marker", both, true, func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			return []ObjectInfo{f.put(t, -1, name, 0)}
+		}},
+		{"delete marker added", both, false, func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			f.mark(t, -1, name, 0)
+			return nil
+		}},
+		{"delete marker added without a rule for it", expireAllConfig("", expireAllRule), false, func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			f.mark(t, -1, name, 48*time.Hour)
+			return nil
+		}},
+		{"delete marker removed", expireAllConfig("", expireMarkerRule), true, func(t *testing.T, f *expireAllFixture, latest ObjectInfo) []ObjectInfo {
+			opts := f.opts(0)
+			opts.VersionID = latest.VersionID
+			if _, err := f.obj.DeleteObject(t.Context(), delAllBucket, name, opts); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}},
+		{"tags removed", tagged, false, func(t *testing.T, f *expireAllFixture, latest ObjectInfo) []ObjectInfo {
+			opts := f.opts(0)
+			opts.VersionID = latest.VersionID
+			if _, err := f.obj.DeleteObjectTags(t.Context(), delAllBucket, name, opts); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}},
+		{"tag changed", tagged, false, func(t *testing.T, f *expireAllFixture, latest ObjectInfo) []ObjectInfo {
+			if _, err := f.obj.PutObjectTags(t.Context(), delAllBucket, name, "expire=no", ObjectOptions{VersionID: latest.VersionID, Versioned: true}); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}},
+		{"more days", both, false, setLifecycle(expireAllConfig("", strings.ReplaceAll(expireAllRule, "<Days>1<", "<Days>30<")))},
+		{"other prefix", both, false, setLifecycle(expireAllConfig("<Prefix>other/</Prefix>", expireAllRule))},
+		{"rule disabled", both, false, setLifecycle(strings.ReplaceAll(both, "Enabled", "Disabled"))},
+		{"rule for the current version only", both, false, setLifecycle(expireAllConfig("", `<Expiration><Days>1</Days></Expiration>`))},
+		{"rule for delete markers only", both, false, setLifecycle(expireAllConfig("", expireMarkerRule))},
+		{"rule for delete markers removed", both, true, setLifecycle(expireAllConfig("", expireAllRule))},
+		{"lifecycle removed", both, false, setLifecycle("")},
+		{"lifecycle removed for delete marker", both, true, setLifecycle("")},
+		{"object lock enabled", both, false, func(t *testing.T, f *expireAllFixture, _ ObjectInfo) []ObjectInfo {
+			meta, err := globalBucketMetadataSys.Get(delAllBucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta.objectLockConfig = objectlock.NewObjectLockConfig()
+			globalBucketMetadataSys.Set(delAllBucket, meta)
+			return nil
+		}},
+	} {
+		for _, drives := range [][]int{{4}, {4, 4}} {
+			t.Run(fmt.Sprintf("%s in %d pools", tc.name, len(drives)), func(t *testing.T) {
+				f := newExpireAllFixture(t, versioning.Enabled, tc.config, drives...)
+				versions := []ObjectInfo{
+					f.put(t, 0, name, expireAllAge+2*time.Hour),
+					f.put(t, 0, name, expireAllAge+time.Hour),
+				}
+				latest, action := versions[1], lifecycle.DeleteAllVersionsAction
+				if tc.marker {
+					latest, action = f.mark(t, 0, name, expireAllAge), lifecycle.DelMarkerDeleteAllVersionsAction
+				}
+				f.scan(t, 0, name, action)
+				versions = append(versions, tc.change(t, f, latest)...)
+				if failed := f.requireKept(t, name, versions...); len(failed) != 0 {
+					t.Errorf("unexpected errors %v", failed)
+				}
+			})
+		}
+	}
+}
+
+// TestExpireAllVersionsUnversionedOverwrite overwrites objects that have no
+// other versions after the expiration was queued.
+func TestExpireAllVersionsUnversionedOverwrite(t *testing.T) {
+	for _, state := range []versioning.State{"", versioning.Suspended} {
+		for _, name := range []string{"object", "folder/"} {
+			t.Run(fmt.Sprintf("%q versioning %s", state, name), func(t *testing.T) {
+				f := newExpireAllFixture(t, state, expireAllConfig("", expireAllRule), 4)
+				f.put(t, -1, name, expireAllAge)
+				f.scan(t, 0, name, lifecycle.DeleteAllVersionsAction)
+				f.requireKept(t, name, f.put(t, -1, name, 0))
+			})
+		}
+	}
+}
+
+// TestExpireAllVersionsChecksEveryPool verifies that the latest version of all
+// pools decides, also if the pool that was scanned doesn't have it.
+func TestExpireAllVersionsChecksEveryPool(t *testing.T) {
+	config := expireAllConfig("", expireAllRule+expireMarkerRule)
+	for _, old := range []int{0, 1} {
+		for _, queued := range []bool{true, false} { // before the other pool has it
+			t.Run(fmt.Sprintf("old version in pool %d, queued first %v", old, queued), func(t *testing.T) {
+				f := newExpireAllFixture(t, versioning.Enabled, config, 4, 4)
+				versions := []ObjectInfo{f.put(t, old, delAllObject, expireAllAge)}
+				if queued {
+					f.scan(t, old, delAllObject, lifecycle.DeleteAllVersionsAction)
+				}
+				versions = append(versions, f.put(t, 1-old, delAllObject, 0))
+				if !queued {
+					f.scan(t, old, delAllObject, lifecycle.DeleteAllVersionsAction)
+				}
+				f.requireKept(t, delAllObject, versions...)
+			})
+		}
+		t.Run(fmt.Sprintf("old delete marker in pool %d", old), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, config, 4, 4)
+			versions := []ObjectInfo{f.put(t, old, delAllObject, expireAllAge+time.Hour)}
+			f.mark(t, old, delAllObject, expireAllAge)
+			f.scan(t, old, delAllObject, lifecycle.DelMarkerDeleteAllVersionsAction)
+			f.requireKept(t, delAllObject, append(versions, f.put(t, 1-old, delAllObject, 0))...)
+		})
+		t.Run(fmt.Sprintf("new delete marker in pool %d", 1-old), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, config, 4, 4)
+			version := f.put(t, old, delAllObject, expireAllAge)
+			f.scan(t, old, delAllObject, lifecycle.DeleteAllVersionsAction)
+			f.mark(t, 1-old, delAllObject, 0)
+			f.requireKept(t, delAllObject, version)
+		})
+	}
+}
+
+// expireAllFailingDisk fails to read objects.
+type expireAllFailingDisk struct {
+	StorageAPI
+	err error
+}
+
+func (d expireAllFailingDisk) ReadXL(context.Context, string, string, bool) (RawFileInfo, error) {
+	return RawFileInfo{}, d.err
+}
+
+func (d expireAllFailingDisk) ReadVersion(context.Context, string, string, string, string, ReadOptions) (FileInfo, error) {
+	return FileInfo{}, d.err
+}
+
+// TestExpireAllVersionsUnreadablePool verifies that nothing is deleted from any
+// pool if the state of one of them isn't known. The next scan completes it.
+func TestExpireAllVersionsUnreadablePool(t *testing.T) {
+	failures := map[string]func(StorageAPI) StorageAPI{
+		"offline": func(StorageAPI) StorageAPI { return nil },
+		"fail":    func(d StorageAPI) StorageAPI { return expireAllFailingDisk{d, errFaultyDisk} },
+		"time out": func(d StorageAPI) StorageAPI {
+			return expireAllFailingDisk{d, context.DeadlineExceeded}
+		},
+	}
+	for kind, fail := range failures {
+		for _, broken := range []int{0, 1} {
+			for _, age := range []time.Duration{0, expireAllAge, expireAllAge + 2*time.Hour} {
+				t.Run(fmt.Sprintf("3 drives of pool %d %s, other version %v old", broken, kind, age), func(t *testing.T) {
+					f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), 4, 4)
+					version := f.put(t, 1-broken, delAllObject, expireAllAge+time.Hour)
+					f.scan(t, 1-broken, delAllObject, lifecycle.DeleteAllVersionsAction)
+					other := f.put(t, broken, delAllObject, age)
+
+					restore := f.setPoolDisks(t, broken, func(i int, disk StorageAPI) StorageAPI {
+						if i > 0 {
+							return fail(disk)
+						}
+						return disk
+					})
+					before := f.tree(t)
+					f.run()
+					restore()
+					requireSameTree(t, before, f.tree(t))
+					f.requireContent(t, delAllObject, version, other)
+					if failed := f.requireNotified(t); len(failed) != 1 {
+						t.Errorf("expected one error, got %v", failed)
+					}
+
+					if age != 0 {
+						f.scan(t, 1-broken, delAllObject, lifecycle.DeleteAllVersionsAction)
+						f.run()
+						f.requireGone(t, delAllObject)
+						f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestExpireAllVersionsHalfOfDrives leaves only drives online of which one has
+// missed the upload. They still have a read quorum for the old version.
+func TestExpireAllVersionsHalfOfDrives(t *testing.T) {
+	for _, tc := range []struct{ drives, stale, offline int }{{4, 1, 2}, {6, 2, 2}} {
+		t.Run(fmt.Sprintf("%d drives", tc.drives), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), tc.drives)
+			old := f.put(t, 0, delAllObject, expireAllAge)
+			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+			restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i < tc.stale {
+					return nil
+				}
+				return disk
+			})
+			latest := f.put(t, 0, delAllObject, 0)
+			restore()
+
+			restore = f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i >= tc.drives-tc.offline {
+					return nil
+				}
+				return disk
+			})
+			before := f.tree(t)
+			f.run()
+			restore()
+			requireSameTree(t, before, f.tree(t))
+			f.requireContent(t, delAllObject, old, latest)
+			if failed := f.requireNotified(t); len(failed) != 1 {
+				t.Errorf("expected one error, got %v", failed)
+			}
+		})
+	}
+}
+
+// TestExpireAllVersionsNewerCopyOnOneDrive verifies that a pool isn't taken for
+// one without the object, or with an old one, if a drive knows better.
+func TestExpireAllVersionsNewerCopyOnOneDrive(t *testing.T) {
+	for _, withOld := range []bool{false, true} {
+		t.Run(fmt.Sprintf("others have the old version %v", withOld), func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), 4, 4)
+			f.put(t, 0, delAllObject, expireAllAge)
+			if withOld {
+				f.put(t, 1, delAllObject, expireAllAge+time.Hour)
+			}
+			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+
+			saved := make(map[int][]byte)
+			path := func(i int) string {
+				return filepath.Join(f.dirs[4+i], delAllBucket, delAllObject, xlStorageFormatFile)
+			}
+			for i := 1; i < 4; i++ {
+				if b, err := os.ReadFile(path(i)); err == nil {
+					saved[i] = b
+				}
+			}
+			f.put(t, 1, delAllObject, 0)
+			for i := 1; i < 4; i++ {
+				var err error
+				if b, ok := saved[i]; ok {
+					err = os.WriteFile(path(i), b, 0o644)
+				} else {
+					err = os.Remove(path(i))
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Both states of the pool have to be kept.
+			f.requireKept(t, delAllObject)
+		})
+	}
+}
+
+// TestExpireAllVersionsDeleteFails verifies that a failed deletion isn't
+// reported as done, leaves the latest version in place, and can be repeated.
+func TestExpireAllVersionsDeleteFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		drives  []int
+		failing int // pool
+		latest  int // pool
+	}{
+		{"one pool", []int{4}, 0, 0},
+		{"pool with the latest version", []int{4, 4}, 0, 0},
+		{"pool with the old version", []int{4, 4}, 1, 0},
+		{"second pool with the latest version", []int{4, 4}, 1, 1},
+		{"first pool with the old version", []int{4, 4}, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), tc.drives...)
+			if len(tc.drives) > 1 {
+				f.put(t, 1-tc.latest, delAllObject, expireAllAge+time.Hour)
+			}
+			latest := f.put(t, tc.latest, delAllObject, expireAllAge)
+			f.scan(t, tc.latest, delAllObject, lifecycle.DeleteAllVersionsAction)
+			restore := f.hookDisks(tc.failing, func(int, string, string, func() error) error { return errFaultyDisk })
+			f.run()
+			restore()
+			if failed := f.requireNotified(t); len(failed) != 1 {
+				t.Errorf("expected one error, got %v", failed)
+			}
+			oi, err := f.obj.GetObjectInfo(t.Context(), delAllBucket, delAllObject, ObjectOptions{Versioned: true})
+			if err != nil || oi.VersionID != latest.VersionID {
+				t.Errorf("expected version %s, got %s, err %v", latest.VersionID, oi.VersionID, err)
+			}
+			f.requireContent(t, delAllObject, latest)
+
+			f.scan(t, tc.latest, delAllObject, lifecycle.DeleteAllVersionsAction)
+			f.run()
+			f.requireGone(t, delAllObject)
+			f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+		})
+	}
+}
+
+// TestExpireAllVersionsUnchanged verifies that objects which are still due are
+// deleted from every pool, and nothing else.
+func TestExpireAllVersionsUnchanged(t *testing.T) {
+	const (
+		versioned   = versioning.Enabled
+		suspended   = versioning.Suspended
+		unversioned = versioning.State("")
+
+		all    = lifecycle.DeleteAllVersionsAction
+		marker = lifecycle.DelMarkerDeleteAllVersionsAction
+	)
+	both := expireAllConfig("", expireAllRule+expireMarkerRule)
+	for _, tc := range []struct {
+		name   string
+		state  versioning.State
+		config string
+		object string
+		pools  int
+		put    func(t *testing.T, f *expireAllFixture, name string)
+		scan   int // pool
+		action lifecycle.Action
+	}{
+		{"versions", versioned, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			for i := range 3 {
+				f.put(t, 0, name, expireAllAge+time.Duration(3-i)*time.Hour)
+			}
+		}, 0, all},
+		{"tagged", versioned, expireAllConfig(expireAllTag, expireAllRule), "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		{"delete marker", versioned, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.mark(t, 0, name, expireAllAge)
+		}, 0, marker},
+		{"unversioned", unversioned, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		{"suspended", suspended, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.state = versioned
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.state = suspended
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		{"suspended with delete marker", suspended, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.state = versioned
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.state = suspended
+			f.mark(t, 0, name, expireAllAge)
+		}, 0, marker},
+		{"directory object", versioned, both, "a/", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		{"unversioned directory object", unversioned, both, "a/", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		{"versions in both pools", versioned, both, "a", 2, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.put(t, 1, name, expireAllAge)
+		}, 1, all},
+		{"versions in both pools, scanned the old one", versioned, both, "a", 2, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.put(t, 1, name, expireAllAge)
+		}, 0, all},
+		{"only in the second pool", versioned, both, "a", 2, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 1, name, expireAllAge)
+		}, 1, all},
+		{"delete marker and versions in both pools", versioned, both, "a", 2, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+2*time.Hour)
+			f.put(t, 1, name, expireAllAge+time.Hour)
+			f.mark(t, 1, name, expireAllAge)
+		}, 1, marker},
+		// In its pool the delete marker is the only version, for which the
+		// rules have another action. It isn't in all pools together.
+		{"delete marker alone in the second pool", versioned, both, "a", 2, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge+time.Hour)
+			f.mark(t, 1, name, expireAllAge)
+		}, 0, all},
+		{"one drive offline", versioned, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+				if i == 3 {
+					return nil
+				}
+				return disk
+			})
+			f.put(t, 0, name, expireAllAge)
+		}, 0, all},
+		// What remains if a deletion has reached only some of the drives.
+		{"remains of a deletion", versioned, both, "a", 1, func(t *testing.T, f *expireAllFixture, name string) {
+			f.put(t, 0, name, expireAllAge)
+			for _, disk := range f.set().getDisks()[1:] {
+				if err := deleteAllVersionsOnDisk(t.Context(), disk, delAllBucket, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, 0, all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExpireAllFixture(t, tc.state, tc.config, []int{4, 4}[:tc.pools]...)
+			nested := []ObjectInfo{
+				f.put(t, -1, "a/b", expireAllAge),
+				f.put(t, -1, delAllUUIDChild, expireAllAge),
+				f.put(t, -1, "ab", expireAllAge),
+			}
+			before := f.tree(t)
+			tc.put(t, f, tc.object)
+			f.scan(t, tc.scan, tc.object, tc.action)
+			f.run()
+			for _, pool := range f.z.serverPools {
+				if _, err := pool.GetObjectInfo(t.Context(), delAllBucket, encodeDirObject(tc.object), ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Errorf("expected object not found, got %v", err)
+				}
+			}
+			requireSameTree(t, before, f.tree(t))
+			for i, name := range []string{"a/b", delAllUUIDChild, "ab"} {
+				f.requireContent(t, name, nested[i])
+			}
+			want := event.ObjectRemovedDeleteAllVersions
+			if tc.action == marker {
+				want = event.ILMDelMarkerExpirationDelete
+			}
+			if failed := f.requireNotified(t, want); len(failed) != 0 {
+				t.Errorf("unexpected errors %v", failed)
+			}
+		})
+	}
+}
+
+// TestExpireAllVersionsAuditLog verifies the entries that an audit log target
+// receives. An object that is kept, or can't be deleted, has none.
+func TestExpireAllVersionsAuditLog(t *testing.T) {
+	f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), 4)
+	type entry struct {
+		Event string `json:"event"`
+		API   struct {
+			Objects []struct {
+				ObjectName string `json:"objectName"`
+			} `json:"objects"`
+		} `json:"api"`
+	}
+	received := make(chan entry, 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e entry
+		if err := json.NewDecoder(r.Body).Decode(&e); err == nil && e.Event == ILMExpiry {
+			received <- e
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	endpoint, err := xnet.ParseHTTPURL(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := logger.UpdateAuditWebhooks(t.Context(), map[string]loggerhttp.Config{"expire-all": {
+		Enabled: true, Name: "expire-all", Endpoint: endpoint, BatchSize: 1, QueueSize: 100, Transport: http.DefaultTransport, HTTPTimeout: 10 * time.Second,
+		LogOnceIf: func(_ context.Context, err error, _ string, _ ...any) { t.Log(err) },
+	}}); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	defer logger.UpdateAuditWebhooks(t.Context(), nil)
+
+	f.put(t, 0, "kept", expireAllAge)
+	f.scan(t, 0, "kept", lifecycle.DeleteAllVersionsAction)
+	f.put(t, 0, "kept", 0)
+	f.run()
+
+	f.put(t, 0, "failed", expireAllAge)
+	f.scan(t, 0, "failed", lifecycle.DeleteAllVersionsAction)
+	restore := f.hookDisks(0, func(int, string, string, func() error) error { return errFaultyDisk })
+	f.run()
+	restore()
+
+	// The entries are sent in order, so this one is the first.
+	f.put(t, 0, "deleted", expireAllAge)
+	f.scan(t, 0, "deleted", lifecycle.DeleteAllVersionsAction)
+	f.run()
+	select {
+	case e := <-received:
+		if len(e.API.Objects) != 1 || e.API.Objects[0].ObjectName != "deleted" {
+			t.Errorf("unexpected audit log entry %+v", e)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("no audit log entry received")
+	}
+	f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+}
