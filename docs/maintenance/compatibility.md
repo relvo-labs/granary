@@ -736,10 +736,12 @@ To allow fan-out, add a condition to the policy before signing it:
 `PutObjectFanOut` of minio-go signs its own policy without this condition, and
 its `PostPolicy` type has no method to add it. For such clients, set
 `MINIO_API_POST_FANOUT_WITHOUT_POLICY=on` on every server and restart. Any other
-value means off. **With this setting, everyone who has a signed form can again
-write all keys that its signer may write with fan-out**, even if the policy has a
-condition for the list. If you use it, deny `s3:PutObjectFanOut` to accounts that
-sign forms for others. minio-go also sends no `Content-Length`. As in earlier
+value means off. **With this setting, everyone who has a signed form without
+the condition can again write all keys that its signer may write with fan-out.**
+If you use it, deny `s3:PutObjectFanOut` to accounts that sign forms for others.
+A condition that the policy does have still applies.
+
+minio-go also sends no `Content-Length` with `PutObjectFanOut`. As in earlier
 releases, the server rejects this with HTTP 400 (`EmptyRequestBody`), so the
 function only works through a proxy that buffers requests.
 
@@ -751,8 +753,10 @@ Two more changes apply with and without the setting
   that JSON encoders commonly use. A larger entry is rejected with HTTP 400
   (`MalformedPOSTRequest`). The limits of 1000 entries and 20 MiB for the form
   fields are unchanged.
-- Expired forms are rejected before the list is read, so an expired form with an
-  invalid list now fails with `AccessDenied`.
+- Expired forms are rejected before the list is decoded, and each entry is only
+  decoded after the ones before it are authorized. A form with several problems
+  can therefore fail with HTTP 403 (`AccessDenied`) instead of 400. As before,
+  nothing is written if any entry is invalid or not allowed.
 
 ## Encryption conditions of POST uploads include the bucket default
 
