@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/minio/pkg/v3/sync/errgroup"
+	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
 )
 
@@ -29,6 +30,142 @@ type objectDriveState struct {
 type objectDataDir struct {
 	path  string
 	parts []string // full paths
+}
+
+// expireAllVersions deletes all versions of object from every pool if a lifecycle
+// rule still demands that. The object must be locked by the caller.
+//
+// The rules were evaluated when the expiration was queued. The object or the
+// rules may have changed since, so they are evaluated again, for the latest
+// version in all pools. A single pool may only have older ones. If there is an
+// error reading any pool nothing is deleted.
+func (z *erasureServerPools) expireAllVersions(ctx context.Context, bucket, object string, opts ObjectOptions) error {
+	notFound := ObjectNotFound{Bucket: bucket, Object: decodeDirObject(object)}
+
+	lc, err := globalLifecycleSys.Get(bucket)
+	if err != nil {
+		if errors.Is(err, BucketLifecycleNotFound{Bucket: bucket}) {
+			return notFound
+		}
+		return err
+	}
+	lr, err := globalBucketObjectLockSys.Get(bucket)
+	if err != nil {
+		return err
+	}
+
+	type poolVersion struct {
+		pool *erasureSets
+		oi   ObjectInfo
+	}
+	var (
+		found       []poolVersion
+		latest      ObjectInfo
+		numVersions int
+	)
+	for _, pool := range z.serverPools {
+		fi, err := pool.getHashedSet(object).readLatestVersion(ctx, bucket, object)
+		if errors.Is(err, errFileNotFound) {
+			continue
+		}
+		if err != nil {
+			return toObjectErr(err, bucket, object)
+		}
+		oi := fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+		// If pools have the same version the first one is used, as for reads.
+		if len(found) == 0 || oi.ModTime.After(latest.ModTime) {
+			latest = oi
+		}
+		numVersions += oi.NumVersions
+		found = append(found, poolVersion{pool, oi})
+	}
+	if len(found) == 0 {
+		return notFound
+	}
+	// Rules treat a delete marker differently if it is the only version.
+	latest.NumVersions = numVersions
+
+	// The replication config only matters for the expiration of single versions.
+	if !evalActionFromLifecycle(ctx, *lc, lr, nil, latest).Action.DeleteAll() {
+		return notFound
+	}
+
+	// Delete the latest version last. If a pool fails, no older version takes
+	// its place, and the object can expire again.
+	slices.SortStableFunc(found, func(a, b poolVersion) int { return a.oi.ModTime.Compare(b.oi.ModTime) })
+	for _, v := range found {
+		if _, err := v.pool.DeleteObject(ctx, bucket, object, ObjectOptions{DeletePrefix: true, DeletePrefixObject: true}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readLatestVersion returns the latest version of object, or errFileNotFound if
+// it has none, for deciding whether to delete all of them. The object must be
+// locked by the caller.
+//
+// Unlike getObjectFileInfo it never picks an older version than the latest one
+// on any drive: a read quorum of an even number of drives can have missed an
+// upload. The same goes for tags, which are updated in place. It also never
+// removes dangling versions, and doesn't take them for a missing object.
+func (er erasureObjects) readLatestVersion(ctx context.Context, bucket, object string) (FileInfo, error) {
+	disks := er.getDisks()
+	rawArr, errs := readAllRawFileInfo(ctx, disks, bucket, object, false)
+	metaArr := make([]FileInfo, len(disks))
+	var modTime time.Time
+	for i := range disks {
+		if errs[i] != nil {
+			continue
+		}
+		var xl xlMetaV2
+		if errs[i] = xl.LoadOrConvert(rawArr[i].Buf); errs[i] == nil {
+			// This is errFileNotFound if there are only free versions.
+			metaArr[i], errs[i] = xl.ToFileInfo(bucket, object, "", false, true)
+		}
+		if errs[i] == nil && metaArr[i].ModTime.After(modTime) {
+			modTime = metaArr[i].ModTime
+		}
+	}
+
+	copies, missing := countErrs(errs, nil), countErrs(errs, errFileNotFound)
+	if copies == 0 && 2*missing >= len(disks) {
+		// Every write quorum is more than half of the drives.
+		return FileInfo{}, errFileNotFound
+	}
+	if copies+missing <= len(disks)/2 {
+		return FileInfo{}, errErasureReadQuorum // not enough to delete it either
+	}
+
+	readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
+	if err == nil {
+		err = reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, readQuorum)
+	}
+	if err != nil {
+		if copies+missing < len(disks) {
+			return FileInfo{}, errErasureReadQuorum
+		}
+		// A deletion that has reached only some drives can leave fewer copies.
+		// These are enough if every drive answered and all copies agree.
+		readQuorum = copies
+	}
+
+	// Tags that were set or removed last are on a majority of the drives. If
+	// copies differ, only use those with such tags.
+	tags := make(map[string]int)
+	for i := range metaArr {
+		if errs[i] == nil && metaArr[i].ModTime.Equal(modTime) {
+			tags[metaArr[i].Metadata[xhttp.AmzObjectTagging]]++
+		}
+	}
+	if len(tags) > 1 {
+		for i := range metaArr {
+			if tags[metaArr[i].Metadata[xhttp.AmzObjectTagging]] <= len(disks)/2 {
+				metaArr[i] = FileInfo{}
+			}
+		}
+	}
+	return pickValidFileInfo(ctx, metaArr, modTime, "", readQuorum)
 }
 
 // deleteAllVersions permanently deletes all versions of exactly one object. It

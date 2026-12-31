@@ -1223,6 +1223,10 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	ctx = lkctx.Context()
 	defer lk.Unlock(lkctx)
 
+	if opts.DeletePrefix && opts.Expiration.Expire {
+		return ObjectInfo{}, z.expireAllVersions(ctx, bucket, object, opts)
+	}
+
 	if opts.DeletePrefix {
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}

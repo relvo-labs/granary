@@ -297,9 +297,7 @@ func TestExpireAllVersionsRechecksRules(t *testing.T) {
 			return nil
 		}},
 		{"tags removed", tagged, false, func(t *testing.T, f *expireAllFixture, latest ObjectInfo) []ObjectInfo {
-			opts := f.opts(0)
-			opts.VersionID = latest.VersionID
-			if _, err := f.obj.DeleteObjectTags(t.Context(), delAllBucket, name, opts); err != nil {
+			if _, err := f.obj.DeleteObjectTags(t.Context(), delAllBucket, name, ObjectOptions{VersionID: latest.VersionID, Versioned: true}); err != nil {
 				t.Fatal(err)
 			}
 			return nil
@@ -460,24 +458,27 @@ func TestExpireAllVersionsUnreadablePool(t *testing.T) {
 	}
 }
 
-// TestExpireAllVersionsHalfOfDrives leaves only drives online of which one has
-// missed the upload. They still have a read quorum for the old version.
+// TestExpireAllVersionsHalfOfDrives leaves drives online that have a read quorum
+// for the old version. Either some of them missed an upload, or they are too few
+// to delete the object, which would be there again once the others return.
 func TestExpireAllVersionsHalfOfDrives(t *testing.T) {
-	for _, tc := range []struct{ drives, stale, offline int }{{4, 1, 2}, {6, 2, 2}} {
-		t.Run(fmt.Sprintf("%d drives", tc.drives), func(t *testing.T) {
+	for _, tc := range []struct{ drives, stale, offline int }{{4, 1, 2}, {6, 2, 2}, {4, 0, 2}, {6, 0, 3}} {
+		t.Run(fmt.Sprintf("%d drives, %d missed an upload, %d offline", tc.drives, tc.stale, tc.offline), func(t *testing.T) {
 			f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig("", expireAllRule), tc.drives)
-			old := f.put(t, 0, delAllObject, expireAllAge)
+			versions := []ObjectInfo{f.put(t, 0, delAllObject, expireAllAge)}
 			f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
-			restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
-				if i < tc.stale {
-					return nil
-				}
-				return disk
-			})
-			latest := f.put(t, 0, delAllObject, 0)
-			restore()
+			if tc.stale > 0 {
+				restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+					if i < tc.stale {
+						return nil
+					}
+					return disk
+				})
+				versions = append(versions, f.put(t, 0, delAllObject, 0))
+				restore()
+			}
 
-			restore = f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+			restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
 				if i >= tc.drives-tc.offline {
 					return nil
 				}
@@ -487,7 +488,7 @@ func TestExpireAllVersionsHalfOfDrives(t *testing.T) {
 			f.run()
 			restore()
 			requireSameTree(t, before, f.tree(t))
-			f.requireContent(t, delAllObject, old, latest)
+			f.requireContent(t, delAllObject, versions...)
 			if failed := f.requireNotified(t); len(failed) != 1 {
 				t.Errorf("expected one error, got %v", failed)
 			}
@@ -532,6 +533,65 @@ func TestExpireAllVersionsNewerCopyOnOneDrive(t *testing.T) {
 			f.requireKept(t, delAllObject)
 		})
 	}
+}
+
+// TestExpireAllVersionsStaleTags verifies that a drive that missed a change of
+// the tags doesn't decide.
+func TestExpireAllVersionsStaleTags(t *testing.T) {
+	for _, stale := range []int{0, 3} {
+		for _, due := range []bool{false, true} {
+			t.Run(fmt.Sprintf("drive %d, due %v", stale, due), func(t *testing.T) {
+				f := newExpireAllFixture(t, versioning.Enabled, expireAllConfig(expireAllTag, expireAllRule), 4)
+				version := f.put(t, 0, delAllObject, expireAllAge)
+				f.scan(t, 0, delAllObject, lifecycle.DeleteAllVersionsAction)
+				setTags := func(tags string) {
+					t.Helper()
+					if _, err := f.obj.PutObjectTags(t.Context(), delAllBucket, delAllObject, tags, ObjectOptions{VersionID: version.VersionID, Versioned: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				current := ""
+				if due {
+					setTags("")
+					current = "expire=yes"
+				}
+				restore := f.setPoolDisks(t, 0, func(i int, disk StorageAPI) StorageAPI {
+					if i == stale {
+						return nil
+					}
+					return disk
+				})
+				setTags(current)
+				restore()
+				if !due {
+					f.requireKept(t, delAllObject, version)
+					return
+				}
+				f.run()
+				f.requireGone(t, delAllObject)
+				f.requireNotified(t, event.ObjectRemovedDeleteAllVersions)
+			})
+		}
+	}
+}
+
+// TestExpireAllVersionsKeepsFreeVersions verifies that the record of a remote
+// object, which is all that is left of a deleted object, isn't taken for a
+// delete marker that is due. The remote object would never be removed.
+func TestExpireAllVersionsKeepsFreeVersions(t *testing.T) {
+	config := expireAllConfig("", expireAllRule+expireMarkerRule)
+	f := newTierExpiryFixture(t, true, config)
+	oi := f.transition(t, f.put(t, "transitioned", expireAllAge))
+	if _, err := f.obj.DeleteObject(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, f.opts(oi.VersionID)); err != nil {
+		t.Fatal(err)
+	}
+	f.assertCommitted(t, 0, 1)
+	opts := delAllOpts
+	opts.Expiration.Expire = true
+	if _, err := f.obj.DeleteObject(t.Context(), tierExpiryTestBucket, tierExpiryTestObject, opts); !isErrObjectNotFound(err) {
+		t.Errorf("expected object not found, got %v", err)
+	}
+	f.assertCommitted(t, 0, 1)
 }
 
 // TestExpireAllVersionsDeleteFails verifies that a failed deletion isn't

@@ -611,3 +611,22 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Expiring all versions evaluates the rules again
+
+Lifecycle rules with `ExpiredObjectAllVersions` or `DelMarkerExpiration` delete
+all versions of an object some time after the scanner has selected it. Since
+[issue #261](https://github.com/relvo-labs/granary/issues/261), the rules are
+evaluated again right before that, for the latest version in all pools. Earlier
+releases also deleted versions that had been uploaded in between, and objects
+whose tags or rules had been changed.
+
+- An object that is no longer due is kept, without an event or audit log entry.
+- Nothing is deleted if a pool can't be read reliably, for example because half
+  of the drives of the erasure set are offline. The error is logged, and a later
+  scan tries again. Earlier releases deleted what they could reach.
+- A deletion that fails is logged as an error. It no longer sends an event or
+  writes an audit log entry as if the object had been deleted.
+- In a cluster with several releases, servers with an earlier one still delete
+  without this check. Upgrade all servers, or disable these rules until then.
+- Force delete, batch expiration, decommissioning and rebalancing are unchanged.

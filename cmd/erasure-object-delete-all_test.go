@@ -1773,6 +1773,7 @@ func TestDeleteAllVersionsUnrelatedDegradedPool(t *testing.T) {
 	})
 	t.Run("lifecycle", func(t *testing.T) {
 		f := setup(t)
+		f.configure(t, versioning.Enabled, expireAllConfig("", expireAllRule))
 		oi, err := f.z.serverPools[0].GetObjectInfo(t.Context(), delAllBucket, delAllObject, ObjectOptions{})
 		if err != nil {
 			t.Fatal(err)

@@ -2004,51 +2004,8 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 	}
 
 	if opts.DeletePrefix {
-		if opts.Expiration.Expire {
-			// Expire all versions expiration must still verify the state() on disk
-			// via a getObjectInfo() call as follows, any read quorum issues we
-			// must not proceed further for safety reasons. attempt a MRF heal
-			// while we see such quorum errors.
-			goi, _, gerr := er.getObjectInfoAndQuorum(ctx, bucket, object, opts)
-			if gerr != nil && goi.Name == "" {
-				if _, ok := gerr.(InsufficientReadQuorum); ok {
-					// Add an MRF heal for next time.
-					er.addPartial(bucket, object, opts.VersionID)
-
-					return objInfo, InsufficientWriteQuorum{}
-				}
-				return objInfo, gerr
-			}
-
-			// Add protection and re-verify the ILM rules for qualification
-			// based on the latest objectInfo and see if the object still
-			// qualifies for deletion.
-			if gerr == nil {
-				var isErr bool
-				evt := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, goi)
-				switch evt.Action {
-				case lifecycle.DeleteAllVersionsAction, lifecycle.DelMarkerDeleteAllVersionsAction:
-					// opts.DeletePrefix is used only in the above lifecycle Expiration actions.
-				default:
-					// object has been modified since lifecycle action was previously evaluated
-					isErr = true
-				}
-				if isErr {
-					if goi.VersionID != "" {
-						return goi, VersionNotFound{
-							Bucket:    bucket,
-							Object:    object,
-							VersionID: goi.VersionID,
-						}
-					}
-					return goi, ObjectNotFound{
-						Bucket: bucket,
-						Object: object,
-					}
-				}
-			}
-		} // Delete marker and any latest that qualifies shall be expired permanently.
-
+		// The lifecycle rules aren't evaluated here, that takes the versions in
+		// all pools. See erasureServerPools.expireAllVersions.
 		if opts.DeletePrefixObject {
 			return ObjectInfo{}, toObjectErr(er.deleteAllVersions(ctx, bucket, object), bucket, object)
 		}
