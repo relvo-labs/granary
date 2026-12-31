@@ -716,7 +716,8 @@ an `x-minio-fanout-list` field, even an empty one, is rejected with HTTP 403
 (`AccessDenied`) unless its signed policy has a condition for that field, as for
 other form fields. Earlier releases ignored the policy for this list, so a form
 limited to one key prefix could write any key that its signer may write. The
-field can appear only once. Forms without it are not affected.
+field can appear only once, except with the setting described below. Forms
+without it are not affected.
 
 To allow fan-out, add a condition to the policy before signing it:
 
@@ -739,7 +740,8 @@ its `PostPolicy` type has no method to add it. For such clients, set
 value means off. **With this setting, everyone who has a signed form without
 the condition can again write all keys that its signer may write with fan-out.**
 If you use it, deny `s3:PutObjectFanOut` to accounts that sign forms for others.
-A condition that the policy does have still applies.
+Such a form can also repeat the field. If the policy has a condition, it still
+applies, and the field can appear only once.
 
 minio-go also sends no `Content-Length` with `PutObjectFanOut`. As in earlier
 releases, the server rejects this with HTTP 400 (`EmptyRequestBody`), so the
