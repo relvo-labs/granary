@@ -1160,6 +1160,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Audit and events name the account that signed the policy.
+	logger.GetReqInfo(ctx).Cred = cred
+	logger.GetReqInfo(ctx).Owner = globalActiveCred.AccessKey == cred.AccessKey
+	r = r.WithContext(context.WithValue(r.Context(), postPolicyCredKey{}, cred))
+
 	// Reject ambiguous or invalid storage classes before authorization or writes.
 	if _, err := validatedStorageClass(r.Header, r.URL.Query(), formValues); err != nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
