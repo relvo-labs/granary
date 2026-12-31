@@ -19,6 +19,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"time"
@@ -52,6 +54,11 @@ import (
 // With a single pool the latter doesn't hold for copies, because they read one
 // object and lock another one. See copyCommitLock and splitByLockNodes for how
 // a deadlock is avoided there.
+//
+// The other groups may be locked for long, by an upload that is still receiving
+// its content, or can't be locked at all while nodes are down. No lock is held
+// meanwhile, see objectWriteLock.GetLock. Reads need the nodes of the first set
+// with several pools, and other pools may still accept uploads.
 
 // objectWriteLocker is a write lock on one or more objects.
 type objectWriteLocker interface {
@@ -187,34 +194,129 @@ type objectGroupLocker interface {
 	getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (LockContext, error)
 }
 
+const (
+	// objectLockWait limits the wait for the groups after the first one, or for
+	// each if they are locked one after the other, before all locks are given up
+	// for a while. A dsync request waits that long for the replies of all nodes.
+	// Less could never succeed with nodes that are slow or don't answer, more
+	// would delay others that use the object.
+	objectLockWait = time.Second
+
+	// objectLockRetryInterval is the time between requests in the first attempt.
+	// Uploads usually hold the lock for less than that. dsync doesn't look at
+	// the timeout in between, so locks may be held for this much longer.
+	objectLockRetryInterval = 250 * time.Millisecond
+
+	// objectLockLocalWait replaces objectLockWait after the first attempt if the
+	// deployment is not distributed.
+	objectLockLocalWait = 50 * time.Millisecond
+
+	// objectLockMinBackoff and objectLockMaxBackoff limit the time without locks
+	// between attempts. The first is about the longest interval at which a read
+	// asks for its lock again after waiting for one attempt. The second is the
+	// longest interval of dsync.
+	objectLockMinBackoff = time.Second
+	objectLockMaxBackoff = 5 * time.Second
+)
+
 // GetLock takes the locks of all groups, or none if it returns an error. The
 // timeout is for all of them. The context is canceled if any of them is lost.
+//
+// It waits for the first group as long as needed. If the others can't be locked
+// soon after, it releases all locks and starts over some time later. From then
+// on it asks for the others only once per attempt. Otherwise, many waiting
+// requests would take turns in blocking reads of the object.
 func (l *objectWriteLock) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
 	lockSource := getSource(2)
 	start := time.Now()
-	total := timeout.Timeout()
-	together := separateNodes(l.groups)
+	deadline := start.Add(timeout.Timeout())
+	for attempt := 0; ; attempt++ {
+		lkctx, err := l.tryLock(ctx, deadline, timeout.RetryInterval(), attempt == 0, lockSource)
+		if err == nil {
+			timeout.LogSuccess(time.Since(start))
+			return lkctx, nil
+		}
+		if timeout.RetryInterval() < 0 || !l.backOff(ctx, deadline, attempt) {
+			l.Unlock(lkctx)
+			timeout.LogFailure()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				err = ctx.Err()
+			} else {
+				err = OperationTimedOut{}
+			}
+			return LockContext{ctx: ctx, cancel: func() {}}, err
+		}
+	}
+}
 
+// tryLock makes one attempt to lock all groups. The first one asks repeatedly
+// for those after the first group. If it returns an error, the groups in l.held
+// are still locked.
+func (l *objectWriteLock) tryLock(ctx context.Context, deadline time.Time, retryInterval time.Duration, first bool, lockSource string) (LockContext, error) {
+	together := separateNodes(l.groups)
 	opCtx, cancel := context.WithCancel(ctx)
 	lkctx := LockContext{ctx: opCtx, cancel: cancel}
 	for len(l.held) < len(l.groups) {
 		n := 1
-		if together && len(l.held) > 0 {
-			n = len(l.groups) - len(l.held)
+		left := dynamicTimeoutOpts{timeout: time.Until(deadline), retryInterval: retryInterval}
+		if len(l.held) > 0 {
+			if together {
+				n = len(l.groups) - len(l.held)
+			}
+			left.timeout = min(left.timeout, objectLockWait)
+			if !first {
+				left.retryInterval = -1
+			} else if retryInterval == 0 {
+				left.retryInterval = objectLockRetryInterval
+			}
 		}
-		left := dynamicTimeoutOpts{
-			timeout:       max(total-time.Since(start), time.Millisecond),
-			minimum:       time.Millisecond,
-			retryInterval: timeout.RetryInterval(),
-		}
+		left.timeout = max(left.timeout, time.Millisecond)
+		left.minimum = left.timeout
 		if err := l.lockNext(lkctx, n, left, lockSource); err != nil {
-			timeout.LogFailure()
-			l.Unlock(lkctx)
-			return LockContext{ctx: ctx, cancel: func() {}}, err
+			cancel()
+			return lkctx, err
 		}
 	}
-	timeout.LogSuccess(time.Since(start))
 	return lkctx, nil
+}
+
+// backOff releases all locks of an attempt and waits until the next one. It
+// returns false if there is no time left for one. The wait gets longer with
+// every attempt, and is random so that requests don't meet again and again.
+func (l *objectWriteLock) backOff(ctx context.Context, deadline time.Time, attempt int) bool {
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		return false
+	}
+	held := l.held
+	l.held = nil
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		var wg sync.WaitGroup
+		for _, h := range held {
+			wg.Go(h.unlockAndWait)
+		}
+		wg.Wait()
+	}()
+
+	limit := min(2*objectLockMinBackoff<<min(attempt, 10), objectLockMaxBackoff)
+	wait := limit/2 + rand.N(limit/2)
+	timer := time.NewTimer(min(wait, time.Until(deadline)))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return false
+	}
+	// A node that hasn't released a lock would refuse the next one.
+	end := time.NewTimer(time.Until(deadline))
+	defer end.Stop()
+	select {
+	case <-released:
+	case <-end.C:
+	case <-ctx.Done():
+	}
+	return ctx.Err() == nil && time.Now().Before(deadline)
 }
 
 // lockNext locks the next n groups at the same time. If one of them can't be
@@ -231,7 +333,7 @@ func (l *objectWriteLock) lockNext(lkctx LockContext, n int, timeout dynamicTime
 	var wg sync.WaitGroup
 	for i := range next {
 		wg.Go(func() {
-			next[i].lkctx, errs[i] = next[i].getLock(lkctx.Context(), newDynamicTimeoutWithOpts(timeout), lockSource)
+			errs[i] = next[i].lock(lkctx.Context(), timeout, lockSource)
 			if errs[i] != nil {
 				once.Do(func() { firstErr = errs[i] }) // the others may only have been canceled
 				lkctx.Cancel()
@@ -248,6 +350,34 @@ func (l *objectWriteLock) lockNext(lkctx LockContext, n int, timeout dynamicTime
 		}
 	}
 	return firstErr
+}
+
+// lock locks the group.
+func (h *heldObjectLock) lock(ctx context.Context, timeout dynamicTimeoutOpts, lockSource string) (err error) {
+	if h.dist != nil {
+		h.lkctx, err = h.getLock(ctx, newDynamicTimeoutWithOpts(timeout), lockSource)
+		return err
+	}
+	// Local locks are taken one by one, and the timeout is for each of them.
+	// They are asked for repeatedly in any case.
+	allCtx, cancel := context.WithTimeout(ctx, timeout.timeout)
+	defer cancel()
+	if timeout.retryInterval < 0 {
+		timeout.timeout = min(timeout.timeout, objectLockLocalWait)
+	}
+	_, err = h.getLock(allCtx, newDynamicTimeoutWithOpts(timeout), lockSource)
+	h.lkctx = LockContext{ctx: ctx, cancel: func() {}}
+	return err
+}
+
+// unlockAndWait returns after the group has been released.
+func (h heldObjectLock) unlockAndWait() {
+	if h.dist == nil {
+		h.Unlock(h.lkctx)
+		return
+	}
+	h.lkctx.Cancel()
+	h.dist.rwMutex.UnlockAndWait(context.Background())
 }
 
 // Unlock releases the locks of all groups.

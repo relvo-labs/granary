@@ -622,6 +622,20 @@ func (dm *DRWMutex) WriteLocked() []bool {
 //
 // It is a run-time error if dm is not locked on entry to Unlock.
 func (dm *DRWMutex) Unlock(ctx context.Context) {
+	// Do async unlocking.
+	// This means unlock will no longer block on the network or missing quorum.
+	go dm.unlock(ctx)()
+}
+
+// UnlockAndWait is like Unlock, but returns after the nodes have released the
+// lock, or have failed to for too long.
+func (dm *DRWMutex) UnlockAndWait(ctx context.Context) {
+	dm.unlock(ctx)()
+}
+
+// unlock stops refreshing the write lock, and returns the function that releases
+// it on the nodes.
+func (dm *DRWMutex) unlock(ctx context.Context) (release func()) {
 	dm.m.Lock()
 	dm.cancelRefresh()
 	dm.m.Unlock()
@@ -649,9 +663,7 @@ func (dm *DRWMutex) Unlock(ctx context.Context) {
 
 	isReadLock := false
 	started := time.Now()
-	// Do async unlocking.
-	// This means unlock will no longer block on the network or missing quorum.
-	go func() {
+	return func() {
 		ctx, done := context.WithTimeout(ctx, drwMutexUnlockCallTimeout)
 		defer done()
 		for !releaseAll(ctx, dm.clnt, tolerance, owner, &locks, isReadLock, restClnts, dm.Names...) {
@@ -660,7 +672,7 @@ func (dm *DRWMutex) Unlock(ctx context.Context) {
 				return
 			}
 		}
-	}()
+	}
 }
 
 // RUnlock releases a read lock held on dm.

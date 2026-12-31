@@ -634,10 +634,16 @@ before.
   the object. These locks are taken at the same time, which adds one network round
   trip. They are taken one after the other if some of the groups have nodes in
   common. The timeout for getting a lock is for all of them together.
-- With one pool, deletes now also wait for downloads and conditional uploads of
-  the object that are in progress, as they always did with a single erasure set.
-  A bulk delete processes the objects of each group of nodes separately, so some
-  can be deleted while others fail with a timeout.
+- Deletes now also wait for conditional uploads of the object that are in progress,
+  as they always did with a single erasure set. With several pools, the changes
+  listed above do so too. With one pool, deletes also wait for downloads.
+- If a request can't get all locks within about a second, it releases those it has
+  and tries again a few seconds later, until the timeout. Downloads and uploads of
+  the same object can be delayed by about 1 to 2 seconds whenever it tries. The
+  delay is longer if many requests wait for the same object. In a test with 16 of
+  them, single downloads took up to 13 seconds. Other objects are not affected.
+- A bulk delete with one pool processes the objects of each group of nodes
+  separately, so some can be deleted while others fail with a timeout.
 - With one pool whose erasure sets are on different nodes, copying to another
   object locks the destination when it is stored, like an upload, and no longer
   while the source is read.
@@ -656,12 +662,25 @@ If those nodes are in
 
 - the first erasure set of the first pool, these requests timed out before as well.
 - the erasure set that has the object, they failed before because of missing
-  drives. Only deleting all versions at once reported success, without the nodes
-  that were down.
+  drives. Only deleting all versions at once, forced deletes of a prefix and
+  deletes of internal files reported success, without the nodes that were down.
 - any other erasure set, **these requests worked before and fail now**. Exceptions
   are batch expiry, and restoring an object in the first pool. They failed before.
 
 For a copy, this applies to the destination. Copies to a new name already failed
 before if too few drives of one of the pools were left to read from. Uploads,
-multipart uploads and downloads lock the same nodes as before. Deletes and changes
-work again once more than half of the nodes are back.
+multipart uploads and downloads work or fail as before, apart from the delay
+described above. Deletes and changes work again once more than half of the nodes
+are back.
+
+This includes deletes of files that Granary stores for itself, such as those of
+IAM users, policies and service accounts, site replication and batch jobs. If an
+IAM user can't be removed because of nodes that are down:
+
+- The request fails after about 10 minutes, and 5 more for each service account of
+  the user. **The server that handles it can't authenticate any user but root in the
+  meantime.**
+- **The user can still log in** afterwards, since its files are still there. Remove
+  it again when the nodes are back.
+- Its service accounts can still be stored after that. Check for them and remove
+  them as well.
