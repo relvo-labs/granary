@@ -208,9 +208,10 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 		// The one of the source can be read, but has no write quorum.
 		{"another time on half of the drives", []int{4}, false, func(i int) markerMove {
 			return markerMove{
-				source: markerVariant{state: 1 + i%2},
+				source:    markerVariant{state: markerStatePurge}, // this updates the marker, but not its time
+				wantPurge: true,
 				dest: func(drive int) markerVariant {
-					return markerVariant{age: time.Duration((drive+i)%4/2) * time.Duration(1-i/4%2*2) * time.Second}
+					return markerVariant{age: time.Duration((drive+i)%4/2) * time.Second}
 				},
 			}
 		}},

@@ -805,17 +805,6 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 		return false, dstErr
 	}
 
-	if status == replication.Pending || status == replication.Failed || purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed {
-		state := &opts.DeleteReplication
-		state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
-		state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
-		state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
-		state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
-		if _, err := dst.DeleteObject(ctx, bucket, object, opts); err != nil {
-			return true, err
-		}
-	}
-
 	res, err := dst.getHashedSet(object).healObjectWithLock(ctx, bucket, object, opts.VersionID, madmin.HealOpts{NoLock: true}, true, false)
 	if err != nil {
 		return true, err
@@ -828,6 +817,18 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 	}
 	if stored < len(res.After.Drives)/2+1 {
 		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
+	}
+
+	// Healing stores the marker without its state, so this comes last.
+	if status == replication.Pending || status == replication.Failed || purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed {
+		state := &opts.DeleteReplication
+		state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
+		state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
+		state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
+		state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
+		if _, err := dst.DeleteObject(ctx, bucket, object, opts); err != nil {
+			return true, err
+		}
 	}
 	return true, nil
 }
