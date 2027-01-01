@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
 )
 
 // tieredMoveFixture has versions whose content is in a remote tier, in a pool
@@ -39,8 +40,8 @@ type movedVersion struct {
 	remote      string // name of the content in the tier
 }
 
-// putVersions stores versions in the source. A kind is "tiered", "local" or
-// "marker".
+// putVersions stores versions in the source. A kind is "tiered", "local",
+// "marker", or "replica marker" for one that another site has sent.
 func (f *tieredMoveFixture) putVersions(t *testing.T, bucket, object string, kinds ...string) (versions []movedVersion) {
 	t.Helper()
 	f.store(func() {
@@ -51,6 +52,17 @@ func (f *tieredMoveFixture) putVersions(t *testing.T, bucket, object string, kin
 					t.Fatalf("DELETE: HTTP %d: %s", rec.Code, rec.Body)
 				}
 				versions = append(versions, movedVersion{id: responseVersion(rec)})
+				continue
+			}
+			if kind == "replica marker" {
+				id := mustGetUUID()
+				if _, err := f.pool.DeleteObject(t.Context(), bucket, object, ObjectOptions{
+					Versioned: true, VersionID: id, DeleteMarker: true, MTime: UTCNow(),
+					DeleteReplication: ReplicationState{ReplicaStatus: replication.Replica, ReplicaTimeStamp: UTCNow()},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				versions = append(versions, movedVersion{id: id})
 				continue
 			}
 			v := movedVersion{content: fmt.Sprintf("%s %d", kind, i)}
@@ -89,6 +101,15 @@ func (f *tieredMoveFixture) assertReadable(t *testing.T, bucket, object string, 
 	}
 	var got, want []string
 	for _, oi := range res.Objects {
+		if oi.TransitionedObject.FreeVersion {
+			// Left where a version was stored on too few drives. Its cleanup must
+			// not remove the content that is still in use.
+			tasks := make(chan expiryOp, 1)
+			tasks <- freeVersionTask{ObjectInfo: oi}
+			close(tasks)
+			(&expiryState{ctx: t.Context(), objAPI: f.z}).Worker(tasks)
+			continue
+		}
 		id := oi.VersionID
 		if id == "" {
 			id = nullVersionID
@@ -108,6 +129,11 @@ func (f *tieredMoveFixture) assertReadable(t *testing.T, bucket, object string, 
 		if v.remote != "" && !f.tier.has(v.remote) {
 			t.Errorf("the content of %s was removed from the tier", v.content)
 		}
+	}
+	latest := versions[len(versions)-1]
+	rec := f.s3(t, http.MethodGet, bucket, object, nil, nil, "")
+	if latest.content == "" && rec.Code != http.StatusNotFound || latest.content != "" && rec.Body.String() != latest.content {
+		t.Errorf("GET: HTTP %d with %q, want %q", rec.Code, rec.Body, latest.content)
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("listed versions %q, want %q", got, want)
@@ -285,6 +311,7 @@ func TestDecommissionMixedVersions(t *testing.T) {
 			{"local", "tiered", "local"},
 			{"local", "marker", "tiered", "marker"},
 			{"tiered", "tiered", "local", "marker"},
+			{"local", "replica marker", "tiered"},
 		} {
 			t.Run(fmt.Sprint(kinds), func(t *testing.T) {
 				object := f.object(mustGetUUID())
@@ -432,6 +459,7 @@ func TestDecommissionStatus(t *testing.T) {
 		{"lock of tiered version", []string{"tiered"}, failure("lock timeout"), true},
 		{"delete marker", []string{"local", "marker"}, onDrives(false, moveDisk{deleteVersion: errFaultyDisk}), true},
 		{"removal from the source", []string{"local", "tiered"}, onDrives(true, moveDisk{deleteMetadata: errFaultyDisk}), true},
+		{"removal of deleted object from the source", []string{"tiered", "local", "marker"}, onDrives(true, moveDisk{deleteMetadata: errFaultyDisk}), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			forEachTieredMoveFixture(t, func(t *testing.T, f *tieredMoveFixture) {
