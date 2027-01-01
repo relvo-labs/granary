@@ -725,3 +725,107 @@ func TestReadObjectVersionsRandom(t *testing.T) {
 		t.Error("the random states don't cover everything")
 	}
 }
+
+// Listings and everything else that reads all versions must not change: a version whose
+// deletion is pending is still the latest one there.
+func TestGetFileInfoVersionsPurgePending(t *testing.T) {
+	f := newPurgeFixture(t, newNoncurrentLockBackend(t), false, false, freeVersionRuleExpire)
+	for _, kind := range []string{"local", "~local", "local", "!marker", "~local"} {
+		id := f.add(t, kind).id
+		if status := purgeStatusOf(kind); status != "" {
+			f.purge(t, id, status)
+		}
+	}
+	raw, err := f.sets.sets[0].getDisks()[0].ReadXL(t.Context(), f.bucket, noncurrentLockObject, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := getAllFileInfoVersions(raw.Buf, f.bucket, noncurrentLockObject, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := getFileInfoVersions(raw.Buf, f.bucket, noncurrentLockObject, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("all versions: got %+v, want %+v", got, want)
+	}
+
+	// For the scanner, only the version in the middle and those above it are the latest.
+	got, err = getFileInfoVersions(raw.Buf, f.bucket, noncurrentLockObject, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor := want.Versions[2].ModTime
+	for i := range want.Versions {
+		fi := &want.Versions[i]
+		fi.IsLatest, fi.SuccessorModTime = true, time.Time{}
+		if i > 2 {
+			fi.IsLatest, fi.SuccessorModTime = false, successor
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("for the scanner: got %+v, want %+v", got, want)
+	}
+}
+
+// Metadata that can't be used must not help to delete a version.
+func TestReadObjectVersionsUnusable(t *testing.T) {
+	f := newPurgeFixture(t, newNoncurrentLockBackend(t), false, false, freeVersionRuleExpire)
+	version, latest := f.add(t, "local").id, f.add(t, "local").id
+	disks := f.sets.sets[0].getDisks()
+	write := func(i int, buf []byte) {
+		if err := disks[i].WriteAll(t.Context(), f.bucket, pathJoin(noncurrentLockObject, xlStorageFormatFile), buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A version that can't be decoded doesn't show that there is a newer one.
+	for i := range 2 {
+		raw, err := disks[i].ReadXL(t.Context(), f.bucket, noncurrentLockObject, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta xlMetaV2
+		if err := meta.LoadOrConvert(raw.Buf); err != nil {
+			t.Fatal(err)
+		}
+		meta.versions[0].meta = []byte{0xc1}
+		buf, err := meta.AppendTo(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(i, buf)
+	}
+	infos, errs := readObjectVersions(t.Context(), disks, f.bucket, noncurrentLockObject).fileInfos(version)
+	for i := range disks {
+		if errs[i] != nil || infos[i].IsLatest != (i < 2) {
+			t.Errorf("disk %d: latest = %v, error %v", i, infos[i].IsLatest, errs[i])
+		}
+	}
+	deleteObjectVersions(t.Context(), f.obj, f.bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: version}}},
+		[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
+	f.assertVersionsOn(t, 2, latest, version)
+
+	// The name of the data directory comes from the metadata, and is checked as in ReadVersion.
+	for _, buf := range [][]byte{poisonedLegacyJSON(t, "../../../victim"), poisonedLegacyXL2(t, "../../../victim")} {
+		write(0, buf)
+		_, got := readObjectVersions(t.Context(), disks[:1], f.bucket, noncurrentLockObject).fileInfos(nullVersionID)
+		_, want := readAllFileInfo(t.Context(), disks[:1], "", f.bucket, noncurrentLockObject, nullVersionID, false, false)
+		if got[0] != errFileCorrupt || want[0] != errFileCorrupt {
+			t.Errorf("invalid data directory: got %v, ReadVersion returns %v", got[0], want[0])
+		}
+	}
+}
+
+func (f *noncurrentLockFixture) assertVersionsOn(t *testing.T, diskIdx int, want ...string) {
+	t.Helper()
+	var got []string
+	for _, oi := range f.versionsOn(t, diskIdx) {
+		got = append(got, oi.VersionID)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("disk %d has versions %v, want %v", diskIdx, got, want)
+	}
+}
