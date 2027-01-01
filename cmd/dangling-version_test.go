@@ -69,11 +69,23 @@ func (f *partialUploadFixture) forEachDangling(t *testing.T, parity int, fn func
 	}
 }
 
-// danglingRequests use the latest version, or all of them.
-var danglingRequests = []struct {
+type danglingRequest struct {
 	name string
 	do   func(t *testing.T, f *partialUploadFixture, bucket, object string, versions ...string)
-}{
+}
+
+// danglingDeletes delete the first version, or add a delete marker.
+var danglingDeletes = []danglingRequest{
+	{"delete version", func(t *testing.T, f *partialUploadFixture, bucket, object string, versions ...string) {
+		f.s3(t, http.MethodDelete, bucket, object, url.Values{"versionId": versions[:1]}, nil, "")
+	}},
+	{"delete", func(t *testing.T, f *partialUploadFixture, bucket, object string, _ ...string) {
+		f.s3(t, http.MethodDelete, bucket, object, nil, nil, "")
+	}},
+}
+
+// danglingRequests use the latest version, or all of them.
+var danglingRequests = []danglingRequest{
 	{"GET", func(t *testing.T, f *partialUploadFixture, bucket, object string, _ ...string) {
 		f.s3(t, http.MethodGet, bucket, object, nil, nil, "")
 	}},
@@ -194,7 +206,7 @@ func TestDanglingLatestKeepsOtherVersions(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			forEachDanglingFixture(t, func(t *testing.T, f *partialUploadFixture, parity int) {
-				for _, request := range danglingRequests {
+				for _, request := range slices.Concat(danglingDeletes[:1], danglingRequests) {
 					if tt.short && request.name != "GET" && request.name != "put tags" && request.name != "heal" {
 						continue
 					}
@@ -236,14 +248,18 @@ func TestDanglingLatestKeepsOtherVersions(t *testing.T) {
 func TestSeveralDanglingVersions(t *testing.T) {
 	forEachDanglingFixture(t, func(t *testing.T, f *partialUploadFixture, parity int) {
 		n := len(f.drives) - parity - 1
-		for _, request := range danglingRequests {
+		for _, request := range slices.Concat(danglingDeletes, danglingRequests) {
 			for _, first := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s/first drive %t", request.name, first), func(t *testing.T) {
 					bucket, object := f.versions[true], f.object(mustGetUUID())
 					oldest := responseVersion(f.upload(t, bucket, object, "oldest", nil, false)())
 					old := responseVersion(f.upload(t, bucket, object, "old", nil, false)())
-					dangling := []string{f.putDangling(t, bucket, object, f.drivesOf(n, !first)...)}
-					dangling = append(dangling, f.putDangling(t, bucket, object, f.drivesOf(n, first)...))
+					var dangling []string
+					for range 2 {
+						dangling = append(dangling, responseVersion(f.upload(t, bucket, object, "dangling", nil, false)()))
+					}
+					f.makeDangling(t, bucket, object, dangling[0], f.drivesOf(n, !first)...)
+					f.makeDangling(t, bucket, object, dangling[1], f.drivesOf(n, first)...)
 
 					request.do(t, f, bucket, object, append(dangling, old, oldest)...)
 					f.assertHealed(t, bucket, object, dangling...)
@@ -410,9 +426,9 @@ func (f *partialUploadFixture) snapshot(t *testing.T, bucket, object string) map
 // reports a dangling version in the same way as healing (issue #284).
 func TestHealDryRun(t *testing.T) {
 	large := strings.Repeat("a", 2<<20) // not inlined
-	losePart := func(drives int) func(t *testing.T, f *partialUploadFixture, bucket, object, id string, parity int) {
+	losePart := func(parities int) func(t *testing.T, f *partialUploadFixture, bucket, object, id string, parity int) {
 		return func(t *testing.T, f *partialUploadFixture, bucket, object, id string, parity int) {
-			for _, drive := range f.drives[:drives*parity+1] {
+			for _, drive := range f.drives[:parities*parity+1] {
 				fi, err := drive.ReadVersion(t.Context(), "", bucket, object, id, ReadOptions{})
 				if err != nil {
 					t.Fatal(err)
