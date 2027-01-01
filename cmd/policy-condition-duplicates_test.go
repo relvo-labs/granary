@@ -178,6 +178,20 @@ func TestBucketPolicyDuplicateConditionValues(t *testing.T) {
 	}
 }
 
+// assertRequestDenied checks that the policy denied the request, or for signed
+// requests with a repeated header, that they were not authenticated (#256). Only
+// anonymous requests get as far as the policy conditions with repeated headers.
+func assertRequestDenied(t *testing.T, rec *httptest.ResponseRecorder, cred auth.Credentials, values []string) {
+	t.Helper()
+	want := "AccessDenied"
+	if cred.AccessKey != "" && len(values) > 1 {
+		want = "SignatureDoesNotMatch"
+	}
+	if rec.Code != http.StatusForbidden || apiErrorCode(t, rec) != want {
+		t.Errorf("HTTP %d %q, want HTTP 403 %s", rec.Code, rec.Body.String(), want)
+	}
+}
+
 // Anonymous (bucket policy) and signed (IAM policy) listings must evaluate
 // s3:prefix against the prefix the listing handler uses.
 func TestAPIPolicyConditionDuplicatePrefix(t *testing.T) {
@@ -242,7 +256,9 @@ func TestAPIPolicyConditionDuplicateObjectLock(t *testing.T) {
 			t.Run(instance+"/put-retention/"+tc.name, func(t *testing.T) {
 				header := http.Header{xhttp.AmzObjectLockMode: tc.modes, xhttp.AmzObjectLockRetainUntilDate: {until}}
 				rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, "put-retention-"+tc.name), "data", header, user)
-				if rec.Code != tc.want {
+				if tc.want == http.StatusForbidden {
+					assertRequestDenied(t, rec, user, tc.modes)
+				} else if rec.Code != tc.want {
 					t.Errorf("HTTP %d %q, want %d", rec.Code, rec.Body.String(), tc.want)
 				}
 			})
@@ -252,12 +268,16 @@ func TestAPIPolicyConditionDuplicateObjectLock(t *testing.T) {
 		for _, tc := range []struct {
 			name, bodyMode string
 			headerModes    []string
+			anonymous      bool
 			want           int
 		}{
 			{name: "governance", bodyMode: "GOVERNANCE", want: http.StatusOK},
 			{name: "compliance", bodyMode: "COMPLIANCE", want: http.StatusForbidden},
 			{name: "compliance-header-governance", bodyMode: "COMPLIANCE", headerModes: []string{"GOVERNANCE"}, want: http.StatusForbidden},
-			{name: "compliance-header-duplicate", bodyMode: "COMPLIANCE", headerModes: []string{"COMPLIANCE", "GOVERNANCE"}, want: http.StatusForbidden},
+			{name: "compliance-header-lower", bodyMode: "COMPLIANCE", headerModes: []string{"governance"}, want: http.StatusForbidden},
+			{name: "governance-header-compliance", bodyMode: "GOVERNANCE", headerModes: []string{"COMPLIANCE"}, want: http.StatusOK},
+			{name: "compliance-header-duplicate", bodyMode: "COMPLIANCE", headerModes: []string{"GOVERNANCE", "COMPLIANCE"}, want: http.StatusForbidden},
+			{name: "compliance-header-duplicate-anonymous", bodyMode: "COMPLIANCE", headerModes: []string{"GOVERNANCE", "COMPLIANCE"}, anonymous: true, want: http.StatusForbidden},
 		} {
 			t.Run(instance+"/retention-api/"+tc.name, func(t *testing.T) {
 				object := "retention-api-" + tc.name
@@ -269,9 +289,24 @@ func TestAPIPolicyConditionDuplicateObjectLock(t *testing.T) {
 					header[xhttp.AmzObjectLockMode] = tc.headerModes
 				}
 				body := "<Retention><Mode>" + tc.bodyMode + "</Mode><RetainUntilDate>" + until + "</RetainUntilDate></Retention>"
-				rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, object)+"?retention", body, header, user)
-				if rec.Code != tc.want {
+				cred := user
+				if tc.anonymous {
+					cred = auth.AnonymousCredentials
+				}
+				rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, object)+"?retention", body, header, cred)
+				stored := tc.bodyMode
+				if tc.want == http.StatusForbidden {
+					assertRequestDenied(t, rec, cred, tc.headerModes)
+					stored = ""
+				} else if rec.Code != tc.want {
 					t.Errorf("HTTP %d %q, want %d", rec.Code, rec.Body.String(), tc.want)
+				}
+				info, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)]; got != stored {
+					t.Errorf("stored mode %q, want %q", got, stored)
 				}
 			})
 		}
@@ -293,7 +328,9 @@ func TestAPIPolicyConditionDuplicateObjectLock(t *testing.T) {
 				t.Run(instance+"/put-legal-hold/"+tc.name+"/"+identity.name, func(t *testing.T) {
 					header := http.Header{xhttp.AmzObjectLockLegalHold: tc.holds}
 					rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, "legal-hold-"+tc.name), "data", header, identity.cred)
-					if rec.Code != tc.want {
+					if tc.want == http.StatusForbidden {
+						assertRequestDenied(t, rec, identity.cred, tc.holds)
+					} else if rec.Code != tc.want {
 						t.Errorf("HTTP %d %q, want %d", rec.Code, rec.Body.String(), tc.want)
 					}
 				})
@@ -349,7 +386,9 @@ func TestAPIPolicyConditionDuplicateWriteHeaders(t *testing.T) {
 				t.Run(instance+"/copy-source/"+tc.name+"/"+identity.name, func(t *testing.T) {
 					header := http.Header{xhttp.AmzCopySource: tc.sources}
 					rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, "copy-"+tc.name), "", header, identity.cred)
-					if rec.Code != tc.want {
+					if tc.want == http.StatusForbidden {
+						assertRequestDenied(t, rec, identity.cred, tc.sources)
+					} else if rec.Code != tc.want {
 						t.Errorf("HTTP %d %q, want %d", rec.Code, rec.Body.String(), tc.want)
 					}
 				})

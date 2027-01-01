@@ -193,6 +193,19 @@ func TestAPIObjectLockConditionValuesMatchStored(t *testing.T) {
 						if tc.want == http.StatusBadRequest && apiErrorCode(t, rec) != "InvalidRequest" {
 							t.Errorf("error code %q, want InvalidRequest", apiErrorCode(t, rec))
 						}
+						if tc.want == http.StatusForbidden {
+							var repeated []string
+							for _, values := range tc.header {
+								if len(values) > 1 {
+									repeated = values
+								}
+							}
+							if api == "extract" && tc.name == "duplicate-first-denied" && slices.Contains(strings.Split(pol.name, "-"), "PutObject") {
+								// Checked before the signature, with the first value.
+								repeated = nil
+							}
+							assertRequestDenied(t, rec, cred, repeated)
+						}
 						if api == "multipart" {
 							return
 						}
@@ -295,6 +308,9 @@ func TestAPIObjectLockReplicaHeaderValues(t *testing.T) {
 						}
 						if want == http.StatusBadRequest && apiErrorCode(t, rec) != "InvalidRequest" {
 							t.Errorf("error code %q, want InvalidRequest", apiErrorCode(t, rec))
+						}
+						if want == http.StatusForbidden {
+							assertRequestDenied(t, rec, cred, tc.header[xhttp.AmzObjectLockMode])
 						}
 						var stored map[string]string
 						if api == "multipart" {

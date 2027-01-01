@@ -103,6 +103,32 @@ func testAPIPutObjectQueryReplicaAuthorization(obj ObjectLayer, instance, bucket
 			}
 		})
 	}
+	// Anonymous requests have no signature that covers the header, so the handler
+	// decides. It uses the first value to select what a replica may send.
+	setTaggingTestPolicy(t, bucket, newTaggingTestUser(t), fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"}`, bucket))
+	for name, values := range map[string][]string{
+		"replica-first": {"REPLICA", "PENDING"},
+		"duplicate":     {"REPLICA", "REPLICA"},
+		"empty-second":  {"REPLICA", ""},
+		"single":        {"REPLICA"},
+		"pending":       {"PENDING"},
+	} {
+		t.Run(instance+"/anonymous/"+name, func(t *testing.T) {
+			object := "query-replica-anonymous-" + name
+			rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, object), "content", http.Header{xhttp.AmzBucketReplicationStatus: values}, auth.AnonymousCredentials)
+			_, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{})
+			if name == "pending" {
+				if rec.Code != http.StatusOK || err != nil {
+					t.Errorf("PUT HTTP %d %s, object error %v", rec.Code, rec.Body, err)
+				}
+				return
+			}
+			assertQueryReplicaDenied(t, rec)
+			if !isErrObjectNotFound(err) {
+				t.Errorf("rejected PUT created destination: %v", err)
+			}
+		})
+	}
 	for _, tc := range cases {
 		for _, principal := range []struct {
 			name string

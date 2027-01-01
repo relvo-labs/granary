@@ -198,6 +198,30 @@ func testAPINewMultipartUploadReplicaAuthorization(obj ObjectLayer, instance, bu
 		})
 	}
 
+	// Anonymous requests have no signature that covers a repeated header, so the
+	// handler has to check its first value.
+	for name, values := range map[string][]string{
+		"replica-first": {"REPLICA", "PENDING"},
+		"duplicate":     {"REPLICA", "REPLICA"},
+		"empty-second":  {"REPLICA", ""},
+		"single":        {"REPLICA"},
+		"pending":       {"PENDING"},
+	} {
+		t.Run(instance+"/anonymous/"+name, func(t *testing.T) {
+			setTaggingTestPolicy(t, bucket, newTaggingTestUser(t), fmt.Sprintf(`{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"}`, bucket))
+			object := "mp-anonymous-" + name
+			rec := existingTagsTestRequest(t, router, http.MethodPost, getNewMultipartURL("", bucket, object), "", http.Header{status: values}, auth.AnonymousCredentials)
+			if name == "pending" {
+				if rec.Code != http.StatusOK {
+					t.Errorf("HTTP %d: %s", rec.Code, rec.Body)
+				}
+				return
+			}
+			assertQueryReplicaDenied(t, rec)
+			mpReplicaAssertNoUpload(t, obj, bucket, object)
+		})
+	}
+
 	// Values that are not exactly REPLICA never made an upload a replica; they
 	// stay accepted and must not suppress default retention.
 	accepted := []struct {
