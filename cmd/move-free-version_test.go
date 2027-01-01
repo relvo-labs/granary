@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
 )
 
 // removeVersion deletes a version through the S3 API. If it is tiered, the
@@ -151,6 +152,10 @@ func TestMoveFreeVersion(t *testing.T) {
 						t.Fatalf("%d free versions on 4 drives, want %d", n, 4*len(deleted))
 					}
 
+					// A delete marker without other versions is not moved.
+					if !slices.ContainsFunc(left, func(v movedVersion) bool { return v.content != "" }) {
+						left = nil
+					}
 					for range 2 {
 						if failed := f.move(t, decom, bucket); failed != 0 {
 							t.Errorf("%d versions failed", failed)
@@ -344,35 +349,48 @@ func TestDecommissionStatusFreeVersion(t *testing.T) {
 		}
 		f.assertVersions(t, bucket, object, versions[:1])
 
-		// The version can also be deleted after its object was looked at.
-		if err := f.z.checkAfterDecom(t.Context(), f.source); err == nil {
-			t.Error("the source is not empty")
-		}
-		only := f.object(mustGetUUID())
-		deleted := f.putVersions(t, bucket, only, "tiered")[0]
-		f.removeVersion(t, bucket, only, deleted.id)
-		if err := f.decomSource(t, bucket, object); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.z.checkAfterDecom(t.Context(), f.source); err == nil {
-			t.Error("the source still has a record")
-		}
-
 		f.tier.setRemoveErr(nil)
 		if status := f.runDecommission(t); status.Failed || !status.Complete {
 			t.Errorf("failed %t, complete %t later, want complete", status.Failed, status.Complete)
 		}
 		f.assertVersions(t, bucket, object, versions[:1])
 		f.assertSourceEmpty(t, bucket, object)
-		f.assertSourceEmpty(t, bucket, only)
-		if f.tier.has(versions[1].remote) || f.tier.has(deleted.remote) {
+		if f.tier.has(versions[1].remote) {
 			t.Error("content of a deleted version is still in the tier")
+		}
+
+		// A version can also be deleted after its object was looked at.
+		if err := f.z.checkAfterDecom(t.Context(), f.source); err != nil {
+			t.Error(err)
+		}
+		f.setPool(f.source, nil)
+		object = f.object(mustGetUUID())
+		f.removeVersion(t, bucket, object, f.putVersions(t, bucket, object, "tiered")[0].id)
+		if err := f.z.checkAfterDecom(t.Context(), f.source); err == nil {
+			t.Error("the source still has a record")
 		}
 	})
 }
 
-// decomSource removes an object from the source, like a decommission does.
-func (f *tieredMoveFixture) decomSource(t *testing.T, bucket, object string) error {
-	_, err := f.set.DeleteObject(t.Context(), bucket, object, ObjectOptions{DeletePrefix: true, DeletePrefixObject: true})
-	return err
+// TestDecommissionStatusFreeVersionReplication verifies that the content is also
+// removed if the source keeps a delete marker. With replication, a marker without
+// other versions is not skipped, but it can't be moved either.
+func TestDecommissionStatusFreeVersionReplication(t *testing.T) {
+	forEachTieredMoveFixture(t, func(t *testing.T, f *tieredMoveFixture) {
+		bucket, object := f.versions[true], f.object(mustGetUUID())
+		meta, err := globalBucketMetadataSys.Get(bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta.replicationConfig = &replication.Config{}
+		globalBucketMetadataSys.Set(bucket, meta)
+		versions := f.putVersions(t, bucket, object, "tiered", "marker")
+		f.removeVersion(t, bucket, object, versions[0].id)
+		if status := f.runDecommission(t); status.Failed || !status.Complete {
+			t.Errorf("failed %t, complete %t, want complete", status.Failed, status.Complete)
+		}
+		if f.tier.has(versions[0].remote) {
+			t.Error("content of a deleted version is still in the tier")
+		}
+	})
 }

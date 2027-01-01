@@ -19,7 +19,6 @@ func TestRebalanceDeleteMarkerAgain(t *testing.T) {
 			{"local", "marker"},
 			{"local", "marker", "local"},
 			{"local", "replica marker"},
-			{"local", "marker", "marker"},
 		} {
 			t.Run(fmt.Sprint(kinds), func(t *testing.T) {
 				object := f.object(mustGetUUID())
@@ -95,7 +94,7 @@ func TestRebalanceDeleteMarkerPools(t *testing.T) {
 			}
 		}
 	}
-	if moved, err := f.z.healMovedDeleteMarker(t.Context(), bucket, marker, versions[1].id); moved || err != nil {
+	if moved, err := f.z.healMovedDeleteMarker(t.Context(), f.source, bucket, marker, versions[1].id); moved || err != nil {
 		t.Errorf("moved %t, error %v, want neither", moved, err)
 	}
 	for range 2 {

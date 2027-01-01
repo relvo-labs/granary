@@ -706,24 +706,59 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 	return err
 }
 
-// healMovedDeleteMarker returns whether a pool that is not decommissioned already
-// has the same delete marker, because an earlier decommission of the object failed.
-// It may have been stored on some drives only, so it is healed. An error is returned
-// if there is no write quorum for it afterwards.
-func (z *erasureServerPools) healMovedDeleteMarker(ctx context.Context, bucket string, marker FileInfo, versionID string) (bool, error) {
+// versionsToMove returns the versions of an object that have to be moved to another
+// pool, and its free versions apart from them. These are only records of content to
+// be removed from a tier, and not delete markers. The version after them may be the
+// latest one.
+func versionsToMove(entry metaCacheEntry, bucket string) (FileInfoVersions, error) {
+	fivs, err := getFileInfoVersions(entry.metadata, bucket, entry.name, false)
+	if err != nil || len(fivs.FreeVersions) == 0 {
+		return fivs, err
+	}
+	var successor time.Time
+	for i := range fivs.Versions {
+		fivs.Versions[i].IsLatest = i == 0
+		fivs.Versions[i].SuccessorModTime = successor
+		successor = fivs.Versions[i].ModTime
+	}
+	return fivs, nil
+}
+
+// expireFreeVersions removes the content of deleted versions from their tier, before
+// the records of it are removed with the object. It returns an error if a record is
+// still needed. This isn't the case if another version uses the content, as deleting
+// that one creates a new record.
+func (z *erasureServerPools) expireFreeVersions(ctx context.Context, bucket string, fivs FileInfoVersions) error {
+	for _, version := range fivs.FreeVersions {
+		if err := expireFreeVersion(ctx, z, version.ToObjectInfo(bucket, version.Name, true)); err != nil && !errors.Is(err, errTierObjectInUse) {
+			return fmt.Errorf("unable to remove the content of a deleted version of %s/%s from tier %s: %w", bucket, version.Name, version.TransitionTier, err)
+		}
+	}
+	return nil
+}
+
+// healMovedDeleteMarker returns whether a pool to which versions are moved from
+// srcPoolIdx already has the same delete marker, because the object was moved before
+// but not removed from the source. Moving the marker again would remove it there. It
+// may have been stored on some drives only, so it is healed. An error is returned if
+// there is no write quorum for it afterwards.
+func (z *erasureServerPools) healMovedDeleteMarker(ctx context.Context, srcPoolIdx int, bucket string, marker FileInfo, versionID string) (bool, error) {
 	object := encodeDirObject(marker.Name)
-	pinfo, _, _ := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
-		VersionID:          versionID,
-		MetadataChg:        true, // look for this version, not for the latest one
-		SkipDecommissioned: true,
+	want := marker.ToObjectInfo(bucket, marker.Name, true)
+	poolIdx := slices.IndexFunc(z.serverPools, func(pool *erasureSets) bool {
+		idx := pool.poolIndex
+		if idx == srcPoolIdx || z.IsSuspended(idx) || z.IsPoolRebalancing(idx) {
+			return false
+		}
+		got, _ := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
+		return got.DeleteMarker && got.ModTime.Equal(want.ModTime) &&
+			got.ReplicationStatusInternal == want.ReplicationStatusInternal &&
+			got.VersionPurgeStatusInternal == want.VersionPurgeStatusInternal
 	})
-	got, want := pinfo.ObjInfo, marker.ToObjectInfo(bucket, marker.Name, true)
-	if !got.DeleteMarker || !got.ModTime.Equal(want.ModTime) ||
-		got.ReplicationStatusInternal != want.ReplicationStatusInternal ||
-		got.VersionPurgeStatusInternal != want.VersionPurgeStatusInternal {
+	if poolIdx < 0 {
 		return false, nil
 	}
-	res, err := z.serverPools[pinfo.Index].HealObject(ctx, bucket, object, versionID, madmin.HealOpts{})
+	res, err := z.serverPools[poolIdx].HealObject(ctx, bucket, object, versionID, madmin.HealOpts{})
 	if err != nil {
 		return true, err
 	}
@@ -861,7 +896,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				return
 			}
 
-			fivs, err := entry.fileInfoVersions(bi.Name)
+			fivs, err := versionsToMove(entry, bi.Name)
 			if err != nil {
 				return
 			}
@@ -898,8 +933,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 
 				var failure, ignore bool
 				if version.Deleted {
-					// Moving a delete marker again would remove it from the other pool.
-					moved, err := z.healMovedDeleteMarker(ctx, bi.Name, version, versionID)
+					moved, err := z.healMovedDeleteMarker(ctx, idx, bi.Name, version, versionID)
 					if !moved {
 						_, err = z.DeleteObject(ctx,
 							bi.Name,
@@ -1036,8 +1070,19 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				decommissioned++
 			}
 
-			// if all versions were decommissioned, then we can delete the object versions.
-			if decommissioned == len(fivs.Versions) {
+			// Also do this if versions are left, like the scanner. A delete marker
+			// that can't be moved doesn't prevent that the decommission completes.
+			freeErr := z.expireFreeVersions(ctx, bi.Name, fivs)
+			if freeErr != nil {
+				decomLogIf(ctx, freeErr)
+				z.poolMetaMutex.Lock()
+				z.poolMeta.CountItem(idx, 0, true)
+				z.poolMetaMutex.Unlock()
+			}
+
+			// if all versions were decommissioned, then we can delete the object versions,
+			// unless the source has the only record of content to be removed from a tier.
+			if decommissioned == len(fivs.Versions) && freeErr == nil {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
 				_, err := set.DeleteObject(ctx,
 					bi.Name,
@@ -1243,7 +1288,7 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 					return
 				}
 
-				fivs, err := entry.fileInfoVersions(bi.Name)
+				fivs, err := versionsToMove(entry, bi.Name)
 				if err != nil {
 					return
 				}
@@ -1263,6 +1308,14 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 				}
 
 				versionsFound += len(fivs.Versions) - ignored
+
+				// A version can be deleted after its object was moved.
+				for _, version := range fivs.FreeVersions {
+					err := checkTierObjectUnreferenced(ctx, z, version.ToObjectInfo(bi.Name, version.Name, true))
+					if !errors.Is(err, errTierObjectInUse) {
+						versionsFound++
+					}
+				}
 			}); err != nil {
 				return err
 			}

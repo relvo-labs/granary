@@ -567,7 +567,7 @@ func TestDecommissionPartialDeleteMarker(t *testing.T) {
 			}
 			return drive
 		})
-		if moved, err := f.z.healMovedDeleteMarker(t.Context(), bucket, marker, versions[1].id); !moved || !isErrWriteQuorum(err) {
+		if moved, err := f.z.healMovedDeleteMarker(t.Context(), f.source, bucket, marker, versions[1].id); !moved || !isErrWriteQuorum(err) {
 			t.Errorf("moved %t with error %v, want no write quorum", moved, err)
 		}
 		restore()
