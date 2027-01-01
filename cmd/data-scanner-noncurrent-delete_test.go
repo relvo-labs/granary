@@ -487,7 +487,7 @@ func TestScannerNoncurrentPoolWriteQuorum(t *testing.T) {
 				got := f.report(t, func() {
 					deleteObjectVersions(t.Context(), f.obj, f.bucket,
 						[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: version}}},
-						[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+						[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
 				})
 				// Clients get the same result as before.
 				_, errs := f.obj.DeleteObjects(t.Context(), f.bucket, []ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: byClient}}}, ObjectOptions{Versioned: true})
@@ -533,7 +533,7 @@ func TestScannerNoncurrentMissingInOnePool(t *testing.T) {
 					return f.report(t, func() {
 						deleteObjectVersions(t.Context(), f.obj, f.bucket,
 							[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: versionID}}},
-							[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+							[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
 					})
 				}
 
@@ -592,7 +592,7 @@ func TestDeleteObjectVersionsWithoutLock(t *testing.T) {
 			got := f.report(t, func() {
 				deleteObjectVersions(ctx, f.obj, f.bucket,
 					[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: version}}},
-					[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+					[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
 			})
 			f.assertVersions(t, version, current)
 			got.assertRemoved(t)
@@ -645,7 +645,9 @@ func TestScannerNoncurrentUnknownBucketLock(t *testing.T) {
 			for i := range toDel {
 				toDel[i] = ObjectToDelete{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: mustGetUUID()}}
 			}
-			got = f.report(t, func() { deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel))) })
+			got = f.report(t, func() {
+				deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel)), true)
+			})
 			got.assertRemoved(t)
 			if len(got.traces) != len(toDel) {
 				t.Errorf("%d versions with a trace, want %d", len(got.traces), len(toDel))
@@ -697,7 +699,7 @@ func TestDeleteObjectVersionsSplit(t *testing.T) {
 				}
 			}
 
-			got := f.report(t, func() { deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, events) })
+			got := f.report(t, func() { deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, events, true) })
 			f.assertVersions(t, left...)
 			got.assertRemoved(t, slices.Collect(maps.Keys(rules))...)
 			if !maps.Equal(got.audits, rules) {
@@ -760,7 +762,7 @@ func TestDeleteObjectVersionsNTP(t *testing.T) {
 		}
 		current, _ = f.put(t, f.nextOpts())
 		return f, ids, current, func() {
-			deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel)))
+			deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel)), true)
 		}
 	}
 	retention := func(d time.Duration) map[string]string {

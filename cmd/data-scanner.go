@@ -1156,7 +1156,10 @@ eventLoop:
 	}
 
 	if len(toDel) > 0 {
-		globalExpiryState.enqueueNoncurrentVersions(i.bucket, toDel, noncurrentEvents)
+		// The latest version is only selected if it is a delete marker and
+		// there are no others.
+		noncurrent := !objOpts[0].ExpiredObjectDeleteMarker()
+		globalExpiryState.enqueueNoncurrentVersions(i.bucket, toDel, noncurrentEvents, noncurrent)
 	}
 	i.alertExcessiveVersions(remainingVersions, cumulativeSize)
 }

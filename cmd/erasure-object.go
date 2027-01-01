@@ -1897,8 +1897,9 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 }
 
 // evalRetentionForDelete reads the version that deleting object would remove and
-// calls opts.EvalRetentionBypassFn for it. The object must be locked by the
-// caller. It returns whether there is anything to delete.
+// calls opts.EvalRetentionBypassFn for it, if set. The object must be locked by
+// the caller. It returns whether there is anything to delete, and whether that
+// version is known to be noncurrent because there is a newer one.
 //
 // It is called for the copy of every drive, because reading the version picks
 // one of them and that drive may have missed an update of the retention or
@@ -1912,7 +1913,7 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 //
 // Unlike getObjectInfo this never removes or heals dangling versions, and tells
 // them apart from missing ones.
-func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found, noncurrent bool, err error) {
 	versioned := opts.Versioned
 	if opts.PrefixEnabledFn != nil {
 		versioned = opts.PrefixEnabledFn(object.ObjectName)
@@ -1920,7 +1921,7 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	versionID := object.VersionID
 	if versionID == "" {
 		if versioned {
-			return true, nil // only adds a delete marker
+			return true, false, nil // only adds a delete marker
 		}
 		versionID = nullVersionID
 	}
@@ -1930,7 +1931,7 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
 	copies := countErrs(errs, nil)
 	if missing > len(disks)/2 && copies == 0 {
-		return false, nil
+		return false, false, nil
 	}
 
 	pick := func(quorum int) error {
@@ -1955,7 +1956,20 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
 			err = errErasureReadQuorum // some drives have it
 		}
-		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+		return false, false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+	}
+
+	// Drives that missed a newer version present this one as the latest. This
+	// doesn't matter if the others are a majority. Free versions don't count.
+	var latest int
+	for i, fi := range metaArr {
+		if errs[i] == nil && fi.IsLatest {
+			latest++
+		}
+	}
+	noncurrent = latest == 0 || copies-latest > len(disks)/2
+	if opts.EvalRetentionBypassFn == nil {
+		return true, noncurrent, nil
 	}
 
 	for i, fi := range metaArr {
@@ -1968,13 +1982,13 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		}
 		cerr := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
 		if errors.As(cerr, &ObjectLocked{}) {
-			return true, cerr
+			return true, noncurrent, cerr
 		}
 		if err == nil {
 			err = cerr
 		}
 	}
-	return true, err
+	return true, noncurrent, err
 }
 
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {
