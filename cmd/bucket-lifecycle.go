@@ -25,7 +25,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -359,54 +358,59 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 			case jentry:
 				transitionLogIf(es.ctx, deleteObjectFromRemoteTier(es.ctx, v.ObjName, v.VersionID, v.TierName))
 			case freeVersionTask:
-				oi := v.ObjectInfo
-				traceFn := globalLifecycleSys.trace(oi)
-				if !oi.TransitionedObject.FreeVersion {
-					// nothing to be done
-					continue
-				}
-
-				ignoreNotFoundErr := func(err error) error {
-					switch {
-					case isErrVersionNotFound(err), isErrObjectNotFound(err):
-						return nil
-					}
-					return err
-				}
-				// This free version was read from a single disk. Keep it
-				// for a later attempt unless the removal of the version
-				// it stands for is known to be committed.
-				err := checkTierObjectUnreferenced(es.ctx, es.objAPI, oi)
-				if err != nil {
-					transitionLogIf(es.ctx, err)
-					traceFn(ILMFreeVersionDelete, nil, err)
-					continue
-				}
-
-				// Remove the remote object
-				err = deleteObjectFromRemoteTier(es.ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
-				if ignoreNotFoundErr(err) != nil {
-					transitionLogIf(es.ctx, err)
-					traceFn(ILMFreeVersionDelete, nil, err)
-					continue
-				}
-
-				// Remove this free version
-				_, err = es.objAPI.DeleteObject(es.ctx, oi.Bucket, oi.Name, ObjectOptions{
-					VersionID:        oi.VersionID,
-					InclFreeVersions: true,
-				})
-				if err == nil {
-					auditLogLifecycle(es.ctx, oi, ILMFreeVersionDelete, nil, traceFn)
-				}
-				if ignoreNotFoundErr(err) != nil {
-					transitionLogIf(es.ctx, err)
-				}
+				transitionLogIf(es.ctx, expireFreeVersion(es.ctx, es.objAPI, v.ObjectInfo))
 			default:
 				bugLogIf(es.ctx, fmt.Errorf("Invalid work type - %v", v))
 			}
 		}
 	}
+}
+
+// errTierObjectInUse is returned if a version still refers to a remote object.
+var errTierObjectInUse = errors.New("another version uses it")
+
+// expireFreeVersion removes the remote object tracked by the free version oi, and
+// then the free version. It returns an error if the free version must be kept for
+// a later attempt.
+func expireFreeVersion(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo) error {
+	if !oi.TransitionedObject.FreeVersion {
+		// nothing to be done
+		return nil
+	}
+	traceFn := globalLifecycleSys.trace(oi)
+
+	ignoreNotFoundErr := func(err error) error {
+		switch {
+		case isErrVersionNotFound(err), isErrObjectNotFound(err):
+			return nil
+		}
+		return err
+	}
+	// This free version was read from a single disk. Keep it
+	// for a later attempt unless the removal of the version
+	// it stands for is known to be committed.
+	err := checkTierObjectUnreferenced(ctx, objAPI, oi)
+	if err != nil {
+		traceFn(ILMFreeVersionDelete, nil, err)
+		return err
+	}
+
+	// Remove the remote object
+	err = deleteObjectFromRemoteTier(ctx, oi.TransitionedObject.Name, oi.TransitionedObject.VersionID, oi.TransitionedObject.Tier)
+	if ignoreNotFoundErr(err) != nil {
+		traceFn(ILMFreeVersionDelete, nil, err)
+		return err
+	}
+
+	// Remove this free version
+	_, err = objAPI.DeleteObject(ctx, oi.Bucket, oi.Name, ObjectOptions{
+		VersionID:        oi.VersionID,
+		InclFreeVersions: true,
+	})
+	if err == nil {
+		auditLogLifecycle(ctx, oi, ILMFreeVersionDelete, nil, traceFn)
+	}
+	return ignoreNotFoundErr(err)
 }
 
 // checkTierObjectUnreferenced returns nil only if no version of the object can
@@ -427,6 +431,9 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 // same content, see findFileInfoInQuorum. To rule that out, versions on the
 // disks without reference must have the same modification time on more than half
 // of the disks. Without parity the quorum is all disks, so all are needed.
+//
+// The error is errTierObjectInUse if more than half of the disks of a pool have
+// the same version referring to the remote object.
 func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo) error {
 	z, ok := objAPI.(*erasureServerPools)
 	if !ok {
@@ -452,16 +459,24 @@ func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi Obj
 		raw, errs := readAllRawFileInfo(ctx, disks, oi.Bucket, object, false)
 		var unreferenced int
 		versions := make(map[versionKey]int)
+		references := make(map[versionKey]int)
 		for i := range disks {
 			switch {
 			case errs[i] == nil:
 				fivs, err := getFileInfoVersions(raw[i].Buf, oi.Bucket, object, false)
-				if err == nil && !slices.ContainsFunc(fivs.Versions, func(fi FileInfo) bool {
-					return fi.TransitionedObjName == oi.TransitionedObject.Name && fi.TransitionTier == oi.TransitionedObject.Tier
-				}) {
-					unreferenced++
+				if err == nil {
+					referenced := false
 					for _, fi := range fivs.Versions {
-						versions[versionKey{fi.VersionID, fi.ModTime.UnixNano()}]++
+						if fi.TransitionedObjName == oi.TransitionedObject.Name && fi.TransitionTier == oi.TransitionedObject.Tier {
+							referenced = true
+							references[versionKey{fi.VersionID, fi.ModTime.UnixNano()}]++
+						}
+					}
+					if !referenced {
+						unreferenced++
+						for _, fi := range fivs.Versions {
+							versions[versionKey{fi.VersionID, fi.ModTime.UnixNano()}]++
+						}
 					}
 				}
 				metaDataPoolPut(raw[i].Buf)
@@ -481,6 +496,11 @@ func checkTierObjectUnreferenced(ctx context.Context, objAPI ObjectLayer, oi Obj
 			confirmed = unreferenced > len(disks)/2
 			for _, count := range versions {
 				confirmed = confirmed && count > len(disks)/2
+			}
+		}
+		for _, count := range references {
+			if count > len(disks)/2 {
+				return fmt.Errorf("Keeping remote object of %s/%s on tier %s: %w", oi.Bucket, oi.Name, oi.TransitionedObject.Tier, errTierObjectInUse)
 			}
 		}
 		if !confirmed {

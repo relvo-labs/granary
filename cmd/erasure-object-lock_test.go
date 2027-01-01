@@ -136,7 +136,11 @@ func newObjectLockFixture(t *testing.T, nodes [][][]int) *objectLockFixture {
 // number of sets by pool.
 func newLocalLockFixture(t *testing.T, sets ...int) *objectLockFixture {
 	t.Helper()
-	const drivesPerSet = 4
+	return newLocalLockFixtureWithDrives(t, 4, sets...)
+}
+
+func newLocalLockFixtureWithDrives(t *testing.T, drivesPerSet int, sets ...int) *objectLockFixture {
+	t.Helper()
 	var pools EndpointServerPools
 	var dirs []string
 	for poolIdx, setCount := range sets {

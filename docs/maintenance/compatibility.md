@@ -658,9 +658,10 @@ versions in buckets with Object Lock until that is done.
 ## Lifecycle expiration keeps the current version
 
 Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
-noncurrent versions no longer apply to the current version of an object. Earlier
-releases could delete it permanently, or move it to a tier. This could happen in
-buckets with versioning and a rule for noncurrent versions, in two cases:
+noncurrent versions no longer apply to the current version of an object, with the
+exceptions below. Earlier releases could delete it permanently, or move it to a
+tier. This could happen in buckets with versioning and a rule for noncurrent
+versions, in two cases:
 
 - The latest version was in a remote tier and was deleted by its version ID.
   Until its content is removed from the tier, the server keeps an internal
@@ -668,7 +669,16 @@ buckets with versioning and a rule for noncurrent versions, in two cases:
   the current one again, but was treated as noncurrent.
 - The newer versions of an object were deleted between the scan and the
   expiration, or the scanned drive had missed their deletion. This doesn't need
-  a tier.
+  a tier. Only the deletion is prevented in this case: the version can still be
+  moved to a tier, where it stays readable.
+
+One case remains, also without a tier. If the latest version was deleted by its ID
+and this deletion is still to be replicated, for example because the target is
+offline, the version before it can still expire as noncurrent. It is then missing
+once the replication is complete, see
+[issue #294](https://github.com/relvo-labs/granary/issues/294). Until this is fixed,
+don't delete the latest version by its ID in buckets that replicate such deletions
+while the target is offline, or disable the rules for noncurrent versions.
 
 No configuration is needed. **Versions that were already deleted do not come
 back**, and if their content was in a tier, it was removed there, too. Restore
@@ -698,9 +708,9 @@ Rules can apply at another time than before:
   all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
   for those with Object Lock. Each drive reads the metadata of an object once for
   up to 1000 versions. A version is kept for the next scan if too few drives can
-  be read to tell, or if some drives have missed it and others the newer version;
-  then it expires once they are healed. ILM traces show versions that are kept
-  because they are the current one.
+  be read to tell. If all drives can be read, but have missed different versions
+  of the object, it can be kept until the object is healed. ILM traces show
+  versions that are kept because they are the current one.
 
 Each server expires the versions it finds on its own drives, so the current
 version can be deleted until all servers are upgraded. Until then, don't delete
@@ -1274,3 +1284,73 @@ Object Lock settings and replicated lifecycle expiry rules.
   there.
 - Upgrade all sites. An older release still uses the old rules for its own
   repairs, and does not report when it removed tags, encryption or quota.
+
+## Decommission keeps tiered versions that can't be moved
+
+Before [issue #286](https://github.com/relvo-labs/granary/issues/286), a
+decommission counted a version whose content is in a remote tier as moved even if
+that failed, for example because the other pools had no space or too few drives
+online. It then removed the version from the source, and the object was lost
+although its content was still in the tier. Now the move is tried three times like
+for other versions. If it still fails, it is counted as failed, the object stays in
+the source and the decommission ends as failed.
+
+- Correct the cause, then start the decommission again with
+  `mc admin decommission start`. A failed decommission also starts again some
+  minutes after a restart of the server. Don't remove a pool before its
+  decommission is complete.
+- Starting it again works also if a server has drives in several pools
+  ([issue #289](https://github.com/relvo-labs/granary/issues/289)). Before, it could
+  fail with `Storage resources are insufficient for the write operation
+  .minio.sys/config/`.
+- Repeating a decommission or a rebalance no longer removes delete markers that were
+  already moved. Before, a deleted object could be read again afterwards. The
+  replication state of the marker in the other pool is kept, so a marker can be sent
+  to another site once more. If the other pool can't be read, the source is kept: a
+  decommission counts a failure, and a rebalance logs the error.
+- If the other pool has a different version with the version ID of a delete marker, a
+  decommission fails and the source is kept, also when it is repeated. The log has the
+  pool and the version ID. This is not expected. Compare both versions and decide which
+  one to remove.
+- **Don't upload objects again before the repeated decommission is complete** if
+  their bucket has no versioning or it is suspended. The older content that is still
+  in the source can replace the new one, see
+  [issue #230](https://github.com/relvo-labs/granary/issues/230).
+- If a tiered version was stored on some drives only, listings of versions can show
+  additional delete markers for it. They are records for the cleanup of the tier and
+  don't hide the object.
+- Versions that were lost before the upgrade don't come back. If a pool was
+  decommissioned that had tiered objects, compare them with a replica, a backup or
+  the records of the application, and keep the content of the tier until then.
+
+### Deleted versions whose content is still in a tier
+
+When a tiered version is deleted, a record of its content stays in the pool until the
+scanner has removed the content from the tier. Before
+[issue #288](https://github.com/relvo-labs/granary/issues/288), a decommission or a
+rebalance created a delete marker in the other pool for it. This hid older versions,
+and the content stayed in the tier. With a lifecycle rule for noncurrent versions, the
+version before the deleted one could also be lost. Now the content is removed from the
+tier before the object is removed from the source, unless another version uses it.
+
+- If this fails, for example because the tier can't be reached or some drives are
+  offline, a decommission counts a failure, keeps the object in the source and ends as
+  failed. The versions of the object are moved nevertheless. Start the decommission
+  again when the tier is available. A rebalance logs the error and leaves the whole
+  object in its pool, where the scanner tries it again.
+- **If a tier is offline, make it available before you start a decommission or a
+  rebalance.** Each object with such a record tries to reach the tier, so many of them
+  can slow it down.
+- A decommission also fails if the tier was removed from the configuration. Add it again
+  with the same name and target, then start the decommission again.
+- **Delete markers that were created by earlier releases are not repaired.** Such an
+  object can't be read although only a newer version was deleted. The time of the
+  marker is when that version was uploaded, not when it was deleted. Compare the
+  object with a replica, a backup or the records of the application. Only if the
+  marker is wrong, delete it with its version ID. The older version can then be
+  read again. Content of such versions in the tier is no longer removed by the server.
+
+**This does not make a decommission safe.** It can still lose versions or changes,
+see [issue #204](https://github.com/relvo-labs/granary/issues/204),
+[issue #230](https://github.com/relvo-labs/granary/issues/230) and
+[issue #277](https://github.com/relvo-labs/granary/issues/277).

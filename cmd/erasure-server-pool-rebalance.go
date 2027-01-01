@@ -610,8 +610,15 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				return
 			}
 
-			fivs, err := entry.fileInfoVersions(bucket)
+			fivs, err := versionsToMove(entry, bucket)
 			if err != nil {
+				return
+			}
+
+			// The scanner continues to do this here, so there is no need to move
+			// the object before.
+			if err = z.expireFreeVersions(ctx, bucket, fivs); err != nil {
+				rebalanceLogIf(ctx, err)
 				return
 			}
 
@@ -657,15 +664,16 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 						bucket,
 						version.Name,
 						ObjectOptions{
-							Versioned:         true,
-							VersionID:         versionID,
-							MTime:             version.ModTime,
-							DeleteReplication: version.ReplicationState,
-							SrcPoolIdx:        poolIdx,
-							DataMovement:      true,
-							DeleteMarker:      true, // make sure we create a delete marker
-							SkipRebalancing:   true, // make sure we skip the decommissioned pool
-							NoAuditLog:        true,
+							Versioned:          true,
+							VersionID:          versionID,
+							MTime:              version.ModTime,
+							DeleteReplication:  version.ReplicationState,
+							SrcPoolIdx:         poolIdx,
+							DataMovement:       true,
+							DeleteMarker:       true, // make sure we create a delete marker
+							SkipRebalancing:    true, // make sure we skip the source pool
+							SkipDecommissioned: true, // as for other versions
+							NoAuditLog:         true,
 						})
 					// This can happen when rebalance stop races with ongoing rebalance workers.
 					// These rebalance failures can be ignored.

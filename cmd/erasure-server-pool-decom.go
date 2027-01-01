@@ -18,11 +18,13 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/http"
 	"slices"
@@ -706,6 +708,147 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 	return err
 }
 
+// versionsToMove returns the versions of an object that have to be moved to another
+// pool, and its free versions apart from them. These are only records of content to
+// be removed from a tier, and not delete markers. The version after them may be the
+// latest one.
+func versionsToMove(entry metaCacheEntry, bucket string) (FileInfoVersions, error) {
+	fivs, err := getFileInfoVersions(entry.metadata, bucket, entry.name, false)
+	if err != nil || len(fivs.FreeVersions) == 0 {
+		return fivs, err
+	}
+	var successor time.Time
+	for i := range fivs.Versions {
+		fivs.Versions[i].IsLatest = i == 0
+		fivs.Versions[i].SuccessorModTime = successor
+		successor = fivs.Versions[i].ModTime
+	}
+	return fivs, nil
+}
+
+// expireFreeVersions removes the content of deleted versions from their tier, before
+// the records of it are removed with the object. It returns an error if a record is
+// still needed. This isn't the case if another version uses the content, as deleting
+// that one creates a new record.
+func (z *erasureServerPools) expireFreeVersions(ctx context.Context, bucket string, fivs FileInfoVersions) error {
+	for _, version := range fivs.FreeVersions {
+		if err := expireFreeVersion(ctx, z, version.ToObjectInfo(bucket, version.Name, true)); err != nil && !errors.Is(err, errTierObjectInUse) {
+			return fmt.Errorf("unable to remove the content of a deleted version of %s/%s from tier %s: %w", bucket, version.Name, version.TransitionTier, err)
+		}
+	}
+	return nil
+}
+
+// keepMovedDeleteMarker returns whether a pool to which a delete marker is moved
+// already has it, because the object was moved before but not removed from the source.
+// The caller holds the write lock of the object, so this doesn't change before the
+// marker is stored. Drives that have the marker keep it then, see DeleteObject of
+// erasureObjects, so it doesn't matter if it is only found on too few of them.
+//
+// The marker may be on some drives only, so it is healed. An error is returned if there
+// is no write quorum for it, if a pool can't be read and no other one has the marker, or
+// if there is another version with the same ID. The source must be kept then.
+//
+// The marker in the other pool can have another replication state, as only one of them
+// is updated. Its state is kept for every target that it has, so the worst case is that
+// the marker is sent again. Requests of the source for other targets are added.
+func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, object string, opts ObjectOptions) (bool, error) {
+	var (
+		dst    *erasureSets
+		got    ObjectInfo
+		dstErr error
+	)
+	srcPurge := opts.VersionPurgeStatus()
+	// conflicts returns whether the marker can't be stored in place of a version with
+	// the same ID. A null version is replaced, but not together with the request to
+	// remove it from the other site, or to remove the one that replaces it.
+	conflicts := func(marker bool, modTime time.Time, purgeStatus string) bool {
+		if opts.VersionID == nullVersionID {
+			return marker && !modTime.Equal(opts.MTime) && (purgeStatus != "" || srcPurge != "")
+		}
+		return !marker || !modTime.Equal(opts.MTime) || srcPurge == replication.VersionPurgeComplete
+	}
+	for idx, pool := range z.serverPools {
+		// The pools that are not written to
+		if idx == opts.SrcPoolIdx || opts.SkipDecommissioned && z.IsSuspended(idx) || opts.SkipRebalancing && z.IsPoolRebalancing(idx) {
+			continue
+		}
+		drives := pool.getHashedSet(object).getDisks()
+		_, errs := readAllFileInfo(ctx, drives, "", bucket, object, opts.VersionID, false, false)
+		if isAllNotFound(errs) {
+			continue
+		}
+		// This removes the version if it is dangling.
+		oi, err := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, holdsSetLock: true, NoAuditLog: true})
+		conflict := false
+		switch {
+		case isErrObjectNotFound(err) || isErrVersionNotFound(err):
+			versions, errs := readAllFileInfo(ctx, drives, "", bucket, object, opts.VersionID, false, false)
+			for i, fi := range versions {
+				conflict = conflict || errs[i] == nil && conflicts(fi.Deleted, fi.ModTime, fi.ReplicationState.VersionPurgeStatusInternal)
+			}
+		case err != nil && !oi.DeleteMarker:
+			dstErr = err
+		case oi.DeleteMarker && oi.ModTime.Equal(opts.MTime):
+			dst, got = pool, oi
+		default:
+			conflict = conflicts(oi.DeleteMarker, oi.ModTime, oi.VersionPurgeStatusInternal)
+		}
+		if conflict {
+			dstErr = fmt.Errorf("pool %d has another version %s of %s/%s", idx, opts.VersionID, bucket, object)
+		}
+		if dst != nil {
+			break
+		}
+	}
+	if dst == nil {
+		return false, dstErr
+	}
+
+	res, err := dst.getHashedSet(object).healObjectWithLock(ctx, bucket, object, opts.VersionID, madmin.HealOpts{NoLock: true}, true, false)
+	if err != nil {
+		return true, err
+	}
+	stored := 0
+	for _, drive := range res.After.Drives {
+		if drive.State == madmin.DriveStateOk {
+			stored++
+		}
+	}
+	if stored < len(res.After.Drives)/2+1 {
+		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
+	}
+
+	// Healing stores the marker without its state, so requests are stored afterwards.
+	state := &opts.DeleteReplication
+	state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
+	state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
+	state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
+	state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
+	status, purge := opts.DeleteMarkerReplicationStatus(), opts.VersionPurgeStatus()
+	if status == replication.Pending || status == replication.Failed || purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed {
+		if _, err := dst.DeleteObject(ctx, bucket, object, opts); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// mergeReplicationTargets adds the targets of src that dst doesn't have to dst. Both
+// are internal replication or purge states. States in the old format have no targets.
+func mergeReplicationTargets(dst, src string) string {
+	merged, dstTargets := replicationStatusesMap(src), replicationStatusesMap(dst)
+	if len(merged) == 0 || dst != "" && len(dstTargets) == 0 {
+		return cmp.Or(dst, src)
+	}
+	maps.Copy(merged, dstTargets)
+	var sb strings.Builder
+	for _, arn := range slices.Sorted(maps.Keys(merged)) {
+		fmt.Fprintf(&sb, "%s=%s;", arn, merged[arn])
+	}
+	return sb.String()
+}
+
 // versionsSorter sorts FileInfo slices by version.
 //
 //msgp:ignore versionsSorter
@@ -828,7 +971,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				return
 			}
 
-			fivs, err := entry.fileInfoVersions(bi.Name)
+			fivs, err := versionsToMove(entry, bi.Name)
 			if err != nil {
 				return
 			}
@@ -921,13 +1064,16 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 							if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
 								ignore = true
 								stopFn(0, nil)
+								break
 							}
-						}
-						if !ignore {
+							// The source must be kept, it has the only metadata.
 							stopFn(version.Size, err)
-							failure = err != nil
+							failure = true
 							decomLogIf(ctx, err)
+							continue
 						}
+						stopFn(version.Size, nil)
+						failure = false
 						break
 					}
 					gr, err := set.GetObjectNInfo(ctx,
@@ -996,8 +1142,19 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				decommissioned++
 			}
 
-			// if all versions were decommissioned, then we can delete the object versions.
-			if decommissioned == len(fivs.Versions) {
+			// Also do this if versions are left, like the scanner. A delete marker
+			// that can't be moved doesn't prevent that the decommission completes.
+			freeErr := z.expireFreeVersions(ctx, bi.Name, fivs)
+			if freeErr != nil {
+				decomLogIf(ctx, freeErr)
+				z.poolMetaMutex.Lock()
+				z.poolMeta.CountItem(idx, 0, true)
+				z.poolMetaMutex.Unlock()
+			}
+
+			// if all versions were decommissioned, then we can delete the object versions,
+			// unless the source has the only record of content to be removed from a tier.
+			if decommissioned == len(fivs.Versions) && freeErr == nil {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
 				_, err := set.DeleteObject(ctx,
 					bi.Name,
@@ -1203,7 +1360,7 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 					return
 				}
 
-				fivs, err := entry.fileInfoVersions(bi.Name)
+				fivs, err := versionsToMove(entry, bi.Name)
 				if err != nil {
 					return
 				}
@@ -1223,6 +1380,14 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 				}
 
 				versionsFound += len(fivs.Versions) - ignored
+
+				// A version can be deleted after its object was moved.
+				for _, version := range fivs.FreeVersions {
+					err := checkTierObjectUnreferenced(ctx, z, version.ToObjectInfo(bi.Name, version.Name, true))
+					if !errors.Is(err, errTierObjectInUse) {
+						versionsFound++
+					}
+				}
 			}); err != nil {
 				return err
 			}
@@ -1515,11 +1680,10 @@ func (z *erasureServerPools) StartDecommission(ctx context.Context, indices ...i
 		pathJoin(minioMetaBucket, minioConfigPrefix),
 		pathJoin(minioMetaBucket, bucketMetaPrefix),
 	} {
-		var bucketExists BucketExists
-		if err = z.MakeBucket(ctx, metaBucket, MakeBucketOptions{}); err != nil {
-			if !errors.As(err, &bucketExists) {
-				return err
-			}
+		// A decommission that failed has removed them from its pool only, so they
+		// may exist on some of the drives of a server.
+		if err = z.s3Peer.MakeBucket(ctx, metaBucket, MakeBucketOptions{ForceCreate: true}); err != nil {
+			return err
 		}
 	}
 
