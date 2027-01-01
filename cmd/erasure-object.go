@@ -969,7 +969,10 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 	if err != nil {
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
-		if totalResp == er.setDriveCount && !opts.KeepDangling && shouldCheckForDangling(err, errs, bucket) {
+		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
+			// With KeepDangling, healing removes the version. If it was not queued
+			// for that, requests would fail until something else reads it.
+			opts.holdsSetLock = opts.holdsSetLock && !opts.KeepDangling
 			_, derr := er.deleteIfDangling(context.Background(), bucket, object, metaArr, errs, nil, opts)
 			if derr == nil {
 				if opts.VersionID != "" {
@@ -2532,7 +2535,7 @@ func (er erasureObjects) TransitionObject(ctx context.Context, bucket, object st
 	}
 
 	if fi.XLV1 {
-		if _, err = er.healObjectWithLock(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}, opts.holdsSetLock); err != nil {
+		if _, err = er.healObjectWithLock(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}, opts.holdsSetLock, false); err != nil {
 			return err
 		}
 		// Fetch FileInfo again. HealObject migrates object the latest

@@ -149,7 +149,8 @@ type ObjectOptions struct {
 	// copy in all pools before it deletes anything, if the bucket has Object Lock.
 	// Only set for deletes sent by replication.
 	EvalRetentionAllPools bool
-	// KeepDangling keeps dangling versions that would be removed while reading them.
+	// KeepDangling leaves dangling versions to healing, instead of removing them
+	// while reading them.
 	KeepDangling bool
 
 	// holdsSetLock is set by whoever has locked the object on the nodes of its
