@@ -17,6 +17,7 @@ import (
 
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
 	"github.com/relvo-labs/granary/internal/bucket/replication"
+	"github.com/relvo-labs/granary/internal/bucket/versioning"
 )
 
 const (
@@ -401,6 +402,90 @@ func TestRequestExpiryReads(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// setVersioning sets the versioning state of the bucket without a request.
+func (f *noncurrentLockFixture) setVersioning(t *testing.T, config versioning.Versioning) {
+	t.Helper()
+	meta, err := globalBucketMetadataSys.Get(f.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.versioningConfig = &config
+	globalBucketMetadataSys.Set(f.bucket, meta)
+}
+
+// A bucket that isn't versioned anymore can still have a version with a pending deletion,
+// so expiry must look for one there (#294).
+func TestExpiryPurgePendingNotVersioned(t *testing.T) {
+	b := newNoncurrentLockBackend(t)
+	for _, state := range []struct {
+		name   string
+		config versioning.Versioning
+	}{
+		{"enabled", versioning.Versioning{Status: versioning.Enabled}},
+		{"suspended", versioning.Versioning{Status: versioning.Suspended}},
+		{"excluded", versioning.Versioning{Status: versioning.Enabled, ExcludedPrefixes: []versioning.ExcludedPrefix{{Prefix: "*"}}}},
+	} {
+		for _, test := range []struct{ rule, action string }{
+			{purgeRuleDays, "DeleteAction"},
+			{purgeRuleAll, "DeleteAllVersionsAction"},
+		} {
+			for _, kind := range []string{"local", "null"} {
+				t.Run(fmt.Sprintf("%s/%s/%s", state.name, test.action, kind), func(t *testing.T) {
+					f := newPurgeFixture(t, b, false, false, test.rule)
+					ids := f.putKinds(t, kind, "local")
+					f.setVersioning(t, state.config)
+					if got, want := globalBucketVersioningSys.PrefixEnabled(f.bucket, noncurrentLockObject), state.name == "enabled"; got != want {
+						t.Fatalf("setup: versioned %v, want %v", got, want)
+					}
+					queued := expireAfter(t, f.obj, func() {
+						f.s3OK(t, http.MethodGet, "", url.Values{"versions": {""}}, "")
+					}, func() {
+						f.purge(t, ids[1], replication.VersionPurgePending)
+					})
+					if want := []string{test.action + " " + ids[1]}; !slices.Equal(queued, want) {
+						t.Fatalf("setup: queued %v, want %v", queued, want)
+					}
+					f.assertVersions(t, ids[1], ids[0])
+				})
+			}
+		}
+	}
+}
+
+// Without versioning, no deletion can be pending, so that expiry must not read all
+// versions once more than it did before.
+func TestExpiryReadsUnversioned(t *testing.T) {
+	b := newNoncurrentLockBackend(t)
+	for _, test := range []struct {
+		rule, kind, want string
+		max              int64
+	}{
+		{purgeRuleDays, "null", "DeleteAction ", 2},
+		{purgeRuleDays, "null tiered", "DeleteAction ", 2},
+		{purgeRuleAll, "null", "DeleteAllVersionsAction ", 1},
+		{purgeRuleAll, "null tiered", "DeleteAllVersionsAction ", 2},
+	} {
+		t.Run(test.want+test.kind, func(t *testing.T) {
+			f := newPurgeFixture(t, b, false, false, test.rule)
+			f.setVersioning(t, versioning.Versioning{})
+			f.add(t, test.kind)
+			var queued []string
+			reads := f.countReads(noncurrentLockObject, func() {
+				queued = expireAfter(t, f.obj, func() {
+					f.s3OK(t, http.MethodGet, "", url.Values{"versions": {""}}, "")
+				}, nil)
+			})
+			if !slices.Equal(queued, []string{test.want}) {
+				t.Fatalf("setup: queued %q, want %q", queued, test.want)
+			}
+			f.assertVersions(t)
+			if got := slices.Max(reads); got > test.max {
+				t.Errorf("the disks read the metadata %v times, want %d at most", reads, test.max)
+			}
+		})
 	}
 }
 

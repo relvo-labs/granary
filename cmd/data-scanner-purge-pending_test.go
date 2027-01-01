@@ -770,6 +770,44 @@ func TestGetFileInfoVersionsPurgePending(t *testing.T) {
 	}
 }
 
+// A rebalance counts an object once, although all versions down to the first one without
+// a pending deletion are the latest. Without such a version, it is not counted.
+func TestRebalanceStatsPurgePending(t *testing.T) {
+	b := newNoncurrentLockBackend(t)
+	for _, test := range []struct {
+		kinds []string
+		want  uint64
+	}{
+		{[]string{"local"}, 1},
+		{[]string{"local", "local", "marker"}, 1},
+		{[]string{"local", "~local"}, 1},
+		{[]string{"local", "!marker"}, 1},
+		{[]string{"local", "marker", "~local", "!local"}, 1},
+		{[]string{"local", "~local", "local"}, 1},
+		{[]string{"~local", "!marker"}, 0},
+	} {
+		t.Run(fmt.Sprint(test.kinds), func(t *testing.T) {
+			f := newPurgeFixture(t, b, false, false, freeVersionRuleExpire)
+			f.putKinds(t, test.kinds...)
+			raw, err := f.sets.sets[0].getDisks()[0].ReadXL(t.Context(), f.bucket, noncurrentLockObject, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			versions, err := getFileInfoVersions(raw.Buf, f.bucket, noncurrentLockObject, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stats rebalanceStats
+			for _, fi := range versions.Versions {
+				stats.update(f.bucket, fi)
+			}
+			if stats.NumObjects != test.want || stats.NumVersions != uint64(len(test.kinds)) {
+				t.Errorf("counted %d objects and %d versions, want %d and %d", stats.NumObjects, stats.NumVersions, test.want, len(test.kinds))
+			}
+		})
+	}
+}
+
 // Metadata that can't be used must not help to delete a version.
 func TestReadObjectVersionsUnusable(t *testing.T) {
 	f := newPurgeFixture(t, newNoncurrentLockBackend(t), false, false, freeVersionRuleExpire)
