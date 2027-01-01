@@ -342,3 +342,35 @@ func TestDeleteMarkerStateOnNewDrives(t *testing.T) {
 		}
 	})
 }
+
+// TestHealDrivesObjectPurgePending verifies the same for object versions whose deletion
+// waits to be replicated. They are not restored on a healed drive. Tiered ones are
+// stored as delete markers there, which must not count as real ones.
+func TestHealDrivesObjectPurgePending(t *testing.T) {
+	forEachHealFreeVersionFixture(t, func(t *testing.T, f *healFreeVersionFixture) {
+		for _, rule := range []string{freeVersionRuleExpire, purgeRuleDelMarker} {
+			for _, kinds := range [][]string{{"local", "~local"}, {"local", "!tiered"}, {"tiered", "~tiered"}} {
+				for _, way := range healWays[1:3] {
+					t.Run(fmt.Sprintf("%s/%v/%s", rule[1:10], kinds, way.name), func(t *testing.T) {
+						bucket, object, versions := f.putPurgePending(t, rule, kinds...)
+						queued := expireAfter(t, f.z, func() {
+							for i := range f.drives {
+								f.lose(t, bucket, object, i)
+								way.do(t, f, bucket, object, []int{i})
+							}
+							for i := range f.drives {
+								healWays[0].do(t, f, bucket, object, []int{i})
+							}
+							f.s3(t, http.MethodGet, bucket, object, url.Values{"versionId": {versions[0].id}}, nil, "")
+							f.s3(t, http.MethodGet, bucket, "", url.Values{"versions": {""}}, nil, "")
+						}, nil)
+						if len(queued) != 0 {
+							t.Errorf("queued %v", queued)
+						}
+						f.assertContent(t, bucket, object, versions[0].id, versions[0].content)
+					})
+				}
+			}
+		}
+	})
+}
