@@ -34,16 +34,28 @@ func newHealFreeVersionFixture(t *testing.T, lf *objectLockFixture, parity int) 
 	pf := newPartialUploadFixture(t, lf, parity)
 	f := &healFreeVersionFixture{newTieredMoveFixture(t, newSourcePoolFixture(pf)), parity}
 
-	prevState, prevRoutine, prevExpiry, prevErasure := globalBackgroundHealState, globalBackgroundHealRoutine, globalExpiryState, globalIsErasure
+	// The background healing of other tests would take the work.
+	prevRoutine, prevExpiry, prevErasure := globalBackgroundHealRoutine, globalExpiryState, globalIsErasure
 	t.Cleanup(func() {
-		globalBackgroundHealState, globalBackgroundHealRoutine, globalExpiryState, globalIsErasure = prevState, prevRoutine, prevExpiry, prevErasure
+		globalBackgroundHealRoutine, globalExpiryState, globalIsErasure = prevRoutine, prevExpiry, prevErasure
 	})
 	globalIsErasure = true // otherwise the scanner doesn't heal
 	globalExpiryState = &expiryState{ctx: t.Context()}
-	globalBackgroundHealState = newHealState(t.Context(), false)
 	globalBackgroundHealRoutine = &healRoutine{tasks: make(chan healTask), workers: 1}
 	seq := newBgHealSequence()
-	globalBackgroundHealState.healSeqMap[seq.bucket] = seq
+	setSequence := func(seq *healSequence) (prev *healSequence) {
+		globalBackgroundHealState.Lock()
+		defer globalBackgroundHealState.Unlock()
+		prev = globalBackgroundHealState.healSeqMap[minioReservedBucket]
+		if seq == nil {
+			delete(globalBackgroundHealState.healSeqMap, minioReservedBucket)
+		} else {
+			globalBackgroundHealState.healSeqMap[minioReservedBucket] = seq
+		}
+		return prev
+	}
+	prevSeq := setSequence(seq)
+	t.Cleanup(func() { setSequence(prevSeq) })
 	go globalBackgroundHealRoutine.AddWorker(t.Context(), f.z, seq)
 	return f
 }
