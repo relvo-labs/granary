@@ -94,6 +94,9 @@ func TestRebalanceDeleteMarkerPools(t *testing.T) {
 			}
 		}
 	}
+	if err := f.moveMarker(t.Context(), bucket, object, marker); !isDataMovementOverWriteErr(err) {
+		t.Errorf("error %v, want none of the pools to have the marker", err)
+	}
 	for range 2 {
 		f.rebalance(t, bucket)
 		for _, v := range versions {
