@@ -500,6 +500,10 @@ func (b *BucketMetadata) defaultTimestamps() {
 
 // Save config to supplied ObjectLayer api.
 func (b *BucketMetadata) Save(ctx context.Context, api ObjectLayer) error {
+	return b.saveWithOpts(ctx, api, ObjectOptions{MaxParity: true})
+}
+
+func (b *BucketMetadata) saveWithOpts(ctx context.Context, api ObjectLayer, opts ObjectOptions) error {
 	if err := b.parseAllConfigs(ctx, api); err != nil {
 		return err
 	}
@@ -517,7 +521,7 @@ func (b *BucketMetadata) Save(ctx context.Context, api ObjectLayer) error {
 	}
 
 	configFile := path.Join(bucketMetaPrefix, b.Name, bucketMetadataFile)
-	return saveConfig(ctx, api, configFile, data)
+	return saveConfigWithOpts(ctx, api, configFile, data, opts)
 }
 
 // migrate config for remote targets by encrypting data if currently unencrypted and kms is configured.

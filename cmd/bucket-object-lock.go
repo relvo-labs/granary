@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -162,15 +161,37 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 	return nil
 }
 
-// enforceRetentionBypassForPut enforces whether an existing object under governance can be overwritten
-// with governance bypass headers set in the request.
-// Objects under site wide WORM cannot be overwritten.
-// For objects in "Governance" mode, overwrite is allowed if a) object retention date is past OR
-// governance bypass headers are set and user has governance bypass permissions.
-// Objects in compliance mode can be overwritten only if retention date is being extended. No mode change is permitted.
-func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi ObjectInfo, objRetention *objectlock.ObjectRetention, cred auth.Credentials, owner bool) error {
-	byPassSet := objectlock.IsObjectLockGovernanceBypassSet(r.Header)
+// remainingRetentionDays returns the s3:object-lock-remaining-retention-days value for a
+// retention that is applied at now: the days left, rounded up, or 0 if the retention is
+// removed (zero date) or has expired. The date is used with the precision it is stored with
+// (milliseconds), like the s3:object-lock-retain-until-date value.
+func remainingRetentionDays(retainUntil, now time.Time) int {
+	const day = 24 * 60 * 60
+	retainUntil = retainUntil.Truncate(time.Millisecond)
+	if !retainUntil.After(now) {
+		return 0
+	}
+	// Do not use a time.Duration: it saturates after about 292 years.
+	seconds := retainUntil.Unix() - now.Unix()
+	nanoseconds := retainUntil.Nanosecond() - now.Nanosecond()
+	if nanoseconds < 0 {
+		seconds--
+		nanoseconds += int(time.Second)
+	}
+	days := seconds / day
+	if seconds%day > 0 || nanoseconds > 0 {
+		days++
+	}
+	return int(days)
+}
 
+// enforceRetentionBypassForPut enforces whether the retention of an existing object can be
+// replaced with objRetention. Every change requires s3:PutObjectRetention.
+// An active "Governance" retention can be extended with that permission alone. Removing or
+// shortening it, or changing its mode, additionally requires the governance bypass header and
+// s3:BypassGovernanceRetention, whatever the new mode is.
+// An active "Compliance" retention can only be extended. No mode change is permitted.
+func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi ObjectInfo, objRetention *objectlock.ObjectRetention, cred auth.Credentials, owner bool) error {
 	t, err := objectlock.UTCNowNTP()
 	if err != nil {
 		internalLogIf(ctx, err, logger.WarningKind)
@@ -179,58 +200,23 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 
 	// Pass in relative days from current time, to additionally
 	// to verify "object-lock-remaining-retention-days" policy if any.
-	days := int(math.Ceil(math.Abs(objRetention.RetainUntilDate.Sub(t).Hours()) / 24))
+	days := remainingRetentionDays(objRetention.RetainUntilDate.Time, t)
 
+	// Without a retention, or once it has expired, you may change whatever you like.
+	var bypassGovernance bool
 	ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
-	if ret.Mode.Valid() {
-		// Retention has expired you may change whatever you like.
-		if ret.RetainUntilDate.Before(t) {
-			apiErr := isPutRetentionAllowed(oi.Bucket, oi.Name,
-				days, objRetention.RetainUntilDate.Time,
-				objRetention.Mode, byPassSet, r, cred,
-				owner)
-			if apiErr == ErrAccessDenied {
-				return errAuthentication
-			}
-			return nil
-		}
-
-		switch ret.Mode {
-		case objectlock.RetGovernance:
-			govPerm := isPutRetentionAllowed(oi.Bucket, oi.Name, days,
-				objRetention.RetainUntilDate.Time, objRetention.Mode,
-				byPassSet, r, cred, owner)
-			// Governance mode retention period cannot be shortened, if x-amz-bypass-governance is not set.
-			if !byPassSet {
-				if objRetention.Mode != objectlock.RetGovernance || objRetention.RetainUntilDate.Before(ret.RetainUntilDate.Time) {
-					return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
-				}
-			}
-			if govPerm == ErrAccessDenied {
-				return errAuthentication
-			}
-			return nil
-		case objectlock.RetCompliance:
-			// Compliance retention mode cannot be changed or shortened.
-			// https://docs.aws.amazon.com/AmazonS3/latest/dev/object-lock-overview.html#object-lock-retention-modes
-			if objRetention.Mode != objectlock.RetCompliance || objRetention.RetainUntilDate.Before(ret.RetainUntilDate.Time) {
+	if ret.Mode.Valid() && !ret.RetainUntilDate.Before(t) {
+		// https://docs.aws.amazon.com/AmazonS3/latest/dev/object-lock-overview.html#object-lock-retention-modes
+		if objRetention.Mode != ret.Mode || objRetention.RetainUntilDate.Before(ret.RetainUntilDate.Time) {
+			if ret.Mode != objectlock.RetGovernance || !objectlock.IsObjectLockGovernanceBypassSet(r.Header) {
 				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
 			}
-			apiErr := isPutRetentionAllowed(oi.Bucket, oi.Name,
-				days, objRetention.RetainUntilDate.Time, objRetention.Mode,
-				false, r, cred, owner)
-			if apiErr == ErrAccessDenied {
-				return errAuthentication
-			}
-			return nil
+			bypassGovernance = true
 		}
-		return nil
-	} // No pre-existing retention metadata present.
+	}
 
-	apiErr := isPutRetentionAllowed(oi.Bucket, oi.Name,
-		days, objRetention.RetainUntilDate.Time,
-		objRetention.Mode, byPassSet, r, cred, owner)
-	if apiErr == ErrAccessDenied {
+	if isPutRetentionAllowed(oi.Bucket, oi.Name, days, objRetention.RetainUntilDate.Time,
+		objRetention.Mode, bypassGovernance, r, cred, owner) != ErrNone {
 		return errAuthentication
 	}
 	return nil
@@ -250,7 +236,7 @@ func replicaRetentionIncomplete(h http.Header, err error) bool {
 		return false
 	}
 	if date := h.Get(xhttp.AmzObjectLockRetainUntilDate); date != "" {
-		if _, err := amztime.ISO8601Parse(date); err != nil {
+		if _, err := objectlock.ParseRetentionDate(date); err != nil {
 			return false
 		}
 	}

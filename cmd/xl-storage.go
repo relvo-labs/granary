@@ -3539,9 +3539,50 @@ func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob 
 	return stat, nil
 }
 
+// isDataDirFile reports whether name is a file that is stored in a data
+// directory: a part, its metadata from a multipart upload, or a backup of
+// xl.meta.
+func isDataDirFile(name string) bool {
+	if name == xlStorageFormatFileBackup {
+		return true
+	}
+	number, ok := strings.CutPrefix(name, "part.")
+	if !ok {
+		return false
+	}
+	number = strings.TrimSuffix(number, ".meta")
+	n, err := strconv.Atoi(number)
+	return err == nil && n > 0 && n <= globalMaxPartID && strconv.Itoa(n) == number
+}
+
+// hasOnlyDataFiles reports whether dir could be read and has nothing but files
+// that are stored in a data directory. Links are not followed.
+func hasOnlyDataFiles(dir string) bool {
+	f, err := Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(1000)
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !isDataDirFile(entry.Name()) {
+				return false
+			}
+		}
+		if err != nil {
+			return err == io.EOF
+		}
+	}
+}
+
 // CleanAbandonedData will read metadata of the object on disk
 // and delete any data directories and inline data that isn't referenced in metadata.
 // Metadata itself is not modified, only inline data.
+//
+// S3 allows an object "a" next to "a/<uuid>" and "a/<uuid>/b", so a directory
+// with a UUID name may be the path of other objects. It is kept if it has
+// anything but data, or if it can't be read.
 func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path string) error {
 	if volume == "" || path == "" {
 		return nil // Ignore
@@ -3575,10 +3616,10 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 		if !typ.IsDir() {
 			return nil
 		}
-		// See if directory has a UUID name.
+		// See if directory has a UUID name, exactly as mustGetUUID returns it.
 		base := filepath.Base(name)
-		_, err := uuid.Parse(base)
-		if err == nil {
+		id, err := uuid.Parse(base)
+		if err == nil && id.String() == base {
 			foundDirs[base] = struct{}{}
 		}
 		return nil
@@ -3599,7 +3640,12 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 	// Delete excessive directories.
 	// Do not abort on context errors.
 	for dir := range foundDirs {
-		toRemove := pathJoin(volumeDir, path, dir+SlashSeparator)
+		// With a trailing slash, the directory object "a/<uuid>/" would be
+		// deleted as well.
+		toRemove := pathJoin(volumeDir, path, dir)
+		if !hasOnlyDataFiles(toRemove) {
+			continue
+		}
 		err = s.deleteFile(volumeDir, toRemove, true, true)
 		diskHealthCheckOK(ctx, err)
 		if err != nil {

@@ -2,6 +2,7 @@
 MinIO Batch jobs is an MinIO object management feature that lets you manage objects at scale. Jobs currently supported by MinIO
 
 - Replicate objects between buckets on multiple sites
+- Expire objects and object versions of a bucket
 
 Upcoming Jobs
 
@@ -79,6 +80,30 @@ replicate:
 ```
 
 You can create and run multiple 'replication' jobs at a time there are no predefined limits set.
+
+## Expiration Job
+An expiration job deletes the objects of a bucket that match its rules. For each matching object, `purge.retainVersions` is the number of latest versions to keep; the default `0` deletes all of them. Run `mc batch generate alias/ expire` for a commented job description.
+
+### Buckets with Object Lock
+A job never deletes a version that is under `COMPLIANCE` or `GOVERNANCE` retention, or under legal hold, at the time of its deletion. There is no option to bypass governance retention. The job skips such versions, expires all others, and still completes.
+
+- More versions than `retainVersions` can remain. Protected versions are not taken into account when choosing which latest versions to retain.
+- Delete markers and unprotected versions newer than a protected version are deleted as usual. The protected version then becomes the current version of the object, so an object hidden by a delete marker becomes visible again.
+- To expire the versions that were skipped, start a job again after the retention has ended or the legal hold has been removed. The object must still match a rule then, and rules look at the latest version. A job that only has rules of `type: deleted` no longer selects an object once its delete marker is gone, because the version left behind is now the latest one. Use a rule of `type: object` that matches it instead.
+- A version also counts as protected if only the copy on one drive says so, for example because the drive was offline when a legal hold was removed. If such a version is still skipped, remove the legal hold again while all drives are online.
+- If the Object Lock configuration of the bucket or the lock settings of a version cannot be read, the version is not deleted. It is retried and then reported as failed. The same applies if the lock settings on any drive are incomplete or invalid, for example a retention mode without a date, or if the server set in `MINIO_NTP_SERVER` does not answer and the version has a retention.
+- A version whose deletion is still being replicated is also kept while it is protected.
+- With `retainVersions: 0`, the latest version of an object is deleted after all others. It is kept and reported as failed if another version of the object could not be deleted. Waiting for the others does not count towards its `retry` attempts, so an object can take up to twice as many rounds.
+
+The result sent to the `notify` endpoint reports each outcome separately:
+
+| Field | Object versions |
+| :-- | :-- |
+| `objects` | deleted, without delete markers |
+| `objectsProtected` | skipped because of retention or legal hold |
+| `objectsFailed` | not deleted because of an error |
+
+If versions were skipped, the server also logs their number when the job ends. `mc batch status` does not show it. `mc admin trace --call batch-expiration` shows each skipped version with the error `Object is WORM protected and cannot be overwritten`.
 
 ## Batch Jobs Terminology
 

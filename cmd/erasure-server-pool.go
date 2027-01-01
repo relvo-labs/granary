@@ -848,9 +848,67 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 	return firstErr
 }
 
+// errBucketSettingsUnreadable hides the cause, which can quote stored settings.
+var errBucketSettingsUnreadable = errors.New("unable to read the existing bucket settings")
+
+// loadExistingBucketMetadata loads the stored settings of a bucket, or migrates
+// legacy ones. found is false only if there are definitely none. The metadata
+// is read once, as other nodes may store settings at any time.
+func (z *erasureServerPools) loadExistingBucketMetadata(ctx context.Context, bucket string) (meta BucketMetadata, found bool, err error) {
+	meta, err = readBucketMetadata(ctx, z, bucket)
+	found = err == nil
+	if found {
+		meta.defaultTimestamps()
+	}
+	// Like a regular load, look for legacy files if there is no creation time.
+	if meta.Created.IsZero() && (found || errors.Is(err, errConfigNotFound)) {
+		var legacy map[string][]byte
+		if legacy, err = meta.getAllLegacyConfigs(ctx, z); err == nil && len(legacy) > 0 {
+			found = true
+			err = meta.convertLegacyConfigs(ctx, z, legacy)
+		}
+	}
+	if err == nil && found {
+		if err = meta.parseAllConfigs(ctx, z); err == nil {
+			err = meta.migrateTargetConfig(ctx, z)
+		}
+	}
+	if err != nil {
+		return meta, false, errBucketSettingsUnreadable
+	}
+	return meta, found, nil
+}
+
+// recreateBucket creates the missing volumes of a bucket that has settings and
+// loads the settings if there are none in memory. It does nothing and returns
+// false if there are definitely no stored settings.
+func (z *erasureServerPools) recreateBucket(ctx context.Context, bucket string, opts MakeBucketOptions) (found bool, err error) {
+	meta, found, err := z.loadExistingBucketMetadata(ctx, bucket)
+	if err != nil || !found {
+		return false, err
+	}
+	if err = z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+		return true, err
+	}
+	// Settings in memory may be newer than what was read above.
+	sys := globalBucketMetadataSys
+	sys.Lock()
+	_, cached := sys.metadataMap[bucket]
+	if !cached {
+		sys.metadataMap[bucket] = meta
+	}
+	sys.Unlock()
+	if !cached {
+		globalEventNotifier.set(bucket, meta)   // set notification targets
+		globalBucketTargetSys.set(bucket, meta) // set remote replication targets
+	}
+	return true, nil
+}
+
 // MakeBucket - creates a new bucket across all serverPools simultaneously
 // even if one of the sets fail to create buckets, we proceed all the successful
-// operations.
+// operations. ForceCreate on a bucket with stored settings only creates missing
+// volumes; the settings are kept and the other options are ignored.
 func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
 	// Verify if bucket is valid.
 	if !isMinioMetaBucketName(bucket) {
@@ -871,8 +929,19 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		}
 	}
 
+	saveOpts := ObjectOptions{MaxParity: true}
+	if opts.ForceCreate && !isMinioMetaBucketName(bucket) {
+		if found, err := z.recreateBucket(ctx, bucket, opts); found || err != nil {
+			return err
+		}
+		// Do not replace settings that another node stores from now on.
+		saveOpts.CheckPrecondFn = func(oi ObjectInfo) bool { return oi.Size > 0 }
+	}
+
 	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); !ok {
+		// With force create the bucket may have existed before. Volumes left
+		// behind are harmless, repeating the request completes the creation.
+		if _, ok := err.(BucketExists); !ok && !opts.ForceCreate {
 			// Delete created buckets, ignoring errors.
 			z.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
 				NoLock:     true,
@@ -894,7 +963,15 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		meta.VersioningConfigXML = enabledBucketVersioningConfig
 	}
 
-	if err := meta.Save(context.Background(), z); err != nil {
+	if err := meta.saveWithOpts(context.Background(), z, saveOpts); err != nil {
+		if isErrPreconditionFailed(err) {
+			// Try once more with the settings that are there now. Pools can
+			// disagree about them, then the client has to repeat the request.
+			if found, err := z.recreateBucket(ctx, bucket, opts); !found || err != nil {
+				return InsufficientWriteQuorum{Bucket: bucket}
+			}
+			return nil
+		}
 		return toObjectErr(err, bucket)
 	}
 
@@ -1114,9 +1191,14 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 	return z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
 }
 
-func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+// deletePrefix deletes everything at and below prefix in all pools. If exact is
+// set, only the versions of the object named prefix are deleted.
+func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, exact bool) error {
 	for _, pool := range z.serverPools {
-		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
+		_, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true, DeletePrefixObject: exact})
+		// The erasure sets of a pool don't report errors of a force delete.
+		// Treat this the same, the pool may not even have the object.
+		if err != nil && !exact {
 			return err
 		}
 	}
@@ -1128,7 +1210,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return objInfo, err
 	}
 
-	if !opts.DeletePrefix { // DeletePrefix handles dir object encoding differently.
+	if !opts.DeletePrefix || opts.DeletePrefixObject { // DeletePrefix handles dir object encoding differently.
 		object = encodeDirObject(object)
 	}
 
@@ -1142,7 +1224,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	defer lk.Unlock(lkctx)
 
 	if opts.DeletePrefix {
-		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object)
+		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
 
 	gopts := opts
@@ -1238,6 +1320,9 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 	return objInfo, err
 }
 
+// DeleteObjects deletes objects or versions in bulk. If opts.EvalRetentionBypassFn
+// is set, it is called under the object lock for each version that would be
+// removed. An error keeps the version in all pools.
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
@@ -1260,6 +1345,11 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
+
+	if opts.EvalRetentionBypassFn != nil {
+		z.deleteEvaluatedObjects(ctx, bucket, objects, opts, dobjects, derrs)
+		return dobjects, derrs
+	}
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))
@@ -1297,6 +1387,65 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 		dobjects[i].ObjectName = decodeDirObject(dobjects[i].ObjectName)
 	}
 	return dobjects, derrs
+}
+
+// deleteEvaluatedObjects deletes the objects without an error in derrs for which
+// opts.EvalRetentionBypassFn returns no error in any pool, and sets the results
+// in dobjects and derrs. The objects must be locked by the caller. Object names
+// are expected to be encoded.
+func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error) {
+	// Objects to delete by pool, and their indices.
+	objsByPool := make([][]ObjectToDelete, len(z.serverPools))
+	idxByPool := make([][]int, len(z.serverPools))
+	for i, object := range objects {
+		dobjects[i] = DeletedObject{ObjectName: decodeDirObject(object.ObjectName), VersionID: object.VersionID}
+		if derrs[i] != nil {
+			continue
+		}
+		var foundIn []int
+		for poolIdx, pool := range z.serverPools {
+			found, err := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+			// A protected version stays that way, whatever other pools have.
+			if err != nil && (derrs[i] == nil || errors.As(err, &ObjectLocked{})) {
+				derrs[i] = err
+			}
+			if found {
+				foundIn = append(foundIn, poolIdx)
+			}
+		}
+		if derrs[i] != nil {
+			continue
+		}
+		for _, poolIdx := range foundIn {
+			objsByPool[poolIdx] = append(objsByPool[poolIdx], object)
+			idxByPool[poolIdx] = append(idxByPool[poolIdx], i)
+		}
+	}
+
+	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
+	dErrsByPool := make([][]error, len(z.serverPools))
+	eg := errgroup.WithNErrs(len(z.serverPools)).WithConcurrency(len(z.serverPools))
+	for poolIdx, pool := range z.serverPools {
+		if len(objsByPool[poolIdx]) == 0 {
+			continue
+		}
+		eg.Go(func() error {
+			dObjectsByPool[poolIdx], dErrsByPool[poolIdx] = pool.DeleteObjects(ctx, bucket, objsByPool[poolIdx], opts)
+			return nil
+		}, poolIdx)
+	}
+	eg.Wait()
+
+	for poolIdx := range z.serverPools {
+		for n, i := range idxByPool[poolIdx] {
+			if err := dErrsByPool[poolIdx][n]; err != nil {
+				derrs[i] = err
+				continue
+			}
+			dobjects[i] = dObjectsByPool[poolIdx][n]
+			dobjects[i].ObjectName = decodeDirObject(dobjects[i].ObjectName)
+		}
+	}
 }
 
 func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (objInfo ObjectInfo, err error) {
