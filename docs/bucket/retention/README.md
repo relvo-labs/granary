@@ -46,10 +46,10 @@ See <https://docs.aws.amazon.com/AmazonS3/latest/dev/object-lock-overview.html> 
 - If an object is under legal hold, it cannot be deleted unless the legal hold is explicitly removed for the respective version id. DeleteObjectVersion() would fail otherwise.
 - In `Compliance` mode, objects cannot be deleted by anyone until retention period has expired for the given version id. If user has governance bypass permissions, an object's retention date can be extended in `Compliance` mode.
 - Once object lock configuration is set to a bucket
-  - New objects inherit the retention settings of the bucket object lock configuration automatically
+  - New objects inherit the retention settings of the bucket object lock configuration automatically, also if they are uploaded with a legal hold or an HTML form (`POST`)
   - Retention headers can be optionally set while uploading objects
   - Once objects are uploaded PutObjectRetention API can be called to change retention settings
-- *MINIO_NTP_SERVER* environment variable can be set to remote NTP server endpoint if system time is not desired for setting retention dates.
+- *MINIO_NTP_SERVER* environment variable can be set to remote NTP server endpoint if system time is not desired for setting retention dates. If that server does not answer, uploads that need the default retention are rejected.
 
 ## Explore Further
 

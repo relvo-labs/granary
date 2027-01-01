@@ -159,7 +159,8 @@ check covers every request that writes to an existing version, not only those
 marked `REPLICA`: replication requests without that status, such as batch
 replication, and multipart completion are checked too. The check uses the
 version actually written, including the null version of a directory object
-(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
+(`prefix/`). Ordinary writes of directory objects have their own rules, see
+[below](#protected-folder-markers-are-kept).
 
 Only metadata-only CopyObject replication within the same bucket, object and
 version may synchronize tags, retention, legal hold and other metadata.
@@ -826,3 +827,164 @@ Object Lock settings and replicated lifecycle expiry rules.
   yet, it could be removed there.
 - Upgrade all sites. An older release still uses the old rules for its own
   repairs, and does not report when it removed tags, encryption or quota.
+
+## Protected folder markers are kept
+
+A folder marker is an object whose name ends with `/`. Writing one always
+replaces its `null` version, also in a versioned bucket. Since
+[issue #177](https://github.com/relvo-labs/granary/issues/177), this no longer
+replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold:
+
+- Creating the folder again, which is a write without content, still succeeds, so
+  repeated `mc mirror` runs and archive extractions keep working. The stored
+  marker does not change: metadata, tags, retention and legal hold of the request
+  are ignored, although they still have to be valid and permitted. The response
+  has the ETag of the stored marker. There is no event and no replication.
+- Writing content is rejected with the usual error for protected objects (HTTP
+  400, `InvalidRequest`). This includes copying a marker that has content onto
+  itself to change its metadata. `X-Amz-Bypass-Governance-Retention` has no
+  effect on ordinary writes of a marker.
+- If the stored marker cannot be read, nothing is written and the request fails.
+
+A lifecycle rule can expire a protected marker by adding a delete marker, which
+hides the folder without removing the protected version. Creating the folder
+again then succeeds, but the folder stays hidden until the protection ends and it
+is created again, or the delete marker is removed.
+
+To change the marker, use the retention, legal hold and tagging requests, or wait
+until it is no longer protected. Markers without protection are written as before.
+The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,
+FTP, SFTP and batch replication from a remote source. For replicated writes, see
+[above](#replication-into-object-lock-protected-versions).
+
+## Default retention applies to uploads with legal hold and POST
+
+Since [issue #198](https://github.com/relvo-labs/granary/issues/198), an S3
+upload that does not name a retention gets the default retention of the bucket,
+as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
+
+- uploads with a legal hold, `ON` or `OFF`. The legal hold is stored in addition
+  to the default retention;
+- ordinary `POST` (form) uploads
+  ([issue #144](https://github.com/relvo-labs/granary/issues/144)). The form
+  still cannot set a retention or legal hold itself. Fan-out `POST` requests
+  follow the first rule;
+- any upload while the server set in `MINIO_NTP_SERVER` did not answer. If the
+  default retention applies, such uploads are now rejected with HTTP 400
+  (`InvalidRequest`), so repeat them later.
+
+No additional permission is required. An explicit retention still takes
+precedence, and bucket and site replication only keep the lock of the source.
+Buckets without a default retention behave as before. Batch replication that
+pulls from a remote source is not covered; see
+[issue #208](https://github.com/relvo-labs/granary/issues/208).
+
+Consider this when upgrading:
+
+- Objects that are already stored do not get a retention. To protect them, use
+  `PutObjectRetention`. The same applies to a multipart upload that was started
+  with a legal hold before the upgrade and is completed afterwards.
+- Releasing the legal hold no longer makes such an object deletable: its version
+  is protected until the default retention ends. Jobs that upload with legal hold
+  `OFF` or by `POST` and then delete or replace that version, for example to clean
+  up temporary files, are now rejected. Use a bucket without a default retention
+  for them. Under GOVERNANCE, `s3:BypassGovernanceRetention` with the
+  `X-Amz-Bypass-Governance-Retention: true` header also allows it.
+- Folder markers created by `POST` are now protected, too. See
+  [above](#protected-folder-markers-are-kept).
+- Batch replication to a remote target does not mark its uploads as replicas. As
+  before, an object without a lock gets the default retention of the target
+  bucket. This now also applies to objects that only have a legal hold.
+
+## Tag conditions apply to the tags that are stored
+
+Since [issue #197](https://github.com/relvo-labs/granary/issues/197),
+`s3:RequestObjectTag/<key>` and `s3:RequestObjectTagKeys` are evaluated against
+the tags that an upload or copy stores. Earlier releases could store tags that
+the policy had not seen. Some requests that used to succeed are now rejected:
+
+- `PutObject` and `CreateMultipartUpload` accept `x-amz-tagging` as a header or,
+  for example in presigned URLs, as a query parameter. The policy now also sees
+  the query parameter, so it can deny such a request, or allow one that needs a
+  tag.
+- More than one `x-amz-tagging` value is rejected with HTTP 400 (`InvalidTag`),
+  unless the header and the query parameter have the same value once each. Tags
+  in the query must now be valid, like those in the header.
+- When an archive is extracted, each entry is authorized with the tags in its own
+  PAX records, which must be valid. As before, `x-amz-tagging` of the request
+  itself is ignored, and entries with errors are skipped if the request asks for
+  that, but a denied entry fails the request.
+
+`CopyObject` uses `x-amz-tagging` only with `x-amz-tagging-directive: REPLACE`.
+Without it the request succeeds, but the value is now ignored, and the tags of
+the source are kept, also with `x-amz-metadata-directive: REPLACE`. Clients that
+relied on the metadata directive to set tags have to add the tagging directive.
+
+Tags that are already stored do not change, nor do those of multipart uploads
+started before the upgrade. If policies or lifecycle rules depend on tags, check
+the tags of existing objects.
+
+## POST policies must allow the fan-out list
+
+Since [issue #196](https://github.com/relvo-labs/granary/issues/196), a form with
+an `x-minio-fanout-list` field, even an empty one, is rejected with HTTP 403
+(`AccessDenied`) unless its signed policy has a condition for that field, as for
+other form fields. Earlier releases ignored the policy for this list, so a form
+limited to one key prefix could write any key that its signer may write. The
+field can appear only once, except with the setting described below. Forms
+without it are not affected.
+
+To allow fan-out, add a condition to the policy before signing it:
+
+```json
+["starts-with", "$x-minio-fanout-list", ""]
+```
+
+- This allows **any list, and therefore any key**. The conditions for `$key`,
+  `$content-type`, metadata and so on apply only to the form fields, not to the
+  entries. What remains are the permissions of the signer:
+  `s3:PutObjectFanOut` and `s3:PutObject` for every key. Do not give such a form
+  to someone who may not use all of them.
+- Use `eq` with the complete list to allow only certain keys. It is compared byte
+  by byte, including line breaks. `starts-with` with a longer value is not a
+  restriction, because more entries can follow it.
+
+`PutObjectFanOut` of minio-go signs its own policy without this condition, and
+its `PostPolicy` type has no method to add it. For such clients, set
+`MINIO_API_POST_FANOUT_WITHOUT_POLICY=on` on every server and restart. Any other
+value means off. **With this setting, everyone who has a signed form without
+the condition can again write all keys that its signer may write with fan-out.**
+If you use it, deny `s3:PutObjectFanOut` to accounts that sign forms for others.
+Such a form can also repeat the field. If the policy has a condition, it still
+applies, and the field can appear only once.
+
+minio-go also sends no `Content-Length` with `PutObjectFanOut`. As in earlier
+releases, the server rejects this with HTTP 400 (`EmptyRequestBody`), so the
+function only works through a proxy that buffers requests.
+
+Two more changes apply with and without the setting
+([issue #175](https://github.com/relvo-labs/granary/issues/175)):
+
+- One entry of the list can have at most 32 KiB of JSON. This is enough for the
+  longest key, ten of the longest tags and 2 KiB of metadata with the escaping
+  that JSON encoders commonly use. A larger entry is rejected with HTTP 400
+  (`MalformedPOSTRequest`). The limits of 1000 entries and 20 MiB for the form
+  fields are unchanged.
+- Expired forms are rejected before the list is decoded, and each entry is only
+  decoded after the ones before it are authorized. A form with several problems
+  can therefore fail with HTTP 403 (`AccessDenied`) instead of 400. As before,
+  nothing is written if any entry is invalid or not allowed.
+
+## Encryption conditions of POST uploads include the bucket default
+
+For form uploads, conditions on `s3:x-amz-server-side-encryption` and
+`s3:x-amz-server-side-encryption-aws-kms-key-id` are evaluated against the
+encryption that is used: the form fields or, if there are none, the default
+encryption of the bucket or server. AWS looks only at the request. HTTP headers
+and query parameters do not count. In a bucket with default encryption:
+
+- A `Deny` with `Null` true for `s3:x-amz-server-side-encryption`, which is meant
+  to enforce the form field, does not match, and the upload is stored with the
+  default encryption.
+- A `Deny` on the value `aws:kms` also rejects forms without encryption fields if
+  the default is SSE-KMS.

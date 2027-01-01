@@ -279,13 +279,15 @@ var keyInPolicyExceptions = map[string]bool{
 	encrypt.SseCustomerKeyMD5:    true,
 }
 
+var errPostPolicyExpired = errors.New("Invalid according to Policy: Policy expired")
+
 // checkPostPolicy - apply policy conditions and validate input values.
 // Note that content-length-range is checked in the API handler function PostPolicyBucketHandler.
 // formValues is the already-canonicalized form values from the POST request.
 func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) error {
 	// Check if policy document expiry date is still not reached
 	if !postPolicyForm.Expiration.After(UTCNow()) {
-		return fmt.Errorf("Invalid according to Policy: Policy expired")
+		return errPostPolicyExpired
 	}
 
 	// mustFindInPolicy is a map to list all the keys that we must find in the policy as

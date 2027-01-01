@@ -106,6 +106,8 @@ func TestPostPolicyFanOutEntryMetadata(t *testing.T) {
 					}
 					fields := []fanOutAuthField{{"x-minio-fanout-list", list.String()}}
 					if tc.split {
+						// Only the old behavior accepts a repeated list.
+						t.Setenv("MINIO_API_POST_FANOUT_WITHOUT_POLICY", "on")
 						parts := strings.SplitN(list.String(), "\n", 2)
 						fields = []fanOutAuthField{{"x-minio-fanout-list", parts[0]}, {"X-Minio-Fanout-List", parts[1]}}
 					}

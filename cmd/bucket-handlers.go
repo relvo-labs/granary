@@ -1063,7 +1063,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			isFanOutList := http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list")
+			isFanOutList := http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(postPolicyFanOutList)
 			limit := maxMemoryBytes
 			if !isFanOutList {
 				limit = min(limit, maxFormFieldSize)
@@ -1202,32 +1202,24 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 	// Fan-out writes new versions and takes tags from each entry, not the
 	// POST tagging XML. Its encryption comes from the form and bucket defaults.
-	// Bound decoded entries across all list parts, including repeated names.
-	const maxFanOutEntries = 1000
-	var fanOutEntries []minio.PutObjectFanOutEntry
-	for _, list := range fanOutLists {
-		dec := json.NewDecoder(strings.NewReader(list))
-		for dec.More() {
-			if len(fanOutEntries) >= maxFanOutEntries {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
-			entry, err := decodeStorageClassFanOutEntry(dec)
-			if errors.Is(err, errInvalidStorageClass) {
-				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
-				return
-			}
-			if err != nil {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
-			fanOutEntries = append(fanOutEntries, entry)
+	// Decoding needs a multiple of the size, so each entry is only decoded below,
+	// after the ones before it were authorized.
+	var rawFanOutEntries []string
+	if len(fanOutLists) > 0 {
+		if apiErr, ok := checkFanOutPolicy(formValues.Get("Policy"), fanOutLists); !ok {
+			writeErrorResponse(ctx, w, apiErr, r.URL)
+			return
+		}
+		rawFanOutEntries, err = splitFanOutLists(fanOutLists)
+		if err != nil {
+			apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+			apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
+			writeErrorResponse(ctx, w, apiErr, r.URL)
+			return
 		}
 	}
+
+	fanOutEntries := make([]minio.PutObjectFanOutEntry, len(rawFanOutEntries))
 
 	// Keep the signed form untouched until its POST policy is checked. Both
 	// ordinary and fan-out writes reuse this snapshot so bucket defaults cannot
@@ -1278,12 +1270,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 		setRequestObjectTags(r, requestTags.String())
 	}
-	for _, target := range authTargets {
-		if isEncodedDirObject(target.Key) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
-			return
-		}
-	}
 	actions := []policy.Action{policy.PutObjectAction}
 	if len(fanOutEntries) > 0 {
 		// Fan-out capability does not replace permission to write each object.
@@ -1304,6 +1290,18 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// returns and the write stores; never from the HTTP header or URL query.
 		var storageClass []string
 		if len(fanOutEntries) > 0 {
+			var err error
+			target, err = decodeStorageClassFanOutEntry([]byte(rawFanOutEntries[i]))
+			if errors.Is(err, errInvalidStorageClass) {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+				return
+			}
+			if err != nil {
+				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
+				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return
+			}
 			var code APIErrorCode
 			entryMetadata, lockHeaders, code = fanOutEntryMetadata(ctx, target.UserMetadata)
 			if code != ErrNone {
@@ -1331,6 +1329,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			setRequestObjectTags(authReq, requestTags.String())
 		} else if class, ok := mimeStorageClass(formValues); ok {
 			storageClass = []string{class}
+		}
+		// The key of a fan-out entry is only known here (#269).
+		if isEncodedDirObject(target.Key) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+			return
 		}
 		setStorageClassCondition(authReq, func(*http.Request) []string { return storageClass })
 		tagErr := loadExistingObjectTags(ctx, authReq, objectAPI, bucket, target.Key)
@@ -1399,7 +1402,13 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			lockReq := authReq.Clone(r.Context())
 			lockReq.Header = lockHeaders
 			lockReq.Form = nil
-			mode, date, hold, code := checkPutObjectLockAllowed(ctx, lockReq, bucket, target.Key, objectAPI.GetObjectInfo, retPerms, holdPerms)
+			// Without versioning, which imported settings can exclude folders
+			// from, it replaces the null version of a folder marker.
+			var lockOpts ObjectOptions
+			if !globalBucketVersioningSys.PrefixEnabled(bucket, target.Key) {
+				lockOpts.VersionID = putVersionID(target.Key, "")
+			}
+			mode, date, hold, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, target.Key, objectAPI.GetObjectInfo, retPerms, holdPerms, objectLockWrite{opts: &lockOpts})
 			if code != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 				return
@@ -1411,7 +1420,8 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			if hold.Status.Valid() {
 				entryMetadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = string(hold.Status)
 			}
-			fanOutEntries[i].UserMetadata = entryMetadata
+			// Keep only what is written, not everything the entry contained.
+			fanOutEntries[i] = minio.PutObjectFanOutEntry{Key: target.Key, UserMetadata: entryMetadata, UserTags: target.UserTags}
 		}
 	}
 
@@ -1500,22 +1510,33 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
 	}
+	// actualSize is -1 if the content is too large to be buffered.
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	if len(fanOutEntries) == 0 {
-		// Ordinary POST is a content write to opts.VersionID. Outer lock
-		// metadata headers are not stored by POST; only its bypass header
-		// participates in checking the existing destination version.
+		// Ordinary POST is a content write to opts.VersionID. It cannot ask
+		// for an Object Lock: only its bypass header participates in checking
+		// the existing destination version.
 		lockReq := r.Clone(r.Context())
 		lockReq.Header = make(http.Header)
 		if values := r.Header.Values(xhttp.AmzObjectLockBypassGovernance); len(values) > 0 {
 			lockReq.Header[xhttp.AmzObjectLockBypassGovernance] = values
 		}
-		if _, _, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
+		replica := metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String()
+		mode, date, _, code := checkObjectLockWriteAllowed(ctx, lockReq, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{
 			opts:             &opts,
-			replica:          metadata[xhttp.AmzBucketReplicationStatus] == replication.Replica.String(),
+			marker:           marker,
+			replica:          replica,
 			governanceBypass: func() APIErrorCode { return postGovernanceBypass },
-		}); code != ErrNone {
+		})
+		if code != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 			return
+		}
+		// The default retention of the bucket (#144). Replicas, which were
+		// authorized above, only have the retention of their source.
+		if mode.Valid() && !replica {
+			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(mode)
+			metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = amztime.ISO8601Format(date.UTC())
 		}
 	}
 	opts.WantChecksum = checksum
@@ -1735,7 +1756,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		delete(opts.UserDefined, xhttp.AmzObjectTagging)
 	}
 
-	objInfo, err := objectAPI.PutObject(ctx, bucket, object, pReader, opts)
+	objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+		return objectAPI.PutObject(ctx, bucket, object, pReader, opts)
+	})
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -1758,17 +1781,19 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	// Notify object created event.
-	defer sendEvent(eventArgs{
-		EventName:    event.ObjectCreatedPost,
-		BucketName:   objInfo.Bucket,
-		Object:       objInfo,
-		ReqParams:    extractReqParams(r),
-		RespElements: extractRespElements(w),
-		UserAgent:    r.UserAgent(),
-		Host:         handlers.GetSourceIP(r),
-	})
+	if !markerKept {
+		defer sendEvent(eventArgs{
+			EventName:    event.ObjectCreatedPost,
+			BucketName:   objInfo.Bucket,
+			Object:       objInfo,
+			ReqParams:    extractReqParams(r),
+			RespElements: extractRespElements(w),
+			UserAgent:    r.UserAgent(),
+			Host:         handlers.GetSourceIP(r),
+		})
+	}
 
-	if objInfo.NumVersions > int(scannerExcessObjectVersions.Load()) {
+	if !markerKept && objInfo.NumVersions > int(scannerExcessObjectVersions.Load()) {
 		defer sendEvent(eventArgs{
 			EventName:    event.ObjectManyVersions,
 			BucketName:   objInfo.Bucket,
@@ -1800,7 +1825,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	// Add checksum header.
-	if checksum != nil && checksum.Valid() {
+	if !markerKept && checksum != nil && checksum.Valid() {
 		hash.AddChecksumHeader(w, checksum.AsMap())
 	}
 

@@ -8,7 +8,7 @@ MinIO implements an S3 extension to the [PostUpload](https://docs.aws.amazon.com
 
 ## How to enable Fan-Out Uploads ?
 
-Fan-Out uploads are automatically enabled if `x-minio-fanout-list` form-field is provided with the PostUpload API, to keep things simple higher level APIs are provided in our SDKs for example in `minio-go` SDK:
+Fan-Out uploads are automatically enabled if `x-minio-fanout-list` form-field is provided with the PostUpload API and the signed policy allows it with the condition `["starts-with", "$x-minio-fanout-list", ""]`. This allows any list of keys; see [POST policies must allow the fan-out list](../../maintenance/compatibility.md#post-policies-must-allow-the-fan-out-list) for its effect and for clients that cannot add the condition, such as `minio-go`. To keep things simple higher level APIs are provided in our SDKs for example in `minio-go` SDK:
 
 ```
 PutObjectFanOut(ctx context.Context, bucket string, fanOutContent io.Reader, fanOutReq minio.PutObjectFanOutRequest) ([]minio.PutObjectFanOutResponse, error)

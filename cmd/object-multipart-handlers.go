@@ -33,7 +33,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
-	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/minio/sio"
@@ -89,7 +88,12 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	setRequestObjectTags(r, r.Header.Get(xhttp.AmzObjectTagging))
+	objTags, err := requestObjectTags(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	setRequestObjectTags(r, objTags)
 	if s3Error := authorizeObjectTagRequest(ctx, r, objectAPI, policy.PutObjectAction, bucket, object); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -170,14 +174,7 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		extractSSEReplicationMetadata(r.Header, metadata)
 	}
 
-	if objTags := r.Header.Get(xhttp.AmzObjectTagging); objTags != "" {
-		if _, err := tags.ParseObjectTags(objTags); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-
-		metadata[xhttp.AmzObjectTagging] = objTags
-	}
+	setObjectTagMetadata(metadata, objTags)
 	if replica {
 		metadata[ReservedMetadataPrefixLower+ReplicaStatus] = replication.Replica.String()
 		metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
@@ -1056,7 +1053,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		}
 		lockOpts.VersionID = upload.VersionID
 	}
-	if _, _, _, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{opts: &lockOpts}); s3Err != ErrNone {
+	if _, _, _, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, objectLockWrite{opts: &lockOpts, complete: true}); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
