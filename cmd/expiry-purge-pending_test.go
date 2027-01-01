@@ -607,8 +607,8 @@ func TestHealDrivePurgePending(t *testing.T) {
 				return
 			}
 			for i, kind := range test.kinds {
-				if purgeStatusOf(kind) != "" || kind[0] == '-' {
-					continue
+				if kind[0] == '-' || purgeStatusOf(kind) != "" && !strings.Contains(kind, "marker") {
+					continue // objects whose deletion is pending are not healed
 				}
 				_, want, err := before.findVersionStr(versions[i].id)
 				if err != nil {
