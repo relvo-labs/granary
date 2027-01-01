@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -292,23 +293,61 @@ func TestMoveDeleteMarkerExisting(t *testing.T) {
 }
 
 // TestMoveDeleteMarkerOtherPool verifies that an error of a pool doesn't matter if
-// another one has the marker.
+// another one has the marker. Otherwise, the pool could have it, and the source is kept.
 func TestMoveDeleteMarkerOtherPool(t *testing.T) {
 	for _, decom := range []bool{true, false} {
-		t.Run(fmt.Sprintf("decommission %t", decom), func(t *testing.T) {
-			resetTestGlobals()
-			f := newTieredMoveFixture(t, newSourcePoolFixture(newPartialUploadFixture(t, newLocalLockFixture(t, 1, 1, 1), 1)))
-			bucket, object := f.versions[true], f.object(mustGetUUID())
-			versions, marker := f.putMovedMarker(t, decom, bucket, object)
-			f.setPool(1, nil)
-			restore := f.replaceDrives(1, func(_ int, drive StorageAPI) StorageAPI {
-				return &markerDisk{StorageAPI: drive, bucket: bucket, versionID: marker.VersionID, beforeRead: func() error { return errDiskNotFound }}
+		for _, moved := range []bool{true, false} {
+			t.Run(fmt.Sprintf("decommission %t/moved %t", decom, moved), func(t *testing.T) {
+				resetTestGlobals()
+				f := newTieredMoveFixture(t, newSourcePoolFixture(newPartialUploadFixture(t, newLocalLockFixture(t, 1, 1, 1), 1)))
+				bucket, object := f.versions[true], f.object(mustGetUUID())
+				var versions []movedVersion
+				if moved {
+					versions, _ = f.putMovedMarker(t, decom, bucket, object)
+				} else {
+					versions = f.putVersions(t, bucket, object, "local", "marker")
+				}
+				f.setPool(1, nil)
+				restore := f.replaceDrives(1, func(_ int, drive StorageAPI) StorageAPI {
+					return &markerDisk{StorageAPI: drive, bucket: bucket, versionID: versions[1].id, beforeRead: func() error { return errDiskNotFound }}
+				})
+				failed := f.move(t, decom, bucket)
+				restore()
+				if !moved {
+					if decom && failed != 1 {
+						t.Errorf("%d versions failed, want 1", failed)
+					}
+					f.assertStored(t, bucket, object, versions[1].id)
+					failed = f.move(t, decom, bucket)
+				}
+				if failed != 0 {
+					t.Errorf("%d versions failed", failed)
+				}
+				f.assertMoved(t, bucket, object, versions)
 			})
-			if failed := f.move(t, decom, bucket); failed != 0 {
-				t.Errorf("%d versions failed", failed)
-			}
-			restore()
-			f.assertMoved(t, bucket, object, versions)
-		})
+		}
 	}
+}
+
+// TestMoveDeleteMarkerNullObject verifies that a null marker replaces an older null
+// version. That was only removed, without storing the marker.
+func TestMoveDeleteMarkerNullObject(t *testing.T) {
+	forEachTieredMoveFixture(t, func(t *testing.T, f *tieredMoveFixture) {
+		f.suspendSource(PoolDecommissionInfo{})
+		for _, object := range []string{f.object(mustGetUUID()), f.object(mustGetUUID()) + "/"} {
+			bucket := f.versions[true]
+			for _, versioned := range []bool{true, false} {
+				if _, err := f.z.PutObject(t.Context(), bucket, object, mustGetPutObjReader(t, strings.NewReader(""), 0, "", ""), ObjectOptions{Versioned: versioned}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			marker := FileInfo{Name: object, Deleted: true, ModTime: UTCNow()}
+			for range 2 {
+				if err := f.moveMarker(t.Context(), bucket, object, marker); err != nil {
+					t.Fatal(err)
+				}
+				f.assertStillDeleted(t, bucket, encodeDirObject(object), nullVersionID)
+			}
+		}
+	})
 }
