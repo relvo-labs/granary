@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -45,10 +46,12 @@ func validatedObjectTags(sources ...map[string][]string) (string, error) {
 		}
 		found = found || count > 0
 	}
+	// ParseObjectTags ignores a pair with an invalid encoding if a valid one
+	// follows, but the whole value would be stored.
+	if _, err := url.QueryUnescape(objTags); err != nil {
+		return "", invalidObjectTagsError("The x-amz-tagging value you have provided is invalid")
+	}
 	if _, err := tags.ParseObjectTags(objTags); err != nil {
-		if _, ok := err.(tags.Error); !ok { // invalid URL encoding
-			err = invalidObjectTagsError("The x-amz-tagging value you have provided is invalid")
-		}
 		return "", err
 	}
 	return objTags, nil

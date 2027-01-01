@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -90,6 +91,14 @@ var requestTagInputs = []struct {
 	{name: "query-empty-key", query: "x-amz-tagging=%3Dsecret", code: "InvalidTag"},
 	{name: "header-undecodable", header: []string{"class=%zz"}, code: "InvalidTag"},
 	{name: "query-undecodable", query: "x-amz-tagging=class%3D%25zz", code: "InvalidTag"},
+	{name: "header-undecodable-first", header: []string{"class=secret%zz&team=a"}, code: "InvalidTag"},
+	{name: "header-undecodable-last", header: []string{"team=a&class=secret%zz"}, code: "InvalidTag"},
+	{name: "header-undecodable-middle", header: []string{"team=a&class=secret%&other=b"}, code: "InvalidTag"},
+	{name: "header-undecodable-key", header: []string{"%zzclass=secret&class=public"}, code: "InvalidTag"},
+	{name: "query-undecodable-first", query: "x-amz-tagging=" + url.QueryEscape("class=secret%zz&team=a"), code: "InvalidTag"},
+	{name: "both-undecodable-first", query: "x-amz-tagging=" + url.QueryEscape("class=secret%zz&team=a"), header: []string{"class=secret%zz&team=a"}, code: "InvalidTag"},
+	// Empty pairs are accepted, as before.
+	{name: "header-empty-pairs", header: []string{"&class=public&&"}, tags: "&class=public&&", class: "public"},
 	// tags.ParseObjectTags has its own code for the number of tags.
 	{name: "query-too-many", query: "x-amz-tagging=" + url.QueryEscape("class=secret&a=&b=&c=&d=&e=&f=&g=&h=&i=&j="), code: "BadRequest"},
 }
@@ -216,6 +225,99 @@ func TestAPIRequestObjectTagSources(t *testing.T) {
 							}
 						}
 					})
+				}
+			}
+		}
+	}})
+}
+
+// The tags come from the same sources with every kind of signature. A presigned
+// V2 URL doesn't cover the query parameter, so it only counts as a repetition of
+// the signed header (#248).
+func TestAPIRequestObjectTagSignatures(t *testing.T) {
+	signatures := map[string]func(t *testing.T, target string, header http.Header, cred auth.Credentials) *http.Request{
+		"chunked-v4": func(t *testing.T, target string, header http.Header, cred auth.Credentials) *http.Request {
+			body := strings.NewReader("data")
+			req, err := newTestStreamingRequest(http.MethodPut, target, 4, 4, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			maps.Copy(req.Header, header)
+			now := UTCNow()
+			signature, err := signStreamingRequest(req, cred.AccessKey, cred.SecretKey, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req, err = assembleStreamingChunks(req, body, 4, cred.SecretKey, signature, now); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		},
+		"header-v2": func(t *testing.T, target string, header http.Header, cred auth.Credentials) *http.Request {
+			req := httptest.NewRequest(http.MethodPut, target, strings.NewReader("data"))
+			maps.Copy(req.Header, header)
+			if err := signRequestV2(req, cred.AccessKey, cred.SecretKey); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		},
+		"presigned-v2": func(t *testing.T, target string, header http.Header, cred auth.Credentials) *http.Request {
+			req := httptest.NewRequest(http.MethodPut, target, strings.NewReader("data"))
+			maps.Copy(req.Header, header)
+			if err := preSignV2(req, cred.AccessKey, cred.SecretKey, 60); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		},
+	}
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+		globalBucketMetadataSys.Set(bucket, newBucketMetadata(bucket))
+		for _, pol := range requestTagPolicies {
+			user := requestTagIdentities(t, bucket, pol.statements)["user"]
+			for signature, sign := range signatures {
+				for _, class := range []string{"public", "secret"} {
+					tags := "class=" + class
+					query := "?x-amz-tagging=" + url.QueryEscape(tags)
+					for _, input := range []struct {
+						name, query, header, code string
+					}{
+						{name: "header", header: tags},
+						{name: "query", query: query},
+						{name: "equal", query: query, header: tags},
+						{name: "different", query: query, header: "class=other", code: "InvalidTag"},
+					} {
+						want := input.code
+						if want == "" && !pol.allowed(class) {
+							want = "AccessDenied"
+						}
+						if signature == "presigned-v2" && (input.name == "query" || input.name == "different") {
+							want = "SignatureDoesNotMatch"
+						}
+						object := strings.Join([]string{pol.name, signature, class, input.name}, "-")
+						t.Run(instance+"/"+object, func(t *testing.T) {
+							header := http.Header{}
+							if input.header != "" {
+								header.Set(xhttp.AmzObjectTagging, input.header)
+							}
+							rec := httptest.NewRecorder()
+							router.ServeHTTP(rec, sign(t, getPutObjectURL("http://127.0.0.1:9000", bucket, object)+input.query, header, user))
+							var got string
+							if rec.Code != http.StatusOK {
+								var response APIErrorResponse
+								if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+									t.Fatal(err)
+								}
+								got = response.Code
+							}
+							if got != want {
+								t.Errorf("HTTP %d %q, want %q", rec.Code, got, want)
+							}
+							stored, written := requestTagStored(t, obj, bucket, object)
+							if written != (want == "") || written && stored != tags {
+								t.Errorf("written = %t with tags %q", written, stored)
+							}
+						})
+					}
 				}
 			}
 		}
