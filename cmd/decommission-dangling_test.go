@@ -31,21 +31,25 @@ func forEachSourcePoolFixture(t *testing.T, fn func(t *testing.T, f *sourcePoolF
 		if len(pf.z.serverPools) == 1 {
 			t.Skip("needs several pools")
 		}
-		f := &sourcePoolFixture{partialUploadFixture: pf, source: len(pf.z.serverPools) - 1}
-		for idx, pool := range f.z.serverPools[:f.source] {
-			if idx > 0 {
-				f.setPool(idx, &PoolDecommissionInfo{StartTime: UTCNow()}) // not used
-				continue
-			}
-			f.setDrives(pool, 0, func(_ int, drive StorageAPI) StorageAPI {
-				if full, ok := drive.(fullDisk); ok {
-					return full.StorageAPI
-				}
-				return drive
-			})
-		}
-		fn(t, f)
+		fn(t, newSourcePoolFixture(pf))
 	})
+}
+
+func newSourcePoolFixture(pf *partialUploadFixture) *sourcePoolFixture {
+	f := &sourcePoolFixture{partialUploadFixture: pf, source: len(pf.z.serverPools) - 1}
+	for idx, pool := range f.z.serverPools[:f.source] {
+		if idx > 0 {
+			f.setPool(idx, &PoolDecommissionInfo{StartTime: UTCNow()}) // not used
+			continue
+		}
+		f.setDrives(pool, 0, func(_ int, drive StorageAPI) StorageAPI {
+			if full, ok := drive.(fullDisk); ok {
+				return full.StorageAPI
+			}
+			return drive
+		})
+	}
+	return f
 }
 
 func (f *sourcePoolFixture) setPool(idx int, info *PoolDecommissionInfo) {

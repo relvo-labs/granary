@@ -28,10 +28,15 @@ type tieredMoveFixture struct {
 
 func forEachTieredMoveFixture(t *testing.T, fn func(t *testing.T, f *tieredMoveFixture)) {
 	forEachSourcePoolFixture(t, func(t *testing.T, sf *sourcePoolFixture) {
-		f := &tieredMoveFixture{sourcePoolFixture: sf, tier: newMemTier(&opRecorder{})}
-		useMemTier(t, f.tier)
-		fn(t, f)
+		fn(t, newTieredMoveFixture(t, sf))
 	})
+}
+
+func newTieredMoveFixture(t *testing.T, sf *sourcePoolFixture) *tieredMoveFixture {
+	t.Helper()
+	f := &tieredMoveFixture{sourcePoolFixture: sf, tier: newMemTier(&opRecorder{})}
+	useMemTier(t, f.tier)
+	return f
 }
 
 // movedVersion is a version of an object. Delete markers have no content.
@@ -68,27 +73,34 @@ func (f *tieredMoveFixture) putVersions(t *testing.T, bucket, object string, kin
 			v := movedVersion{content: fmt.Sprintf("%s %d", kind, i)}
 			v.id = responseVersion(f.upload(t, bucket, object, v.content, map[string]string{"x-amz-meta-kind": kind}, false)())
 			if kind == "tiered" {
-				opts := ObjectOptions{VersionID: v.id, Versioned: v.id != nullVersionID}
-				oi, err := f.z.GetObjectInfo(t.Context(), bucket, object, opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				opts.MTime = oi.ModTime
-				opts.Transition = TransitionOptions{Status: lifecycle.TransitionPending, Tier: tierExpiryTestTier, ETag: oi.ETag}
-				if err = f.z.TransitionObject(t.Context(), bucket, object, opts); err != nil {
-					t.Fatal(err)
-				}
-				if oi, err = f.z.GetObjectInfo(t.Context(), bucket, object, opts); err != nil {
-					t.Fatal(err)
-				}
-				if v.remote = oi.TransitionedObject.Name; !f.tier.has(v.remote) {
-					t.Fatal("the version is not in the tier")
-				}
+				v.remote = f.transition(t, bucket, object, v.id)
 			}
 			versions = append(versions, v)
 		}
 	})
 	return versions
+}
+
+// transition moves the content of a version to the tier, and returns its name there.
+func (f *tieredMoveFixture) transition(t *testing.T, bucket, object, versionID string) string {
+	t.Helper()
+	opts := ObjectOptions{VersionID: versionID, Versioned: versionID != nullVersionID}
+	oi, err := f.z.GetObjectInfo(t.Context(), bucket, object, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.MTime = oi.ModTime
+	opts.Transition = TransitionOptions{Status: lifecycle.TransitionPending, Tier: tierExpiryTestTier, ETag: oi.ETag}
+	if err = f.z.TransitionObject(t.Context(), bucket, object, opts); err != nil {
+		t.Fatal(err)
+	}
+	if oi, err = f.z.GetObjectInfo(t.Context(), bucket, object, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !f.tier.has(oi.TransitionedObject.Name) {
+		t.Fatal("the version is not in the tier")
+	}
+	return oi.TransitionedObject.Name
 }
 
 // assertReadable verifies that clients can read all versions, and that nothing
@@ -168,6 +180,22 @@ func (f *tieredMoveFixture) decommissionItems(t *testing.T, bucket string) (move
 	f.z.poolMetaMutex.Lock()
 	defer f.z.poolMetaMutex.Unlock()
 	return f.z.poolMeta.Pools[f.source].Decommission.ItemsDecommissioned, failed
+}
+
+// runDecommission starts a decommission of the source like the admin API does,
+// and returns its final state.
+func (f *tieredMoveFixture) runDecommission(t *testing.T) PoolDecommissionInfo {
+	t.Helper()
+	if len(f.z.decommissionCancelers) != len(f.z.serverPools) {
+		f.z.decommissionCancelers = make([]context.CancelFunc, len(f.z.serverPools))
+	}
+	if err := f.z.StartDecommission(t.Context(), f.source); err != nil {
+		t.Fatal(err)
+	}
+	f.z.doDecommissionInRoutine(t.Context(), f.source)
+	f.z.poolMetaMutex.Lock()
+	defer f.z.poolMetaMutex.Unlock()
+	return *f.z.poolMeta.Pools[f.source].Decommission
 }
 
 // moveDisk fails requests that store or remove a version of a bucket.
@@ -480,32 +508,8 @@ func TestDecommissionStatus(t *testing.T) {
 				versions := f.putVersions(t, bucket, object, tt.kinds...)
 				before := f.snapshot(t, bucket, object)
 				f.setPool(f.source, nil)
-				f.z.decommissionCancelers = make([]context.CancelFunc, len(f.z.serverPools))
-				run := func() PoolDecommissionInfo {
-					t.Helper()
-					// StartDecommission also creates missing directories, which fails for
-					// the second time if all pools are on one node.
-					buckets, err := f.z.getBucketsToDecommission(t.Context())
-					if err != nil {
-						t.Fatal(err)
-					}
-					f.z.poolMetaMutex.Lock()
-					err = f.z.poolMeta.Decommission(f.source, poolSpaceInfo{})
-					if err == nil {
-						f.z.poolMeta.QueueBuckets(f.source, buckets)
-					}
-					f.z.poolMetaMutex.Unlock()
-					if err != nil {
-						t.Fatal(err)
-					}
-					f.z.doDecommissionInRoutine(t.Context(), f.source)
-					f.z.poolMetaMutex.Lock()
-					defer f.z.poolMetaMutex.Unlock()
-					return *f.z.poolMeta.Pools[f.source].Decommission
-				}
-
 				stop := tt.start(t, f, bucket, object)
-				status := run()
+				status := f.runDecommission(t)
 				stop()
 				if status.Failed != tt.failed || status.Complete == tt.failed {
 					t.Errorf("failed %t, complete %t, want failed %t", status.Failed, status.Complete, tt.failed)
@@ -515,7 +519,7 @@ func TestDecommissionStatus(t *testing.T) {
 						t.Error("the source has changed")
 					}
 					f.assertReadable(t, bucket, object, versions)
-					if status = run(); status.Failed || !status.Complete {
+					if status = f.runDecommission(t); status.Failed || !status.Complete {
 						t.Errorf("failed %t, complete %t later, want it to be complete", status.Failed, status.Complete)
 					}
 				}
