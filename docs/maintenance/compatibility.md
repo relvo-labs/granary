@@ -1245,3 +1245,33 @@ tier before the object is removed from the source, unless another version uses i
 see [issue #204](https://github.com/relvo-labs/granary/issues/204),
 [issue #230](https://github.com/relvo-labs/granary/issues/230) and
 [issue #277](https://github.com/relvo-labs/granary/issues/277).
+
+## Healing keeps the cleanup records of a tier
+
+When a tiered version is deleted, its drives keep a record until the scanner has
+removed the content from the tier. Before
+[issue #290](https://github.com/relvo-labs/granary/issues/290), healing stored this
+record as a delete marker, for example on a replaced drive. An object whose older
+version is still valid could then return 404, and healing it again could replace the
+record on all drives, so that the content stayed in the tier. This didn't need several
+pools or a decommission. Now all ways to heal restore the record as it was.
+
+- Lifecycle rules, replication and batch jobs no longer take the record for a delete
+  marker when objects are listed, when a bucket is walked through or when a replaced
+  drive is healed. Before, valid versions could expire, and the object could be
+  deleted at the destination of the replication.
+- **Upgrade all nodes, and avoid replacing drives or healing before that.** An older
+  node still writes delete markers to its own drives and can hide an object. It
+  doesn't change the records on the drives of upgraded nodes. The storage format is
+  the same, and older releases can read the records.
+- Healing an object replaces such a marker if another drive still has the record. There
+  is no search for others, and **markers that are on all drives are not repaired**.
+- To recognize them, list the versions of objects that return 404 unexpectedly. The
+  time of a wrong marker is when the deleted version was uploaded, not when it was
+  deleted. Compare the object with a replica, a backup or the records of the
+  application. Only if the marker is wrong, delete it with its version ID. The older
+  version can then be read again. Its tiered content is no longer removed by the
+  server.
+- **Don't delete an entry whose storage class is the name of the tier.** Listings of
+  versions also show the records as delete markers, in this way. They disappear after
+  the cleanup, and deleting one leaves the content in the tier.
