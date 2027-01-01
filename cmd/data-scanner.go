@@ -1256,7 +1256,8 @@ func expiryOptions(obj ObjectInfo, event lifecycle.Event) ObjectOptions {
 		// there are no others.
 		opts.NoncurrentOnly = event.Action == lifecycle.DeleteVersionAction && !obj.IsLatest
 	} else {
-		opts.KeepPurgePending = !event.Action.DeleteRestored()
+		// Buckets that were never versioned have no deletions of versions to replicate.
+		opts.KeepPurgePending = !event.Action.DeleteRestored() && (opts.Versioned || opts.VersionSuspended)
 	}
 	return opts
 }
