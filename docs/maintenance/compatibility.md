@@ -696,14 +696,51 @@ Rules can apply at another time than before:
 - Before a noncurrent version is deleted, it is read from all drives, with the
   object locked, and only deleted if a newer version exists. This is now done for
   all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
-  for those with Object Lock, and also takes longer. A version is kept for the
-  next scan if too few drives can be read to tell. ILM traces show versions that
-  are kept because they are the current one.
+  for those with Object Lock. Each drive reads the metadata of an object once for
+  up to 1000 versions. A version is kept for the next scan if too few drives can
+  be read to tell, or if some drives have missed it and others the newer version;
+  then it expires once they are healed. ILM traces show versions that are kept
+  because they are the current one.
 
 Each server expires the versions it finds on its own drives, so the current
 version can be deleted until all servers are upgraded. Until then, don't delete
 the latest version by its ID in such buckets, or disable the rules for noncurrent
 versions.
+
+### While a deletion waits to be replicated
+
+Since [issue #294](https://github.com/relvo-labs/granary/issues/294), this also
+applies if the latest version was deleted by its version ID in a bucket that
+replicates such deletions. Until all targets have confirmed the deletion, for
+example because one is offline, the version can't be read anymore, but is still
+stored. Earlier releases took it for a newer version, and permanently deleted the
+version below it. With `DelMarkerExpiration`, which should only apply if the
+latest version is a delete marker, they deleted all versions. Once the deletion
+was replicated, nothing was left of the object.
+
+For the scanner, such a version, or delete marker, now has this effect:
+
+- It makes no other version noncurrent. The version below it is kept as the
+  current one, and older versions expire or are moved to a tier by the age of the
+  next newer version that isn't being deleted. This can be later than before, and
+  never earlier.
+- `NewerNoncurrentVersions` doesn't count it, and so retains the configured number.
+- Rules for the current version wait until it is gone, as before. This includes
+  `ExpiredObjectAllVersions` and now also `DelMarkerExpiration`. They could
+  otherwise remove it before the deletion is replicated.
+- It doesn't expire itself as long as the bucket has replication rules for the
+  object, as before. The scanner keeps repeating the replication.
+
+If the replication rules were removed in the meantime, the deletion never
+completes by itself. The version below is then kept, and rules for the current
+version don't apply, until the version is deleted by its ID once more.
+
+**Only the scanner is covered.** `GET` and `HEAD` requests, listings,
+decommissioning, rebalancing and healing of drives evaluate lifecycle rules, too,
+each version on its own, and still take the version below for a noncurrent one.
+While a target is offline, don't delete the latest version by its ID in buckets
+with a rule for noncurrent versions or `DelMarkerExpiration`, or disable these
+rules.
 
 ## Deleting all versions keeps nested objects
 
