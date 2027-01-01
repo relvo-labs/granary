@@ -607,16 +607,17 @@ func (z *erasureServerPools) getPoolIdxExistingWithOpts(ctx context.Context, buc
 // If the object does not exist ObjectNotFound error is returned.
 // If any other error is found, it is returned.
 // The check is skipped if there is only one pool, and 0, nil is always returned in that case.
-func (z *erasureServerPools) getPoolIdxExistingNoLock(ctx context.Context, bucket, object string) (idx int, err error) {
+func (z *erasureServerPools) getPoolIdxExistingNoLock(ctx context.Context, bucket, object string, holdsSetLock bool) (idx int, err error) {
 	return z.getPoolIdxExistingWithOpts(ctx, bucket, object, ObjectOptions{
 		NoLock:             true,
+		holdsSetLock:       holdsSetLock,
 		SkipDecommissioned: true,
 		SkipRebalancing:    true,
 	})
 }
 
-func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
-	idx, err = z.getPoolIdxExistingNoLock(ctx, bucket, object)
+func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, object string, size int64, holdsSetLock bool) (idx int, err error) {
+	idx, err = z.getPoolIdxExistingNoLock(ctx, bucket, object, holdsSetLock)
 	if err != nil && !isErrObjectNotFound(err) {
 		return idx, err
 	}
@@ -1222,6 +1223,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 	ctx = lkctx.Context()
 	defer lk.Unlock(lkctx)
+	opts.holdsSetLock = true
 
 	if opts.DeletePrefix {
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
@@ -1239,7 +1241,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 				for _, poolIdx := range foundIn {
 					// If the version is dangling, this removes what is left of it. It would
 					// not be found below, and stay there although it is reported as deleted.
-					z.serverPools[poolIdx].GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true})
+					z.serverPools[poolIdx].GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, holdsSetLock: true})
 				}
 			}
 			// The reads below include other versions, which were not checked.
@@ -1501,6 +1503,9 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 
 	cpSrcDstSame := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 
+	// checkPrecond is called with the lock of the destination, unless the caller
+	// was expected to take it.
+	holdsSetLock := !dstOpts.NoLock || dstOpts.holdsSetLock
 	checkPrecond := func(ctx context.Context) error {
 		if dstOpts.CheckPrecondFn == nil {
 			return nil
@@ -1510,6 +1515,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 			Versioned:        dstOpts.Versioned,
 			VersionSuspended: dstOpts.VersionSuspended,
 			NoLock:           true,
+			holdsSetLock:     holdsSetLock,
 		})
 		if err == nil && dstOpts.CheckPrecondFn(dstInfo) {
 			return PreConditionFailed{}
@@ -1532,6 +1538,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 			}
 			ctx = lkctx.Context()
 			defer ns.Unlock(lkctx)
+			dstOpts.holdsSetLock = true
 		}
 		dstOpts.NoLock = true
 	}
@@ -1542,7 +1549,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		}
 	}
 
-	poolIdx, err := z.getPoolIdxNoLock(ctx, dstBucket, dstObject, srcInfo.Size)
+	poolIdx, err := z.getPoolIdxNoLock(ctx, dstBucket, dstObject, srcInfo.Size, dstOpts.holdsSetLock)
 	if err != nil {
 		return objInfo, err
 	}
@@ -3031,6 +3038,7 @@ func (z *erasureServerPools) PutObjectMetadata(ctx context.Context, bucket, obje
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -3060,6 +3068,7 @@ func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object s
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -3090,6 +3099,7 @@ func (z *erasureServerPools) DeleteObjectTags(ctx context.Context, bucket, objec
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -3133,6 +3143,7 @@ func (z *erasureServerPools) TransitionObject(ctx context.Context, bucket, objec
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	// Avoid transitioning an object from a pool being decommissioned.
@@ -3162,6 +3173,7 @@ func (z *erasureServerPools) RestoreTransitionedObject(ctx context.Context, buck
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	// Avoid restoring object from a pool being decommissioned.
@@ -3217,8 +3229,9 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		ctx = lkctx.Context()
 		defer ns.Unlock(lkctx)
 		opts.NoLock = true
+		opts.holdsSetLock = true
 	}
-	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size)
+	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size, opts.holdsSetLock)
 	if err != nil {
 		return err
 	}

@@ -10,15 +10,18 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/relvo-labs/granary/internal/auth"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 )
@@ -97,6 +100,24 @@ func (f *partialUploadFixture) s3(t *testing.T, method, bucket, object string, q
 		h.Set(key, value)
 	}
 	return mpReplicaDo(t, f.router, method, makeTestTargetURL("", bucket, object, query), []byte(body), h, f.cred)
+}
+
+// s3Retry repeats a request while the server asks for it, as clients do. An
+// upload reads the tags of the object before, which may not be possible while
+// another one is stored.
+func (f *partialUploadFixture) s3Retry(t *testing.T, do func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	t.Helper()
+	var rec *httptest.ResponseRecorder
+	for wait := 10 * time.Millisecond; wait < 20*time.Second; wait *= 2 {
+		if rec = do(); rec.Code != http.StatusServiceUnavailable {
+			break
+		}
+		time.Sleep(wait)
+	}
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "<Error>") {
+		t.Errorf("upload: HTTP %d: %s", rec.Code, rec.Body)
+	}
+	return rec
 }
 
 func responseVersion(rec *httptest.ResponseRecorder) string {
@@ -205,11 +226,9 @@ var partialUploadReads = []struct {
 		return f.s3(t, http.MethodGet, bucket, object, url.Values{"versionId": {versionID}}, nil, "")
 	}},
 	{name: "upload", waits: true, do: func(t *testing.T, f *partialUploadFixture, bucket, object, _ string) *httptest.ResponseRecorder {
-		rec := f.s3(t, http.MethodPut, bucket, object, nil, nil, "other")
-		if rec.Code != http.StatusOK {
-			t.Errorf("other upload: HTTP %d: %s", rec.Code, rec.Body)
-			return nil
-		}
+		rec := f.s3Retry(t, func() *httptest.ResponseRecorder {
+			return f.s3(t, http.MethodPut, bucket, object, nil, nil, "other")
+		})
 		f.assertStored(t, bucket, object, responseVersion(rec))
 		return nil
 	}},
@@ -396,6 +415,247 @@ func TestReadKeepsPartialProtectedUpload(t *testing.T) {
 					})
 				}
 			}
+		}
+	})
+}
+
+// drivesWith returns the drives that have the version.
+func (f *partialUploadFixture) drivesWith(t *testing.T, bucket, object, versionID string) (drives []int) {
+	t.Helper()
+	for i, drive := range f.drives {
+		if _, err := drive.ReadVersion(t.Context(), "", bucket, object, versionID, ReadOptions{}); err == nil {
+			drives = append(drives, i)
+		}
+	}
+	return drives
+}
+
+// putDangling stores a version and removes it from all but the given drives.
+func (f *partialUploadFixture) putDangling(t *testing.T, bucket, object string, left ...int) (versionID string) {
+	t.Helper()
+	rec := f.upload(t, bucket, object, "dangling", nil, false)()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+	}
+	versionID = responseVersion(rec)
+	f.assertStored(t, bucket, object, versionID)
+	for i, drive := range f.drives {
+		if slices.Contains(left, i) {
+			continue
+		}
+		if err := drive.DeleteVersion(t.Context(), bucket, object, FileInfo{Volume: bucket, Name: object, VersionID: versionID}, false, DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.drivesWith(t, bucket, object, versionID); !slices.Equal(got, left) {
+		t.Fatalf("the version is on drives %v, want %v", got, left)
+	}
+	return versionID
+}
+
+// healCandidates heals the versions that a read without the lock queues.
+func (f *partialUploadFixture) healCandidates(t *testing.T, bucket, object, versionID string) {
+	t.Helper()
+	metaArr, _ := readAllFileInfo(t.Context(), f.drives, "", bucket, object, versionID, false, false)
+	for _, id := range danglingCandidates(metaArr, versionID) {
+		if _, err := f.z.HealObject(t.Context(), bucket, object, id, madmin.HealOpts{}); err != nil && !isErrVersionNotFound(err) {
+			t.Errorf("heal version %q: %v", id, err)
+		}
+	}
+}
+
+// TestDanglingVersionRemoval verifies who removes a version that is really
+// dangling: reads with the lock of the set and healing do. Other reads have it
+// healed, and don't touch it.
+func TestDanglingVersionRemoval(t *testing.T) {
+	type operation struct {
+		name    string
+		removes func(pools int) bool
+		do      func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string)
+	}
+	always := func(int) bool { return true }
+	never := func(int) bool { return false }
+	get := func(t *testing.T, f *partialUploadFixture, bucket, object string, query url.Values) {
+		want := http.StatusNotFound
+		if len(f.z.serverPools) > 1 {
+			want = http.StatusServiceUnavailable
+		}
+		if rec := f.s3(t, http.MethodGet, bucket, object, query, nil, ""); rec.Code != want {
+			t.Errorf("HTTP %d, want %d: %s", rec.Code, want, rec.Body)
+		}
+	}
+	operations := []operation{
+		{"GET", func(pools int) bool { return pools == 1 }, func(t *testing.T, f *partialUploadFixture, bucket, object, _ string) {
+			get(t, f, bucket, object, nil)
+		}},
+		{"GET version", func(pools int) bool { return pools == 1 }, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			get(t, f, bucket, object, url.Values{"versionId": {versionID}})
+		}},
+		{"read without lock", never, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{VersionID: versionID, NoLock: true})
+		}},
+		{"read by the holder of the lock", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{VersionID: versionID, NoLock: true, holdsSetLock: true})
+		}},
+		{"get tags", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.GetObjectTags(t.Context(), bucket, object, ObjectOptions{VersionID: versionID})
+		}},
+		{"put tags", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.PutObjectTags(t.Context(), bucket, object, "a=b", ObjectOptions{VersionID: versionID})
+		}},
+		{"put metadata", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.PutObjectMetadata(t.Context(), bucket, object, ObjectOptions{VersionID: versionID})
+		}},
+		{"delete", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.DeleteObject(t.Context(), bucket, object, ObjectOptions{VersionID: versionID, Versioned: true})
+		}},
+		{"heal", always, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			if _, err := f.z.HealObject(t.Context(), bucket, object, versionID, madmin.HealOpts{}); !isErrVersionNotFound(err) {
+				t.Errorf("heal: %v", err)
+			}
+		}},
+		// Clients of the admin API can ask for this.
+		{"heal without lock", never, func(t *testing.T, f *partialUploadFixture, bucket, object, versionID string) {
+			f.z.HealObject(t.Context(), bucket, object, versionID, madmin.HealOpts{NoLock: true})
+		}},
+	}
+	forEachPartialUploadFixture(t, func(t *testing.T, f *partialUploadFixture) {
+		for _, op := range operations {
+			t.Run(op.name, func(t *testing.T) {
+				bucket, object := f.versions[true], f.object(mustGetUUID())
+				old := responseVersion(f.upload(t, bucket, object, "old", nil, false)())
+				versionID := f.putDangling(t, bucket, object, 0, 1)
+
+				start := time.Now()
+				op.do(t, f, bucket, object, versionID)
+				left := f.drivesWith(t, bucket, object, versionID)
+				if op.removes(len(f.z.serverPools)) {
+					if len(left) != 0 {
+						t.Errorf("the dangling version is still on drives %v", left)
+					}
+				} else {
+					// Background healing may have removed it after a second.
+					if !slices.Equal(left, []int{0, 1}) && time.Since(start) < time.Second {
+						t.Errorf("the version was changed without the lock, drives %v have it", left)
+					}
+					f.healCandidates(t, bucket, object, "")
+					if left = f.drivesWith(t, bucket, object, versionID); len(left) != 0 {
+						t.Errorf("healing left the dangling version on drives %v", left)
+					}
+				}
+				f.assertStored(t, bucket, object, old)
+				if rec := f.s3(t, http.MethodGet, bucket, object, nil, nil, ""); rec.Code != http.StatusOK || rec.Body.String() != "old" {
+					t.Errorf("HTTP %d with %q, want the version before", rec.Code, rec.Body)
+				}
+			})
+		}
+
+		// The dangling version isn't on the first drive, which has another one.
+		if len(f.z.serverPools) > 1 {
+			t.Run("GET with another version on the first drive", func(t *testing.T) {
+				bucket, object := f.versions[true], f.object(mustGetUUID())
+				old := responseVersion(f.upload(t, bucket, object, "old", nil, false)())
+				versionID := f.putDangling(t, bucket, object, 2, 3)
+				start := time.Now()
+				get(t, f, bucket, object, nil)
+				if left := f.drivesWith(t, bucket, object, versionID); !slices.Equal(left, []int{2, 3}) && time.Since(start) < time.Second {
+					t.Errorf("the version was changed without the lock, drives %v have it", left)
+				}
+				f.healCandidates(t, bucket, object, "")
+				if left := f.drivesWith(t, bucket, object, versionID); len(left) != 0 {
+					t.Errorf("healing left the dangling version on drives %v", left)
+				}
+				f.assertStored(t, bucket, object, old)
+			})
+		}
+	})
+}
+
+// slowRenameDisk takes up to some milliseconds to store an object.
+type slowRenameDisk struct{ StorageAPI }
+
+func (d slowRenameDisk) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (RenameDataResp, error) {
+	time.Sleep(rand.N(3 * time.Millisecond))
+	return d.StorageAPI.RenameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
+}
+
+// TestConcurrentUploadsReadsAndDeletes sends uploads, reads and deletes of one
+// object at the same time. Every upload that is reported as successful must be
+// there, except for what another request replaced or deleted.
+func TestConcurrentUploadsReadsAndDeletes(t *testing.T) {
+	forEachPartialUploadFixture(t, func(t *testing.T, f *partialUploadFixture) {
+		f.setDrives(f.pool, f.set.setIndex, func(_ int, drive StorageAPI) StorageAPI { return slowRenameDisk{drive} })
+		for _, versioned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("versioned %t", versioned), func(t *testing.T) {
+				bucket, object := f.versions[versioned], f.object(mustGetUUID())
+				var deleted []string
+				if versioned {
+					for range 3 {
+						deleted = append(deleted, responseVersion(f.upload(t, bucket, object, "deleted", nil, false)()))
+					}
+				}
+				uploads := make([]func() *httptest.ResponseRecorder, 6)
+				for i := range uploads {
+					uploads[i] = f.upload(t, bucket, object, fmt.Sprintf("upload %d", i), nil, i%2 == 1)
+				}
+				ids := make([]string, len(uploads))
+				var wg sync.WaitGroup
+				var retries atomic.Int64
+				for i, upload := range uploads {
+					wg.Go(func() {
+						ids[i] = responseVersion(f.s3Retry(t, func() *httptest.ResponseRecorder {
+							rec := upload()
+							if rec.Code == http.StatusServiceUnavailable {
+								retries.Add(1)
+							}
+							return rec
+						}))
+					})
+				}
+				for _, id := range deleted {
+					wg.Go(func() {
+						if rec := f.s3(t, http.MethodDelete, bucket, object, url.Values{"versionId": {id}}, nil, ""); rec.Code != http.StatusNoContent {
+							t.Errorf("delete: HTTP %d: %s", rec.Code, rec.Body)
+						}
+					})
+				}
+				for _, read := range partialUploadReads {
+					if read.waits {
+						continue // stores another version
+					}
+					for range 2 {
+						wg.Go(func() {
+							for range 4 {
+								rec := read.do(t, f, bucket, object, nullVersionID)
+								if rec != nil && !slices.Contains([]int{http.StatusOK, http.StatusNotFound, http.StatusServiceUnavailable}, rec.Code) {
+									t.Errorf("%s: HTTP %d: %s", read.name, rec.Code, rec.Body)
+								}
+							}
+						})
+					}
+				}
+				wg.Wait()
+				t.Logf("%d uploads were repeated", retries.Load())
+
+				var contents []string
+				for i, id := range ids {
+					content := fmt.Sprintf("upload %d", i)
+					contents = append(contents, content)
+					if versioned {
+						f.assertStored(t, bucket, object, id)
+						f.assertContent(t, bucket, object, id, content)
+					}
+				}
+				if !versioned {
+					f.assertStored(t, bucket, object, nullVersionID)
+					f.assertContent(t, bucket, object, nullVersionID, contents...)
+				}
+				for _, id := range deleted {
+					if drives := f.drivesWith(t, bucket, object, id); len(drives) != 0 {
+						t.Errorf("deleted version %s is still on drives %v", id, drives)
+					}
+				}
+			})
 		}
 	})
 }

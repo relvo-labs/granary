@@ -152,6 +152,12 @@ type ObjectOptions struct {
 	// KeepDangling keeps dangling versions that would be removed while reading them.
 	KeepDangling bool
 
+	// holdsSetLock is set by whoever has locked the object on the nodes of its
+	// erasure set, in every pool that is used. NoLock doesn't tell: other nodes
+	// may be locked, or none. Dangling versions are only removed with this lock,
+	// because a version that is being stored looks the same (issue #283).
+	holdsSetLock bool
+
 	FastGetObjInfo bool // Only for S3 Head/Get Object calls for now
 	NoAuditLog     bool // Only set for decom, rebalance, to avoid double audits.
 }

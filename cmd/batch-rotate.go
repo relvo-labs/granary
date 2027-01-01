@@ -193,6 +193,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 		Versioned:        versioned,
 		VersionSuspended: versionSuspended,
 		NoLock:           true,
+		holdsSetLock:     true,
 	}
 	obj, err := api.GetObjectInfo(ctx, r.Bucket, objInfo.Name, opts)
 	if err != nil {
@@ -230,6 +231,8 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
 		NoLock:    true,
+
+		holdsSetLock: true,
 	}); err != nil {
 		return err
 	}

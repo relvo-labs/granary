@@ -292,7 +292,8 @@ func objectErrToDriveState(reason error) string {
 }
 
 // Heals an object by re-writing corrupt/missing erasure blocks.
-func (er *erasureObjects) healObject(ctx context.Context, bucket string, object string, versionID string, opts madmin.HealOpts) (result madmin.HealResultItem, err error) {
+// healObject heals a version. holdsSetLock is for callers with opts.NoLock, see ObjectOptions.
+func (er *erasureObjects) healObject(ctx context.Context, bucket string, object string, versionID string, opts madmin.HealOpts, holdsSetLock bool) (result madmin.HealResultItem, err error) {
 	dryRun := opts.DryRun
 	scanMode := opts.ScanMode
 
@@ -327,6 +328,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		holdsSetLock = true
 	}
 
 	// Re-read when we have lock...
@@ -344,7 +346,8 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	readQuorum, _, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
 		m, derr := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, nil, ObjectOptions{
-			VersionID: versionID,
+			VersionID:    versionID,
+			holdsSetLock: holdsSetLock,
 		})
 		errs = make([]error, len(errs))
 		if derr == nil {
@@ -456,7 +459,8 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		// Allow for dangling deletes, on versions that have DataDir missing etc.
 		// this would end up restoring the correct readable versions.
 		m, err := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, dataErrsByPart, ObjectOptions{
-			VersionID: versionID,
+			VersionID:    versionID,
+			holdsSetLock: holdsSetLock,
 		})
 		errs = make([]error, len(errs))
 		if err == nil {
@@ -1058,6 +1062,11 @@ func isObjectDangling(metaArr []FileInfo, errs []error, dataErrsByPart map[int][
 
 // HealObject - heal the given object, automatically deletes the object if stale/corrupted if `remove` is true.
 func (er erasureObjects) HealObject(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (hr madmin.HealResultItem, err error) {
+	return er.healObjectWithLock(ctx, bucket, object, versionID, opts, false)
+}
+
+// healObjectWithLock is HealObject for callers that may hold the lock of the set.
+func (er erasureObjects) healObjectWithLock(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts, holdsSetLock bool) (hr madmin.HealResultItem, err error) {
 	// Create context that also contains information about the object and bucket.
 	// The top level handler might not have this information.
 	reqInfo := logger.GetReqInfo(ctx)
@@ -1097,12 +1106,12 @@ func (er erasureObjects) HealObject(ctx context.Context, bucket, object, version
 	}
 
 	// Heal the object.
-	hr, err = er.healObject(healCtx, bucket, object, versionID, opts)
+	hr, err = er.healObject(healCtx, bucket, object, versionID, opts, holdsSetLock)
 	if errors.Is(err, errFileCorrupt) && opts.ScanMode != madmin.HealDeepScan {
 		// Instead of returning an error when a bitrot error is detected
 		// during a normal heal scan, heal again with bitrot flag enabled.
 		opts.ScanMode = madmin.HealDeepScan
-		hr, err = er.healObject(healCtx, bucket, object, versionID, opts)
+		hr, err = er.healObject(healCtx, bucket, object, versionID, opts, holdsSetLock)
 	}
 	return hr, toObjectErr(err, bucket, object, versionID)
 }

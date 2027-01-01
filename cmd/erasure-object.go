@@ -89,7 +89,10 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		dstOpts.holdsSetLock = true
 	}
+	srcOpts.holdsSetLock = dstOpts.holdsSetLock && srcBucket == dstBucket && srcObject == dstObject
+
 	// Read metadata associated with the object from all disks.
 	storageDisks := er.getDisks()
 
@@ -221,6 +224,7 @@ func (er erasureObjects) GetObjectNInfo(ctx context.Context, bucket, object stri
 			return nil, err
 		}
 		ctx = lkctx.Context()
+		opts.holdsSetLock = true
 
 		// Release lock when the metadata is verified, and reader
 		// is ready to be read.
@@ -446,6 +450,7 @@ func (er erasureObjects) GetObjectInfo(ctx context.Context, bucket, object strin
 		}
 		ctx = lkctx.Context()
 		defer lk.RUnlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	return er.getObjectInfo(ctx, bucket, object, opts)
@@ -482,11 +487,19 @@ func joinErrs(errs []error) string {
 	return s
 }
 
+// deleteIfDangling removes a version that is left on too few drives to be read.
+// Without the lock of the set, it leaves that to healing, which takes the lock.
 func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object string, metaArr []FileInfo, errs []error, dataErrsByPart map[int][]int, opts ObjectOptions) (FileInfo, error) {
 	m, ok := isObjectDangling(metaArr, errs, dataErrsByPart)
 	if !ok {
 		// We only come here if we cannot figure out if the object
 		// can be deleted safely, in such a scenario return ReadQuorum error.
+		return FileInfo{}, errErasureReadQuorum
+	}
+	if !opts.holdsSetLock {
+		for _, versionID := range danglingCandidates(metaArr, opts.VersionID) {
+			er.addPartial(bucket, object, versionID)
+		}
 		return FileInfo{}, errErasureReadQuorum
 	}
 	tags := make(map[string]string, 16)
@@ -562,6 +575,21 @@ func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object st
 	}
 
 	return m, nil
+}
+
+// danglingCandidates returns the versions of which one may be dangling, if
+// reading versionID, or the latest version, returned metaArr.
+func danglingCandidates(metaArr []FileInfo, versionID string) (versions []string) {
+	if versionID != "" {
+		return []string{versionID}
+	}
+	// The latest version can differ between the drives.
+	for _, fi := range metaArr {
+		if fi.IsValid() && !slices.Contains(versions, fi.VersionID) {
+			versions = append(versions, fi.VersionID)
+		}
+	}
+	return versions
 }
 
 func fileInfoFromRaw(ri RawFileInfo, bucket, object string, readData, inclFreeVers bool) (FileInfo, error) {
@@ -1268,6 +1296,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 			ctx = lkctx.Context()
 			defer ns.Unlock(lkctx)
 			opts.NoLock = true
+			opts.holdsSetLock = true
 		}
 
 		obj, err := er.getObjectInfo(ctx, bucket, object, opts)
@@ -2255,6 +2284,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	disks := er.getDisks()
@@ -2332,6 +2362,7 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	disks := er.getDisks()
@@ -2449,6 +2480,7 @@ func (er erasureObjects) TransitionObject(ctx context.Context, bucket, object st
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	fi, metaArr, onlineDisks, err := er.getObjectFileInfo(ctx, bucket, object, opts, true)
@@ -2472,7 +2504,7 @@ func (er erasureObjects) TransitionObject(ctx context.Context, bucket, object st
 	}
 
 	if fi.XLV1 {
-		if _, err = er.HealObject(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}); err != nil {
+		if _, err = er.healObjectWithLock(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}, opts.holdsSetLock); err != nil {
 			return err
 		}
 		// Fetch FileInfo again. HealObject migrates object the latest
@@ -2565,6 +2597,8 @@ func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, obje
 		VersionID: oi.VersionID,
 		MTime:     oi.ModTime,
 		NoLock:    opts.NoLock,
+
+		holdsSetLock: opts.holdsSetLock,
 	}); err != nil {
 		storageLogIf(ctx, fmt.Errorf("Unable to update transition restore metadata for %s/%s(%s): %s", bucket, object, oi.VersionID, err))
 		return err
