@@ -27,7 +27,8 @@ import (
 // and only authorized replication may store SSE-C parts without re-encrypting.
 
 // mpReplicaDo passes signed headers through the HTTP parser so casing and
-// repeated fields have the same representation as requests on the wire.
+// repeated fields have the same representation as requests on the wire. Anonymous
+// requests are not signed.
 func mpReplicaDo(t *testing.T, router http.Handler, method, target string, body []byte, header http.Header, cred auth.Credentials) *httptest.ResponseRecorder {
 	t.Helper()
 	req, err := newTestRequest(method, target, int64(len(body)), bytes.NewReader(body))
@@ -37,8 +38,10 @@ func mpReplicaDo(t *testing.T, router http.Handler, method, target string, body 
 	for key, values := range header {
 		req.Header[key] = append([]string(nil), values...)
 	}
-	if err = signRequestV4(req, cred.AccessKey, cred.SecretKey); err != nil {
-		t.Fatal(err)
+	if cred.AccessKey != "" {
+		if err = signRequestV4(req, cred.AccessKey, cred.SecretKey); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var wire bytes.Buffer
 	if err = req.Write(&wire); err != nil {

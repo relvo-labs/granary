@@ -327,6 +327,7 @@ func TestAPIReplicaDeleteLockedRequests(t *testing.T) {
 		"no-mtime":           with(true, http.Header{xhttp.MinIOSourceMTime: nil}),
 	}
 	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		setTaggingTestPolicy(t, e.bucket, newTaggingTestUser(t), fmt.Sprintf(`{"Effect":"Allow","Action":["s3:DeleteObject","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::%s/*"}`, e.bucket))
 		for lockName, lock := range replicaDeleteLocks() {
 			for name, header := range headers {
 				t.Run(lockName+"/header/"+name, func(t *testing.T) {
@@ -334,13 +335,21 @@ func TestAPIReplicaDeleteLockedRequests(t *testing.T) {
 					version := e.put(t, object, "", lock)
 					code := ""
 					switch {
-					case strings.HasPrefix(name, "marker-"): // header is signed once
+					case strings.HasPrefix(name, "marker-"), len(header[status]) > 1: // header is signed once (#256)
 						code = "SignatureDoesNotMatch"
 					case name == "bypass-unpermitted" && lockName == "governance":
 						code = "AccessDenied"
 					}
 					e.refusedWith(t, object, version, "versionId="+version, header, e.cred, code)
 				})
+				if len(header[status]) > 1 || len(header[marker]) > 1 {
+					// Without a signature, the repeated header gets as far as the lock.
+					t.Run(lockName+"/anonymous/"+name, func(t *testing.T) {
+						object := "anonymous-" + lockName + "-" + name
+						version := e.put(t, object, "", lock)
+						e.refused(t, object, version, "versionId="+version, header, auth.AnonymousCredentials)
+					})
+				}
 			}
 			for name, query := range map[string]func(version string) string{
 				"upper-case":   func(v string) string { return "versionId=" + strings.ToUpper(v) },
