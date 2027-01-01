@@ -1200,11 +1200,12 @@ the source and the decommission ends as failed.
   `mc admin decommission start`. A failed decommission also starts again some
   minutes after a restart of the server. Don't remove a pool before its
   decommission is complete.
-- If all pools are on one server, starting it again can fail with `Storage resources
-  are insufficient for the write operation .minio.sys/config/`. This is a known
-  problem that is not fixed yet. Keep the pool, its objects can still be read.
-- Repeating a decommission no longer removes delete markers that were already moved.
-  Before, a deleted object could be read again afterwards.
+- Starting it again works also if a server has drives in several pools
+  ([issue #289](https://github.com/relvo-labs/granary/issues/289)). Before, it could
+  fail with `Storage resources are insufficient for the write operation
+  .minio.sys/config/`.
+- Repeating a decommission or a rebalance no longer removes delete markers that were
+  already moved. Before, a deleted object could be read again afterwards.
 - **Don't upload objects again before the repeated decommission is complete** if
   their bucket has no versioning or it is suspended. The older content that is still
   in the source can replace the new one, see
@@ -1215,6 +1216,30 @@ the source and the decommission ends as failed.
 - Versions that were lost before the upgrade don't come back. If a pool was
   decommissioned that had tiered objects, compare them with a replica, a backup or
   the records of the application, and keep the content of the tier until then.
+
+### Deleted versions whose content is still in a tier
+
+When a tiered version is deleted, a record of its content stays in the pool until the
+scanner has removed the content from the tier. Before
+[issue #288](https://github.com/relvo-labs/granary/issues/288), a decommission or a
+rebalance created a delete marker in the other pool for it. This hid older versions,
+and the content stayed in the tier. With a lifecycle rule for noncurrent versions, the
+version before the deleted one could also be lost. Now the content is removed from the
+tier before the object is removed from the source, unless another version uses it.
+
+- If this fails, for example because the tier can't be reached or some drives are
+  offline, a decommission counts a failure, keeps the object in the source and ends as
+  failed. The versions of the object are moved nevertheless. Start the decommission
+  again when the tier is available. A rebalance logs the error and leaves the whole
+  object in its pool, where the scanner tries it again.
+- This is also the case if the tier was removed from the configuration. Add it again
+  with the same name and target, then start the decommission again.
+- **Delete markers that were created by earlier releases are not repaired.** Such an
+  object can't be read although only a newer version was deleted. The time of the
+  marker is when that version was uploaded, not when it was deleted. Compare the
+  object with a replica, a backup or the records of the application. Only if the
+  marker is wrong, delete it with its version ID. The older version can then be
+  read again. Content of such versions in the tier is no longer removed by the server.
 
 **This does not make a decommission safe.** It can still lose versions or changes,
 see [issue #204](https://github.com/relvo-labs/granary/issues/204),
