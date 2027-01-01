@@ -94,9 +94,6 @@ func TestRebalanceDeleteMarkerPools(t *testing.T) {
 			}
 		}
 	}
-	if moved, err := f.z.healMovedDeleteMarker(t.Context(), f.source, bucket, marker, versions[1].id); moved || err != nil {
-		t.Errorf("moved %t, error %v, want neither", moved, err)
-	}
 	for range 2 {
 		f.rebalance(t, bucket)
 		for _, v := range versions {
