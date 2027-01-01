@@ -139,6 +139,10 @@ func TestMoveDeleteMarkerStatus(t *testing.T) {
 			{state{}, state{completed, pending}, state{completed, pending}},
 			{state{completed, ""}, state{completed, pending}, state{completed, pending}},
 			{state{completed, pending}, state{completed, failed}, state{completed, failed}},
+			// Several targets
+			{state{"arn:a=COMPLETED;arn:b=PENDING;", ""}, state{completed, ""}, state{"arn:a=COMPLETED;arn:b=PENDING;", ""}},
+			{state{pending, ""}, state{"arn:b=FAILED;", ""}, state{"arn:a=PENDING;arn:b=FAILED;", ""}},
+			{state{"", "arn:a=PENDING;arn:b=PENDING;"}, state{completed, pending}, state{completed, "arn:a=PENDING;arn:b=PENDING;"}},
 		} {
 			t.Run(fmt.Sprintf("source %q/destination %q", tt.source, tt.dest), func(t *testing.T) {
 				bucket, object := f.versions[true], f.object(mustGetUUID())
@@ -159,33 +163,38 @@ func TestMoveDeleteMarkerStatus(t *testing.T) {
 }
 
 // TestMoveDeleteMarkerUnreadable verifies that a marker that can't be read in the
-// destination is not taken for a missing one, which removed it there.
+// destination, at all or for a moment, is not taken for a missing one. It was removed.
 func TestMoveDeleteMarkerUnreadable(t *testing.T) {
 	forEachMove(t, func(t *testing.T, f *tieredMoveFixture, decom bool) {
-		bucket, object := f.versions[true], f.object(mustGetUUID())
-		versions, marker := f.putMovedMarker(t, decom, bucket, object)
-		before := f.snapshot(t, bucket, object)
-		restore := f.replaceDrives(0, func(_ int, drive StorageAPI) StorageAPI {
-			var failed atomic.Bool
-			return &markerDisk{StorageAPI: drive, bucket: bucket, versionID: marker.VersionID, beforeRead: func() error {
-				if failed.CompareAndSwap(false, true) {
-					return errDiskNotFound
+		for _, failures := range []int64{1, 1 << 30} {
+			bucket, object := f.versions[true], f.object(mustGetUUID())
+			versions, marker := f.putMovedMarker(t, decom, bucket, object)
+			before := f.snapshot(t, bucket, object)
+			restore := f.replaceDrives(0, func(_ int, drive StorageAPI) StorageAPI {
+				var reads atomic.Int64
+				return &markerDisk{StorageAPI: drive, bucket: bucket, versionID: marker.VersionID, beforeRead: func() error {
+					if reads.Add(1) <= failures {
+						return errDiskNotFound
+					}
+					return nil
+				}}
+			})
+			failed := f.move(t, decom, bucket)
+			restore()
+			f.assertStillDeleted(t, bucket, object, marker.VersionID)
+			if failures > 1 {
+				if decom && failed != 1 {
+					t.Errorf("%d versions failed, want 1", failed)
 				}
-				return nil
-			}}
-		})
-		if failed := f.move(t, decom, bucket); decom && failed != 1 {
-			t.Errorf("%d versions failed, want 1", failed)
+				if after := f.snapshot(t, bucket, object); len(after) == 0 || len(after) != len(before) {
+					t.Errorf("the source has %d files, want %d", len(after), len(before))
+				}
+			}
+			if failed := f.move(t, decom, bucket); failed != 0 {
+				t.Errorf("%d versions failed later", failed)
+			}
+			f.assertMoved(t, bucket, object, versions)
 		}
-		restore()
-		f.assertStillDeleted(t, bucket, object, marker.VersionID)
-		if after := f.snapshot(t, bucket, object); len(after) == 0 || len(after) != len(before) {
-			t.Errorf("the source has %d files, want %d", len(after), len(before))
-		}
-		if failed := f.move(t, decom, bucket); failed != 0 {
-			t.Errorf("%d versions failed later", failed)
-		}
-		f.assertMoved(t, bucket, object, versions)
 	})
 }
 

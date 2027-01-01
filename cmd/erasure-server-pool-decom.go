@@ -18,11 +18,13 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/http"
 	"slices"
@@ -739,53 +741,77 @@ func (z *erasureServerPools) expireFreeVersions(ctx context.Context, bucket stri
 
 // keepMovedDeleteMarker returns whether a pool to which a delete marker is moved
 // already has it, because the object was moved before but not removed from the source.
-// Deleting the version there again would remove the marker. The caller holds the write
-// lock of the object, so this doesn't change before the marker is stored.
+// The caller holds the write lock of the object, so this doesn't change before the
+// marker is stored. Drives that have the marker keep it then, see DeleteObject of
+// erasureObjects, so it doesn't matter if it is only found on too few of them.
 //
 // The marker may be on some drives only, so it is healed. An error is returned if there
-// is no write quorum for it, or if a pool can't be read and no other one has it. The
-// source must be kept then.
+// is no write quorum for it, if a pool can't be read and no other one has the marker, or
+// if there is another version with the same ID. The source must be kept then.
 //
 // The marker in the other pool can have another replication state, as only one of them
-// is updated. That state is kept, as the worst case is that the marker is sent again.
-// It is only taken from the source if the marker would otherwise not be sent, or not be
-// removed from the other site.
+// is updated. Its state is kept for every target that it has, so the worst case is that
+// the marker is sent again. Requests of the source for other targets are added.
 func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, object string, opts ObjectOptions) (bool, error) {
 	var (
-		dst     *erasureSets
-		got     ObjectInfo
-		readErr error
+		dst    *erasureSets
+		got    ObjectInfo
+		dstErr error
 	)
+	status, purge := opts.DeleteMarkerReplicationStatus(), opts.VersionPurgeStatus()
+	// conflicts returns whether the marker can't be stored in place of a version with
+	// the same ID. A null version is replaced, but not together with the request to
+	// remove it from the other site, or to remove the one that replaces it.
+	conflicts := func(marker bool, modTime time.Time, purgeStatus string) bool {
+		if opts.VersionID == nullVersionID {
+			return marker && !modTime.Equal(opts.MTime) && (purgeStatus != "" || purge != "")
+		}
+		return !marker || !modTime.Equal(opts.MTime) || purge == replication.VersionPurgeComplete
+	}
 	for idx, pool := range z.serverPools {
 		// The pools that are not written to
 		if idx == opts.SrcPoolIdx || opts.SkipDecommissioned && z.IsSuspended(idx) || opts.SkipRebalancing && z.IsPoolRebalancing(idx) {
 			continue
 		}
+		drives := pool.getHashedSet(object).getDisks()
+		_, errs := readAllFileInfo(ctx, drives, "", bucket, object, opts.VersionID, false, false)
+		if isAllNotFound(errs) {
+			continue
+		}
+		// This removes the version if it is dangling.
 		oi, err := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, holdsSetLock: true, NoAuditLog: true})
+		conflict := false
 		switch {
 		case isErrObjectNotFound(err) || isErrVersionNotFound(err):
+			versions, errs := readAllFileInfo(ctx, drives, "", bucket, object, opts.VersionID, false, false)
+			for i, fi := range versions {
+				conflict = conflict || errs[i] == nil && conflicts(fi.Deleted, fi.ModTime, fi.ReplicationState.VersionPurgeStatusInternal)
+			}
 		case err != nil && !oi.DeleteMarker:
-			readErr = err
+			dstErr = err
 		case oi.DeleteMarker && oi.ModTime.Equal(opts.MTime):
 			dst, got = pool, oi
-		case opts.VersionID != nullVersionID || oi.DeleteMarker && oi.VersionPurgeStatusInternal != "":
-			// Only a null version can be replaced, and not if its removal is pending.
-			readErr = fmt.Errorf("pool %d has another version %s of %s/%s", idx, opts.VersionID, bucket, object)
+		default:
+			conflict = conflicts(oi.DeleteMarker, oi.ModTime, oi.VersionPurgeStatusInternal)
+		}
+		if conflict {
+			dstErr = fmt.Errorf("pool %d has another version %s of %s/%s", idx, opts.VersionID, bucket, object)
 		}
 		if dst != nil {
 			break
 		}
 	}
 	if dst == nil {
-		return false, readErr
+		return false, dstErr
 	}
 
-	if got.VersionPurgeStatusInternal == "" {
-		purge, status := opts.VersionPurgeStatus(), opts.DeleteMarkerReplicationStatus()
-		if purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed ||
-			got.ReplicationStatusInternal == "" && (status == replication.Pending || status == replication.Failed) {
-			// With these states, the marker is updated and not removed.
-			_, err := dst.DeleteObject(ctx, bucket, object, opts)
+	if status == replication.Pending || status == replication.Failed || purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed {
+		state := &opts.DeleteReplication
+		state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
+		state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
+		state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
+		state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
+		if _, err := dst.DeleteObject(ctx, bucket, object, opts); err != nil {
 			return true, err
 		}
 	}
@@ -804,6 +830,21 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
 	}
 	return true, nil
+}
+
+// mergeReplicationTargets adds the targets of src that dst doesn't have to dst. Both
+// are internal replication or purge states. States in the old format have no targets.
+func mergeReplicationTargets(dst, src string) string {
+	merged, dstTargets := replicationStatusesMap(src), replicationStatusesMap(dst)
+	if len(merged) == 0 || dst != "" && len(dstTargets) == 0 {
+		return cmp.Or(dst, src)
+	}
+	maps.Copy(merged, dstTargets)
+	var sb strings.Builder
+	for _, arn := range slices.Sorted(maps.Keys(merged)) {
+		fmt.Fprintf(&sb, "%s=%s;", arn, merged[arn])
+	}
+	return sb.String()
 }
 
 // versionsSorter sorts FileInfo slices by version.

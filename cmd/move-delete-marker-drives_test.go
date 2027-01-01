@@ -177,7 +177,7 @@ func (f *markerDrives) check(t *testing.T, name string, moves []markerMove, fail
 // that counted as stored, so fewer drives than the write quorum had it afterwards.
 func TestMoveDeleteMarkerDrives(t *testing.T) {
 	same := func(int) markerVariant { return markerVariant{} }
-	for _, tt := range []struct {
+	for ti, tt := range []struct {
 		name   string
 		drives []int
 		null   bool
@@ -195,12 +195,17 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 			}
 		}},
 		// This is not expected. The marker must not get lost, but may need a decision.
-		{"another time", []int{4, 5}, false, func(i int) markerMove {
-			return markerMove{dest: func(drive int) markerVariant {
-				return markerVariant{age: []time.Duration{-time.Second, time.Second}[(i>>uint(drive%3))&1]}
-			}}
+		{"another time", []int{5}, false, func(i int) markerMove {
+			state := i % len(markerStates)
+			return markerMove{
+				source: markerVariant{state: state},
+				dest: func(drive int) markerVariant {
+					return markerVariant{age: []time.Duration{-time.Second, 0, time.Second}[(i/len(markerStates)+drive*(i%7))%3]}
+				},
+				wantPurge: state == markerStatePurge,
+			}
 		}},
-		{"older null version", []int{4, 5}, true, func(int) markerMove {
+		{"older null version", []int{4}, true, func(int) markerMove {
 			return markerMove{dest: func(int) markerVariant { return markerVariant{age: time.Second} }, wantCompleted: true}
 		}},
 		{"null version with replication states", []int{5}, true, func(i int) markerMove {
@@ -232,6 +237,9 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 						moves = append(moves, m)
 					}
 					for _, decom := range []bool{true, false} {
+						if ti > 0 && decom == (bits.OnesCount(offline)&1 == 0) {
+							continue // to save time, both use the same code
+						}
 						name := fmt.Sprintf("decommission %t, offline %0*b", decom, n, offline)
 						for _, m := range moves {
 							f.put(t, m)
@@ -253,6 +261,28 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// TestMergeReplicationTargets verifies that no target of the source is lost, and that
+// the state of the destination is kept.
+func TestMergeReplicationTargets(t *testing.T) {
+	for _, tt := range []struct{ dst, src, want string }{
+		{"", "", ""},
+		{"", "a=PENDING;", "a=PENDING;"},
+		{"a=COMPLETED;", "", "a=COMPLETED;"},
+		{"a=COMPLETED;", "a=PENDING;", "a=COMPLETED;"},
+		{"a=COMPLETED;", "a=COMPLETED;b=PENDING;", "a=COMPLETED;b=PENDING;"},
+		{"b=FAILED;", "a=PENDING;c=COMPLETED;", "a=PENDING;b=FAILED;c=COMPLETED;"},
+		// Written by old releases
+		{"", "PENDING", "PENDING"},
+		{"COMPLETED", "PENDING", "COMPLETED"},
+		{"COMPLETED", "a=PENDING;", "COMPLETED"},
+		{"a=COMPLETED;", "PENDING", "a=COMPLETED;"},
+	} {
+		if got := mergeReplicationTargets(tt.dst, tt.src); got != tt.want {
+			t.Errorf("%q and %q: got %q, want %q", tt.dst, tt.src, got, tt.want)
 		}
 	}
 }

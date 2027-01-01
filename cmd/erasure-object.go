@@ -2218,6 +2218,13 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		}
 	}
 
+	if opts.DataMovement && opts.DeleteMarker && opts.VersionID != "" && opts.VersionID != nullVersionID {
+		// Store the marker on every drive, also if some already have it. Without
+		// markDelete, these would remove it and still count for the write quorum.
+		// A null version is always replaced.
+		markDelete, deleteMarker = true, true
+	}
+
 	modTime := opts.MTime
 	if opts.MTime.IsZero() {
 		modTime = UTCNow()
