@@ -1339,8 +1339,9 @@ func (r *BatchJobReplicateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		}
 
 		// if one of source or target is non MinIO, just replicate the top most version like `mc mirror`
+		// A version whose deletion waits to be replicated is not that one, but the one below it is.
 		isSourceOrTargetS3 := r.Target.Type == BatchJobReplicateResourceS3 || r.Source.Type == BatchJobReplicateResourceS3
-		return !isSourceOrTargetS3 || info.IsLatest
+		return !isSourceOrTargetS3 || info.IsLatest && info.VersionPurgeStatus().Empty()
 	}
 
 	u, err := url.Parse(r.Target.Endpoint)
