@@ -450,7 +450,11 @@ func (m *folderMarkerWrite) put(content io.Reader, write func() (ObjectInfo, err
 			return ObjectInfo{}, false, err
 		}
 	}
-	return *m.kept, true, nil
+	oi = *m.kept
+	// The writer may not be allowed to read the marker. The checksum would also
+	// not be that of the request.
+	oi.Checksum = nil
+	return oi, true, nil
 }
 
 // checkObjectLockWriteAllowed is checkPutObjectLockAllowed for a write whose

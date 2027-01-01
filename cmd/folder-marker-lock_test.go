@@ -9,9 +9,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"maps"
 	"net/http"
@@ -783,6 +786,11 @@ func TestAPIFolderMarkerLockEncrypted(t *testing.T) {
 	}})
 }
 
+func folderMarkerCRC32C(content string) string {
+	sum := crc32.Checksum([]byte(content), crc32.MakeTable(crc32.Castagnoli))
+	return base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, sum))
+}
+
 // The writer may not be allowed to read the marker, so the response does not
 // name the KMS key of its content.
 func TestAPIFolderMarkerLockKMSKey(t *testing.T) {
@@ -791,6 +799,7 @@ func TestAPIFolderMarkerLockKMSKey(t *testing.T) {
 	defer func() { GlobalKMS = previousKMS }()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
 		replicaRepairBucket(t, bucket)
+		folderMarkerSources(t, obj, bucket)
 		owner := newSSEReplTestUser(t, bucket, folderMarkerActions...)
 		putOnly := newSSEReplTestUser(t, bucket, "s3:PutObject")
 		for _, stored := range []string{"", "original"} {
@@ -798,8 +807,12 @@ func TestAPIFolderMarkerLockKMSKey(t *testing.T) {
 				object := fmt.Sprintf("kms-%d/", len(stored))
 				first := folderMarkerWriteRequest(t, router, "put", bucket, object, stored, http.Header{
 					xhttp.AmzServerSideEncryption: {"aws:kms"}, xhttp.AmzServerSideEncryptionKmsID: {"folder-marker-key"}, xhttp.AmzObjectLockLegalHold: {"ON"},
+					"X-Amz-Checksum-Algorithm": {"CRC32C"}, "X-Amz-Checksum-Crc32c": {folderMarkerCRC32C(stored)},
 				}, owner)
 				replicaLockOK(t, first)
+				if first.Header().Get("X-Amz-Checksum-Crc32c") == "" {
+					t.Fatal("the marker has no checksum")
+				}
 				if first.Header().Get(xhttp.AmzServerSideEncryptionKmsID) == "" {
 					t.Fatal("the marker is not encrypted with a KMS key")
 				}
@@ -811,6 +824,21 @@ func TestAPIFolderMarkerLockKMSKey(t *testing.T) {
 				for key, values := range rec.Header() {
 					if strings.Contains(strings.ToLower(key), "kms") || strings.Contains(strings.Join(values, ","), "folder-marker-key") {
 						t.Errorf("response has %s: %v", key, values)
+					}
+				}
+				// Nor may it get the checksum of the stored content.
+				if stored == "" {
+					return // it would be that of the request
+				}
+				for operation, cred := range map[string]auth.Credentials{"put": putOnly, "copy": owner, "post": putOnly} {
+					rec = folderMarkerWriteRequest(t, router, operation, bucket, object, "", nil, cred)
+					if !folderMarkerSuccess(rec) {
+						t.Errorf("%s: HTTP %d: %s", operation, rec.Code, rec.Body)
+					}
+					for key, values := range rec.Header() {
+						if strings.Contains(strings.ToLower(key), "checksum") {
+							t.Errorf("%s: response has %s: %v", operation, key, values)
+						}
 					}
 				}
 			})
