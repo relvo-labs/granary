@@ -391,11 +391,19 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	if latestMeta.Deleted && !latestMeta.TierFreeVersion() {
 		// The quorum doesn't tell a free version from a delete marker. Earlier
 		// releases stored it as one when healing, with the same version ID. Real
-		// delete markers never have the ID of a free version.
-		for i := range partsMetadata {
-			if errs[i] == nil && partsMetadata[i].TierFreeVersion() && partsMetadata[i].ModTime.Equal(latestMeta.ModTime) {
-				latestMeta = partsMetadata[i]
+		// delete markers never have the ID of a free version. They stored delete
+		// markers without their replication and purge state, which is never removed
+		// otherwise, so one with a state is the right one.
+		for i, fi := range partsMetadata {
+			if errs[i] != nil || !fi.ModTime.Equal(latestMeta.ModTime) {
+				continue
+			}
+			if fi.TierFreeVersion() {
+				latestMeta = fi
 				break
+			}
+			if none := (ReplicationState{}); fi.Deleted && len(fi.Parts) == 0 && latestMeta.ReplicationState.Equal(none) && !fi.ReplicationState.Equal(none) {
+				latestMeta = fi
 			}
 		}
 	}

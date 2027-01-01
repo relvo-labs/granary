@@ -495,6 +495,44 @@ func (j xlMetaV2DeleteMarker) ToFileInfo(volume, path string) (FileInfo, error) 
 	return fi, nil
 }
 
+// setReplicationState stores the replication and purge state of fi in j.
+func (j *xlMetaV2DeleteMarker) setReplicationState(fi FileInfo) {
+	state := &fi.ReplicationState
+	switch status := fi.DeleteMarkerReplicationStatus(); {
+	case status.Empty():
+	case status == replication.Replica && !state.ReplicaStatus.Empty():
+		j.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(state.ReplicaStatus)
+		j.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(state.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
+	default:
+		j.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(state.ReplicationStatusInternal)
+		j.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(state.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
+	}
+	if !fi.VersionPurgeStatus().Empty() {
+		j.MetaSys[VersionPurgeStatusKey] = []byte(state.VersionPurgeStatusInternal)
+	}
+	for k, v := range state.ResetStatusesMap {
+		j.MetaSys[k] = []byte(v)
+	}
+}
+
+// copyReplicationState stores the replication and purge state that fi was read with in
+// j, and returns whether there is one. fi.ReplicationState doesn't have all of it, and
+// all drives should have the same metadata.
+func (j *xlMetaV2DeleteMarker) copyReplicationState(fi FileInfo) (ok bool) {
+	for k, v := range fi.Metadata {
+		switch {
+		case equals(k, VersionPurgeStatusKey,
+			ReservedMetadataPrefixLower+ReplicationStatus, ReservedMetadataPrefixLower+ReplicationTimestamp,
+			ReservedMetadataPrefixLower+ReplicaStatus, ReservedMetadataPrefixLower+ReplicaTimestamp),
+			strings.HasPrefix(k, ReservedMetadataPrefixLower+ReplicationReset),
+			strings.HasPrefix(k, "arn:"): // setReplicationState stores reset states that were read by ARN
+			j.MetaSys[k] = []byte(v)
+			ok = true
+		}
+	}
+	return ok
+}
+
 // Signature will return a signature that is expected to be the same across all disks.
 func (j *xlMetaV2DeleteMarker) Signature() [4]byte {
 	// Shallow copy
@@ -1399,22 +1437,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 	}
 
 	if fi.Deleted {
-		if !fi.DeleteMarkerReplicationStatus().Empty() {
-			switch fi.DeleteMarkerReplicationStatus() {
-			case replication.Replica:
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(fi.ReplicationState.ReplicaStatus)
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(fi.ReplicationState.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
-			default:
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(fi.ReplicationState.ReplicationStatusInternal)
-				ventry.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(fi.ReplicationState.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
-			}
-		}
-		if !fi.VersionPurgeStatus().Empty() {
-			ventry.DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
-		}
-		for k, v := range fi.ReplicationState.ResetStatusesMap {
-			ventry.DeleteMarker.MetaSys[k] = []byte(v)
-		}
+		ventry.DeleteMarker.setReplicationState(fi)
 	}
 
 	for i, ver := range x.versions {
@@ -1441,22 +1464,7 @@ func (x *xlMetaV2) DeleteVersion(fi FileInfo) (string, error) {
 				if len(ver.DeleteMarker.MetaSys) == 0 {
 					ver.DeleteMarker.MetaSys = make(map[string][]byte)
 				}
-				if !fi.DeleteMarkerReplicationStatus().Empty() {
-					switch fi.DeleteMarkerReplicationStatus() {
-					case replication.Replica:
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaStatus] = []byte(fi.ReplicationState.ReplicaStatus)
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicaTimestamp] = []byte(fi.ReplicationState.ReplicaTimeStamp.UTC().Format(time.RFC3339Nano))
-					default:
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationStatus] = []byte(fi.ReplicationState.ReplicationStatusInternal)
-						ver.DeleteMarker.MetaSys[ReservedMetadataPrefixLower+ReplicationTimestamp] = []byte(fi.ReplicationState.ReplicationTimeStamp.UTC().Format(time.RFC3339Nano))
-					}
-				}
-				if !fi.VersionPurgeStatus().Empty() {
-					ver.DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.ReplicationState.VersionPurgeStatusInternal)
-				}
-				for k, v := range fi.ReplicationState.ResetStatusesMap {
-					ver.DeleteMarker.MetaSys[k] = []byte(v)
-				}
+				ver.DeleteMarker.setReplicationState(fi)
 				err = x.setIdx(i, *ver)
 				return "", err
 			}
@@ -1635,6 +1643,11 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 		}
 		if fi.TierFreeVersion() {
 			ventry.DeleteMarker.setFreeVersion(fi)
+		}
+		// Healing stores what was read from another drive. A new marker for an
+		// object that isn't on this drive is the same as from DeleteVersion.
+		if !ventry.DeleteMarker.copyReplicationState(fi) {
+			ventry.DeleteMarker.setReplicationState(fi)
 		}
 	} else {
 		ventry.Type = ObjectType

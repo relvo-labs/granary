@@ -63,8 +63,7 @@ func (j xlMetaV2Object) InitFreeVersion(fi FileInfo) (xlMetaV2Version, bool) {
 
 // setFreeVersion makes j the free-version that fi was read from. The result is the same
 // as from InitFreeVersion. If the free-version was deleted with its ID since, and this
-// waits to be replicated, that state is not restored. The drives then have different
-// signatures for it, which doesn't matter for the cleanup.
+// waits to be replicated, AddVersion adds that state.
 func (j *xlMetaV2DeleteMarker) setFreeVersion(fi FileInfo) {
 	j.MetaSys[ReservedMetadataPrefixLower+freeVersion] = []byte{}
 	for _, k := range []string{metaTierName, metaTierObjName, metaTierVersionID} {

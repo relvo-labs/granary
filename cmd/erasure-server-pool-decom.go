@@ -810,7 +810,8 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
 	}
 
-	// Healing stores the marker without its state, so requests are stored afterwards.
+	// Healing only writes to drives without the marker. Others can have another state,
+	// so requests are stored on all of them.
 	state := &opts.DeleteReplication
 	state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
 	state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
