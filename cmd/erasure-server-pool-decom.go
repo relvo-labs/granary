@@ -908,6 +908,7 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 				}
 
 				// gr.Close() is ensured by decommissionObject().
+				healed := false
 				for range 3 {
 					if version.IsRemote() {
 						if err := z.DecomTieredObject(ctx, bi.Name, version.Name, version, ObjectOptions{
@@ -954,6 +955,13 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 							decomLogIf(ctx, err)
 							break
 						}
+					}
+					if isErrReadQuorum(err) && !healed {
+						// This read has no lock, so it keeps a dangling version. Remove
+						// it with the lock, if it is one, and read again.
+						healed = true
+						set.healDangling(ctx, bi.Name, encodeDirObject(version.Name), versionID, madmin.HealOpts{})
+						continue
 					}
 					if err != nil {
 						failure = true

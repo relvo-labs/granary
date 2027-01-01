@@ -2728,9 +2728,7 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 		if opts.Pool != nil && *opts.Pool != idx {
 			continue
 		}
-		if z.IsSuspended(idx) {
-			continue
-		}
+		suspended := z.IsSuspended(idx)
 		errs := make([]error, len(erasureSet.sets))
 		wk, _ := workers.New(3)
 		for idx, set := range erasureSet.sets {
@@ -2741,7 +2739,14 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 			go func(idx int, set *erasureObjects) {
 				defer wk.Give()
 
-				errs[idx] = set.listAndHeal(ctx, bucket, prefix, opts.Recursive, opts.ScanMode, healEntry)
+				err := set.listAndHeal(ctx, bucket, prefix, opts.Recursive, opts.ScanMode, healEntry)
+				if suspended {
+					// The pool is only listed to remove dangling versions, see HealObject.
+					// It may be gone, which must not fail healing of the others.
+					healingLogOnceIf(ctx, err, fmt.Sprintf("heal-suspended-pool-%d-%d", set.poolIndex, set.setIndex))
+					return
+				}
+				errs[idx] = err
 			}(idx, set)
 		}
 		wk.Wait()
@@ -2758,31 +2763,39 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 	return nil
 }
 
+// HealObject heals a version in all pools. Nothing is written to a pool that is
+// decommissioned, or for which this failed or was canceled. Dangling versions
+// are removed there too, since nothing else does that for reads that have found
+// them, and they fail requests and the decommission (issue #283).
 func (z *erasureServerPools) HealObject(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
 	object = encodeDirObject(object)
 
 	errs := make([]error, len(z.serverPools))
 	results := make([]madmin.HealResultItem, len(z.serverPools))
+	suspended := make([]bool, len(z.serverPools))
 	var wg sync.WaitGroup
 	for idx, pool := range z.serverPools {
-		if z.IsSuspended(idx) {
-			continue
+		heal := pool.HealObject
+		if suspended[idx] = z.IsSuspended(idx); suspended[idx] {
+			heal = pool.getHashedSet(object).healDangling
 		}
 		wg.Add(1)
-		go func(idx int, pool *erasureSets) {
+		go func(idx int) {
 			defer wg.Done()
-			result, err := pool.HealObject(ctx, bucket, object, versionID, opts)
+			result, err := heal(ctx, bucket, object, versionID, opts)
 			result.Object = decodeDirObject(result.Object)
 			errs[idx] = err
 			results[idx] = result
-		}(idx, pool)
+		}(idx)
 	}
 	wg.Wait()
 
-	// Return the first nil error
-	for idx, err := range errs {
-		if err == nil {
-			return results[idx], nil
+	// Return the first nil error, preferably of a pool that is healed.
+	for _, inSuspended := range []bool{false, true} {
+		for idx, err := range errs {
+			if err == nil && suspended[idx] == inSuspended {
+				return results[idx], nil
+			}
 		}
 	}
 
