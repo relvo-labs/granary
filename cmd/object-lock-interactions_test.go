@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -207,11 +208,21 @@ func TestConcurrentDeletesAndProtection(t *testing.T) {
 		})
 	}
 	for i := range uploads {
-		uploads[i] = mustGetUUID()
-		// Only upload to the first pool. Reads don't lock the others, and may
-		// remove a version that is being written there as a dangling one. That is
-		// not specific to deletes, and not what is tested here.
-		run(func() { f.putInPool(t, uploads[i], ObjectOptions{Versioned: true}) })
+		run(func() {
+			// Reading the tags of the object before may not be possible while
+			// another upload is stored. Clients repeat the request then.
+			var rec *httptest.ResponseRecorder
+			for range 20 {
+				if rec = f.s3(t, http.MethodPut, noncurrentLockObject, nil, "uploaded"); rec.Code != http.StatusServiceUnavailable {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("upload: HTTP %d: %s", rec.Code, rec.Body)
+			}
+			uploads[i] = responseVersion(rec)
+		})
 	}
 	done := make(chan struct{})
 	go func() {
