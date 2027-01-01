@@ -309,7 +309,8 @@ func TestMoveDeleteMarkerOtherPool(t *testing.T) {
 				}
 				f.setPool(1, nil)
 				restore := f.replaceDrives(1, func(_ int, drive StorageAPI) StorageAPI {
-					return &markerDisk{StorageAPI: drive, bucket: bucket, versionID: versions[1].id, beforeRead: func() error { return errDiskNotFound }}
+					// Without space, so that objects are moved to the first pool
+					return &markerDisk{StorageAPI: fullDisk{drive}, bucket: bucket, versionID: versions[1].id, beforeRead: func() error { return errDiskNotFound }}
 				})
 				failed := f.move(t, decom, bucket)
 				restore()
@@ -346,7 +347,12 @@ func TestMoveDeleteMarkerNullObject(t *testing.T) {
 				if err := f.moveMarker(t.Context(), bucket, object, marker); err != nil {
 					t.Fatal(err)
 				}
-				f.assertStillDeleted(t, bucket, encodeDirObject(object), nullVersionID)
+				if n, _, _ := f.markerState(t, 0, bucket, encodeDirObject(object), nullVersionID); n != 4 {
+					t.Errorf("the marker is on %d drives of the destination, want 4", n)
+				}
+				if rec := f.s3(t, http.MethodGet, bucket, object, nil, nil, ""); rec.Code != http.StatusNotFound {
+					t.Errorf("GET of the deleted object: HTTP %d", rec.Code)
+				}
 			}
 		}
 	})
