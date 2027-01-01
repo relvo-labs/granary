@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/relvo-labs/granary/internal/bucket/replication"
 )
 
 func TestNewerNoncurrentVersions(t *testing.T) {
@@ -179,5 +180,70 @@ func TestEmptyEvaluator(t *testing.T) {
 		if event.Action != NoneAction {
 			t.Fatalf("got %v, want %v", event.Action, NoneAction)
 		}
+	}
+}
+
+// A version whose deletion waits to be replicated is neither the current version, nor
+// one that is retained. The version below is current, but nothing applies to it yet.
+func TestEvaluatorPurgePending(t *testing.T) {
+	now := time.Date(2025, time.February, 10, 23, 0, 0, 0, time.UTC)
+	active := &replication.Config{Rules: []replication.Rule{{Status: replication.Enabled}}}
+	type version struct {
+		purge            replication.VersionPurgeStatusType
+		latest, marker   bool
+		want, wantActive Action // without and with replication rules
+	}
+	const pending, failed = replication.VersionPurgePending, replication.VersionPurgeFailed
+	expiration := Expiration{Days: 1, set: true}
+	deleteAll := Expiration{Days: 1, DeleteAll: Boolean{val: true, set: true}, set: true}
+	for _, test := range []struct {
+		name     string
+		rule     Rule
+		versions []version // latest first
+	}{
+		{"expiration", Rule{Expiration: expiration}, []version{{purge: pending, latest: true, marker: true}, {latest: true}}},
+		{"expiration without pending", Rule{Expiration: expiration}, []version{{latest: true, want: DeleteAction, wantActive: DeleteAction}, {purge: pending, marker: true}}},
+		{"all versions", Rule{Expiration: deleteAll}, []version{{purge: failed, latest: true, marker: true}, {purge: pending, latest: true, marker: true}, {latest: true}}},
+		{"all versions without pending", Rule{Expiration: deleteAll}, []version{{latest: true, want: DeleteAllVersionsAction, wantActive: DeleteAllVersionsAction}, {}}},
+		{"marker expiration", Rule{DelMarkerExpiration: DelMarkerExpiration{Days: 1}}, []version{{purge: pending, latest: true, marker: true}, {latest: true}}},
+		{"marker expiration below", Rule{DelMarkerExpiration: DelMarkerExpiration{Days: 1}}, []version{{purge: pending, latest: true, marker: true}, {latest: true, marker: true}}},
+		{"transition", Rule{Transition: Transition{Days: 1, StorageClass: "TIER", set: true}}, []version{{purge: pending, latest: true, marker: true}, {latest: true}}},
+		{"only version", Rule{Expiration: expiration}, []version{{purge: pending, latest: true, marker: true, want: DeleteVersionAction}}},
+		{
+			"retained", Rule{NoncurrentVersionExpiration: NoncurrentVersionExpiration{NewerNoncurrentVersions: 1, set: true}},
+			[]version{
+				{latest: true},
+				{purge: pending, marker: true},
+				{},
+				{purge: failed, marker: true, want: DeleteVersionAction},
+				{want: DeleteVersionAction, wantActive: DeleteVersionAction},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.rule.Status = Enabled
+			objs := make([]ObjectOpts, len(test.versions))
+			for i, v := range test.versions {
+				objs[i] = ObjectOpts{
+					Name: "obj", VersionID: uuid.NewString(), NumVersions: len(objs), ModTime: now.AddDate(0, 0, -10-i),
+					IsLatest: v.latest, DeleteMarker: v.marker, VersionPurgeStatus: v.purge,
+				}
+				if !v.latest {
+					objs[i].SuccessorModTime = now.AddDate(0, 0, -9-i)
+				}
+			}
+			for _, rcfg := range []*replication.Config{nil, active} {
+				events := NewEvaluator(Lifecycle{Rules: []Rule{test.rule}}).WithReplicationConfig(rcfg).eval(objs, now)
+				for i, v := range test.versions {
+					want := v.want
+					if rcfg != nil {
+						want = v.wantActive
+					}
+					if events[i].Action != want {
+						t.Errorf("replicated=%v: version %d: got %v, want %v", rcfg != nil, i, events[i].Action, want)
+					}
+				}
+			}
+		})
 	}
 }
