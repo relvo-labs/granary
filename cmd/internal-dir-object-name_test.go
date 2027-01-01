@@ -612,8 +612,8 @@ func TestAPIInternalDirObjectNameListing(t *testing.T) {
 	execInternalDirTest(t, func(t *testing.T, obj ObjectLayer, bucket string, router http.Handler, user auth.Credentials) {
 		type listing struct {
 			XMLName  xml.Name
-			Contents []struct{ Key, ETag string }
-			Version  []struct{ Key, ETag string }
+			Contents []struct{ Key string }
+			Version  []struct{ Key string }
 		}
 		list := func(t *testing.T, kind, prefix string, maxKeys, want int, cred auth.Credentials) (keys []string) {
 			t.Helper()
