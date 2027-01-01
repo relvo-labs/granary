@@ -655,6 +655,25 @@ delete protected versions and send events for failed deletions until they are
 upgraded. Upgrade all servers without delay, or disable rules for noncurrent
 versions in buckets with Object Lock until that is done.
 
+## Upgrading with lifecycle rules, tiers or replicated deletions
+
+Several fixes for these features only protect versions completely once all servers are
+upgraded, and don't repair what earlier releases left. Follow these steps if objects
+have versions and a bucket has lifecycle rules for them, content in a remote tier, or
+replicates deletions. The sections about
+[lifecycle rules](#lifecycle-expiration-keeps-the-current-version),
+[decommissioning](#decommission-keeps-tiered-versions-that-cant-be-moved) and
+[healing](#healing-keeps-the-cleanup-records-of-a-tier) have the details.
+
+1. Disable lifecycle rules with `NoncurrentVersionExpiration`,
+   `ExpiredObjectDeleteMarker` or `DelMarkerExpiration`. If that isn't possible, don't
+   delete the latest version of an object by its version ID until step 3 is done.
+2. Don't decommission or rebalance pools, and don't replace drives or heal objects.
+3. Upgrade all servers.
+4. If objects with tiered versions were healed, or moved to another pool, by an earlier
+   release, [find and repair wrong delete markers](#find-and-repair-wrong-delete-markers).
+5. Enable the rules again.
+
 ## Lifecycle expiration keeps the current version
 
 Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
@@ -672,13 +691,8 @@ versions, in two cases:
   a tier. Only the deletion is prevented in this case: the version can still be
   moved to a tier, where it stays readable.
 
-One case remains, also without a tier. If the latest version was deleted by its ID
-and this deletion is still to be replicated, for example because the target is
-offline, the version before it can still expire as noncurrent. It is then missing
-once the replication is complete, see
-[issue #294](https://github.com/relvo-labs/granary/issues/294). Until this is fixed,
-don't delete the latest version by its ID in buckets that replicate such deletions
-while the target is offline, or disable the rules for noncurrent versions.
+Versions whose deletion waits to be replicated are described
+[below](#while-a-deletion-waits-to-be-replicated).
 
 No configuration is needed. **Versions that were already deleted do not come
 back**, and if their content was in a tier, it was removed there, too. Restore
@@ -713,9 +727,8 @@ Rules can apply at another time than before:
   versions that are kept because they are the current one.
 
 Each server expires the versions it finds on its own drives, so the current
-version can be deleted until all servers are upgraded. Until then, don't delete
-the latest version by its ID in such buckets, or disable the rules for noncurrent
-versions.
+version can be deleted until all servers are
+[upgraded](#upgrading-with-lifecycle-rules-tiers-or-replicated-deletions).
 
 ### While a deletion waits to be replicated
 
@@ -766,11 +779,17 @@ expired, so it could be lost together with the source. Further changes:
   listed the object, the versions below are kept and the job reports them as failed.
   Start it again after the deletion is replicated.
 
-Deletions by users and by replication work as before. Two things are not covered:
+Deletions by users and by replication work as before. Some things are not covered:
 
-- Until all servers are upgraded, an older one can still delete the version below.
-  While a target is offline, don't delete the latest version by its ID in buckets with
-  a rule for noncurrent versions or `DelMarkerExpiration`, or disable these rules.
+- Until all servers are
+  [upgraded](#upgrading-with-lifecycle-rules-tiers-or-replicated-deletions), an older
+  one can still delete the version below.
+- Drives that an earlier release healed can have the delete marker without this state,
+  see [below](#state-of-replicated-delete-markers).
+- Healing doesn't restore an object version in this state on a replaced drive. If its
+  content is in a tier, the drive gets a delete marker in this state instead. Moving it
+  to another pool does the same. The version below is kept in all cases, but the content
+  can stay in the tier after the deletion is complete.
 - `ExpiredObjectAllVersions` and `DelMarkerExpiration` don't check other changes again
   before they delete all versions. This is tracked in
   [issue #261](https://github.com/relvo-labs/granary/issues/261).
@@ -1196,9 +1215,9 @@ version it moved, unless its content was in a remote tier. Policies that deny ac
 `s3:ExistingObjectTag` no longer applied to these objects, and lifecycle rules
 with a tag filter didn't select them. Multipart objects that are encrypted or
 compressed also got another ETag. Versions are now stored in the other pool as
-they were. As before, versions whose replicated deletion is not complete yet stay
-in the source pool, see
-[issue #222](https://github.com/relvo-labs/granary/issues/222).
+they were. Versions whose deletion still
+[waits to be replicated](#while-a-deletion-waits-to-be-replicated) are moved as delete
+markers that wait for the same.
 
 - An upgrade doesn't bring back what was lost. A version doesn't show whether it
   had tags. If a pool was rebalanced or decommissioned before the upgrade, compare
@@ -1366,14 +1385,9 @@ tier before the object is removed from the source, unless another version uses i
   can slow it down.
 - A decommission also fails if the tier was removed from the configuration. Add it again
   with the same name and target, then start the decommission again.
-- **Delete markers that were created by earlier releases are not repaired.** Such an
-  object can't be read although only a newer version was deleted. The time of the
-  marker is when that version was uploaded, not when it was deleted. Compare the
-  object with a replica, a backup or the records of the application. Only if the
-  marker is wrong, heal the object, and then delete the marker with its version ID if it
-  is still there. The older version can then be read again. Content of such versions in
-  the tier is no longer removed by the server. Lifecycle rules can delete the older
-  version before, see [below](#healing-keeps-the-cleanup-records-of-a-tier).
+- **Delete markers that were created by earlier releases are not repaired**, and
+  lifecycle rules can delete the older version below them. See
+  [how to find and repair them](#find-and-repair-wrong-delete-markers).
 
 **This does not make a decommission safe.** It can still lose versions or changes,
 see [issue #204](https://github.com/relvo-labs/granary/issues/204),
@@ -1394,29 +1408,52 @@ pools or a decommission. Now all ways to heal restore the record as it was.
   marker when objects are listed, when a bucket is walked through or when a replaced
   drive is healed. Before, valid versions could expire, and the object could be
   deleted at the destination of the replication.
-- **Disable lifecycle rules with `NoncurrentVersionExpiration`,
-  `ExpiredObjectDeleteMarker` or `DelMarkerExpiration` before the upgrade** if objects
-  with tiered versions were healed by an earlier release. The rules take a wrong marker
-  for a real one, and can permanently delete the version below, also after the upgrade.
-  Heal these objects and check them as described here, then enable the rules again.
-- **Upgrade all nodes, and avoid replacing drives or healing before that.** An older
-  node still writes delete markers to its own drives and can hide an object. It
-  doesn't change the records on the drives of upgraded nodes. The storage format is
-  the same, and older releases can read the records.
-- Healing an object replaces such a marker if another drive still has the record. There
-  is no search for others, and **markers that are on all drives are not repaired**.
-- To recognize them, list the versions of objects that return 404 unexpectedly. The
-  time of a wrong marker is when the deleted version was uploaded, not when it was
-  deleted. Compare the object with a replica, a backup or the records of the
-  application. If the marker is wrong, **heal the object first**. If a drive still has the
-  record, this replaces the marker, and the content is removed from the tier later. Only
-  if it is still a delete marker then, delete it with its version ID. The older version
-  can then be read again, but the server no longer removes the tiered content.
+- An older server still writes delete markers to its own drives and can hide an object.
+  It doesn't change the records on the drives of
+  [upgraded](#upgrading-with-lifecycle-rules-tiers-or-replicated-deletions) servers. The
+  storage format is the same, and older releases can read the records.
 - **Don't delete an entry whose storage class is the name of the tier.** Listings of
   versions also show the records as delete markers, in this way. They disappear after
   the cleanup, and deleting one leaves the content in the tier. The storage class of
   delete markers is not part of the S3 API, so many clients don't show it. Look at the
   XML of the response to `GET /bucket?versions`.
+
+### Find and repair wrong delete markers
+
+Earlier releases left a delete marker in place of a record when they healed an object, or
+moved it to another pool. Such an object can't be read although only a newer version was
+deleted. There is no search for these markers, and lifecycle rules take them for real
+ones and can permanently delete the version below, also after the upgrade. Keep the
+rules disabled until this is done:
+
+1. List the versions of objects that return 404 unexpectedly. The time of a wrong
+   marker is when the deleted version was uploaded, not when it was deleted.
+2. Compare the object with a replica, a backup or the records of the application.
+3. If the marker is wrong, **heal the object first**, with `mc admin heal`. If a drive
+   still has the record, this replaces the marker, and the content is removed from the
+   tier later.
+4. Only if it is still a delete marker then, delete it with its version ID. The older
+   version can then be read again, but the server no longer removes the tiered content.
+
+### State of replicated delete markers
+
+Healing also keeps the replication state of a delete marker, and whether its removal
+[waits to be replicated](#while-a-deletion-waits-to-be-replicated). Before, a healed
+drive stored the marker without them. It could then be sent to the other site again. A
+marker that waited for its removal counted as a real one, so that lifecycle rules could
+delete the version below after drives were replaced. The same applied to drives that had
+no version of the object when the marker was created.
+
+- An older server still stores markers without their state on its own drives when they
+  are healed. An upgraded server heals from any drive that has the state. If an older one
+  does the healing, it can also send a marker without it to drives of upgraded servers.
+- A drive that lost the state in this way isn't repaired by healing. If the removal of a
+  marker is pending, the next attempt to replicate that stores it on all drives again. If
+  no drive has it anymore, the marker stays, and has to be deleted with its version ID.
+- Times of the replication and the state of a resync can still be lost when a marker is
+  moved to another pool, see
+  [issue #282](https://github.com/relvo-labs/granary/issues/282). A marker can then be
+  sent once more.
 
 ## Repeated signed headers are rejected
 
