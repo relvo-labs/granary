@@ -509,13 +509,25 @@ func (z *erasureServerPools) readsLockOtherNodes() bool {
 type copyCommitLock struct {
 	objectWriteLocker
 	closeSource func()
+
+	// check decides whether the destination may be replaced. It is called with
+	// the lock, which is released again if there is an error.
+	check func(ctx context.Context) error
 }
 
 func (l copyCommitLock) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
 	if l.closeSource != nil {
 		l.closeSource()
 	}
-	return l.objectWriteLocker.GetLock(ctx, timeout)
+	lkctx, err := l.objectWriteLocker.GetLock(ctx, timeout)
+	if err != nil {
+		return lkctx, err
+	}
+	if err := l.check(lkctx.Context()); err != nil {
+		l.Unlock(lkctx)
+		return LockContext{ctx: ctx, cancel: func() {}}, err
+	}
+	return lkctx, nil
 }
 
 // splitByLockNodes groups the indices of objects by the nodes that lock them.

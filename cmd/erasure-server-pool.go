@@ -1501,11 +1501,30 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 
 	cpSrcDstSame := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 
+	checkPrecond := func(ctx context.Context) error {
+		if dstOpts.CheckPrecondFn == nil {
+			return nil
+		}
+		dstInfo, _, err := z.getLatestObjectInfoWithIdx(ctx, dstBucket, dstObject, ObjectOptions{
+			VersionID:        dstOpts.VersionID,
+			Versioned:        dstOpts.Versioned,
+			VersionSuspended: dstOpts.VersionSuspended,
+			NoLock:           true,
+		})
+		if err == nil && dstOpts.CheckPrecondFn(dstInfo) {
+			return PreConditionFailed{}
+		}
+		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+			return err
+		}
+		return nil
+	}
+
 	var commitLock objectWriteLocker
 	if !dstOpts.NoLock {
 		ns := z.newObjectWriteLock(dstBucket, dstObject)
 		if !cpSrcDstSame && z.readsLockOtherNodes() {
-			commitLock = copyCommitLock{ns, dstOpts.CloseSourceFn}
+			commitLock = copyCommitLock{ns, dstOpts.CloseSourceFn, checkPrecond}
 		} else {
 			lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
 			if err != nil {
@@ -1517,17 +1536,8 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		dstOpts.NoLock = true
 	}
 
-	if dstOpts.CheckPrecondFn != nil {
-		dstInfo, _, err := z.getLatestObjectInfoWithIdx(ctx, dstBucket, dstObject, ObjectOptions{
-			VersionID:        dstOpts.VersionID,
-			Versioned:        dstOpts.Versioned,
-			VersionSuspended: dstOpts.VersionSuspended,
-			NoLock:           true,
-		})
-		if err == nil && dstOpts.CheckPrecondFn(dstInfo) {
-			return ObjectInfo{}, PreConditionFailed{}
-		}
-		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+	if commitLock == nil {
+		if err := checkPrecond(ctx); err != nil {
 			return ObjectInfo{}, err
 		}
 	}
