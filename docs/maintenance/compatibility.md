@@ -1185,3 +1185,35 @@ Object Lock settings and replicated lifecycle expiry rules.
   there.
 - Upgrade all sites. An older release still uses the old rules for its own
   repairs, and does not report when it removed tags, encryption or quota.
+
+## Decommission keeps tiered versions that can't be moved
+
+Before [issue #286](https://github.com/relvo-labs/granary/issues/286), a
+decommission counted a version whose content is in a remote tier as moved even if
+that failed, for example because the other pools had no space or too few drives
+online. It then removed the version from the source, and the object was lost
+although its content was still in the tier. Now the move is tried three times like
+for other versions. If it still fails, it is counted as failed, the object stays in
+the source and the decommission ends as failed.
+
+- Correct the cause, then start the decommission again with
+  `mc admin decommission start`. A failed decommission also starts again some
+  minutes after a restart of the server. Don't remove a pool before its
+  decommission is complete.
+- Repeating a decommission no longer removes delete markers that were already moved.
+  Before, a deleted object could be read again afterwards.
+- **Don't upload objects again before the repeated decommission is complete** if
+  their bucket has no versioning or it is suspended. The older content that is still
+  in the source can replace the new one, see
+  [issue #230](https://github.com/relvo-labs/granary/issues/230).
+- If a tiered version was stored on some drives only, listings of versions can show
+  additional delete markers for it. They are records for the cleanup of the tier and
+  don't hide the object.
+- Versions that were lost before the upgrade don't come back. If a pool was
+  decommissioned that had tiered objects, compare them with a replica, a backup or
+  the records of the application, and keep the content of the tier until then.
+
+**This does not make a decommission safe.** It can still lose versions or changes,
+see [issue #204](https://github.com/relvo-labs/granary/issues/204),
+[issue #230](https://github.com/relvo-labs/granary/issues/230) and
+[issue #277](https://github.com/relvo-labs/granary/issues/277).
