@@ -374,3 +374,44 @@ func TestHealDrivesObjectPurgePending(t *testing.T) {
 		}
 	})
 }
+
+// TestHealDeleteMarkerOtherID verifies that the state of another delete marker of the
+// same time isn't taken for one that the latest marker has lost. The drive would get the
+// other marker, and with its state the version below could be read again.
+func TestHealDeleteMarkerOtherID(t *testing.T) {
+	forEachHealFreeVersionFixture(t, func(t *testing.T, f *healFreeVersionFixture) {
+		for name, state := range deleteMarkerStates {
+			t.Run(name, func(t *testing.T) {
+				bucket, object, versions := f.putPurgePending(t, purgeRuleMarker, "local", "marker")
+				want := f.headers(t, f.drives[0], bucket, object)
+				last := len(f.drives) - 1
+				marker, err := f.drives[last].ReadVersion(t.Context(), "", bucket, object, versions[1].id, ReadOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = f.drives[last].DeleteVersion(t.Context(), bucket, object, marker, false, DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				other := FileInfo{Name: object, VersionID: mustGetUUID(), ModTime: marker.ModTime, Deleted: true, MarkDeleted: true, ReplicationState: state}
+				if err = f.drives[last].DeleteVersion(t.Context(), bucket, object, other, false, DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if fi, err := f.drives[last].ReadVersion(t.Context(), "", bucket, object, "", ReadOptions{}); err != nil || fi.VersionID != other.VersionID || !fi.ModTime.Equal(marker.ModTime) {
+					t.Fatalf("setup: latest version %+v, %v", fi, err)
+				}
+				f.lose(t, bucket, object, 0)
+				// The API heals versions by ID. Only without one, the latest version of each drive is read.
+				for _, id := range []string{"", versions[0].id} {
+					if _, err = f.set.healObject(t.Context(), bucket, object, id, madmin.HealOpts{}, false, false); err != nil {
+						t.Error(err)
+					}
+				}
+				for i, drive := range f.drives[:last] {
+					if got := f.headers(t, drive, bucket, object); fmt.Sprint(got) != fmt.Sprint(want) {
+						t.Errorf("drive %d has %v, want %v", i, got, want)
+					}
+				}
+			})
+		}
+	})
+}
