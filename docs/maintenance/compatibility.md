@@ -1028,8 +1028,10 @@ complete version before it (issue #283). This concerns
 
 - deployments with several server pools, for any request that reads the object
   meanwhile: downloads, `HEAD`, or another upload of the same object
-- deployments with one pool only for S3 Select if the erasure sets are on different
-  nodes, and for listings with `max-keys=1` and the name of the object as prefix.
+- deployments with one pool for a few requests that don't lock the object where it is
+  stored: S3 Select if the erasure sets are on different nodes, some listings, such
+  as with `max-keys=1` and the name of the object as prefix, and copies of an object
+  to itself.
 
 Only requests that have locked the object where it is stored remove such a version
 now. Others leave it, and have it healed in the background, usually within seconds.
