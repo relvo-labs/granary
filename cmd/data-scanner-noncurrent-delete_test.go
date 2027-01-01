@@ -65,6 +65,7 @@ func TestScannerNoncurrentServerLog(t *testing.T) {
 	tests := []string{
 		"TestScannerNoncurrentProtectionMissingOnAnyDisk", "TestScannerNoncurrentProtectedInOtherPool", "TestScannerNoncurrentReports",
 		"TestScannerNoncurrentWriteQuorum", "TestScannerNoncurrentPoolWriteQuorum", "TestScannerNoncurrentInvalidProtection", "TestScannerNoncurrentUnknownBucketLock", "TestDeleteObjectVersionsSplit",
+		"TestScannerNoncurrentCurrentAfterScan",
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v", "-test.timeout=5m")
 	cmd.Env = append(os.Environ(), noncurrentLogEnv+"=1")
