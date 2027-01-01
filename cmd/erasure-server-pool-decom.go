@@ -706,6 +706,39 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 	return err
 }
 
+// healMovedDeleteMarker returns whether a pool that is not decommissioned already
+// has the same delete marker, because an earlier decommission of the object failed.
+// It may have been stored on some drives only, so it is healed. An error is returned
+// if there is no write quorum for it afterwards.
+func (z *erasureServerPools) healMovedDeleteMarker(ctx context.Context, bucket string, marker FileInfo, versionID string) (bool, error) {
+	object := encodeDirObject(marker.Name)
+	pinfo, _, _ := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
+		VersionID:          versionID,
+		MetadataChg:        true, // look for this version, not for the latest one
+		SkipDecommissioned: true,
+	})
+	got, want := pinfo.ObjInfo, marker.ToObjectInfo(bucket, marker.Name, true)
+	if !got.DeleteMarker || !got.ModTime.Equal(want.ModTime) ||
+		got.ReplicationStatusInternal != want.ReplicationStatusInternal ||
+		got.VersionPurgeStatusInternal != want.VersionPurgeStatusInternal {
+		return false, nil
+	}
+	res, err := z.serverPools[pinfo.Index].HealObject(ctx, bucket, object, versionID, madmin.HealOpts{})
+	if err != nil {
+		return true, err
+	}
+	stored := 0
+	for _, drive := range res.After.Drives {
+		if drive.State == madmin.DriveStateOk {
+			stored++
+		}
+	}
+	if stored < len(res.After.Drives)/2+1 {
+		return true, InsufficientWriteQuorum{Bucket: bucket, Object: marker.Name}
+	}
+	return true, nil
+}
+
 // versionsSorter sorts FileInfo slices by version.
 //
 //msgp:ignore versionsSorter
@@ -865,23 +898,27 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 
 				var failure, ignore bool
 				if version.Deleted {
-					_, err := z.DeleteObject(ctx,
-						bi.Name,
-						version.Name,
-						ObjectOptions{
-							// Since we are preserving a delete marker, we have to make sure this is always true.
-							// regardless of the current configuration of the bucket we must preserve all versions
-							// on the pool being decommissioned.
-							Versioned:          true,
-							VersionID:          versionID,
-							MTime:              version.ModTime,
-							DeleteReplication:  version.ReplicationState,
-							SrcPoolIdx:         idx,
-							DataMovement:       true,
-							DeleteMarker:       true, // make sure we create a delete marker
-							SkipDecommissioned: true, // make sure we skip the decommissioned pool
-							NoAuditLog:         true,
-						})
+					// Moving a delete marker again would remove it from the other pool.
+					moved, err := z.healMovedDeleteMarker(ctx, bi.Name, version, versionID)
+					if !moved {
+						_, err = z.DeleteObject(ctx,
+							bi.Name,
+							version.Name,
+							ObjectOptions{
+								// Since we are preserving a delete marker, we have to make sure this is always true.
+								// regardless of the current configuration of the bucket we must preserve all versions
+								// on the pool being decommissioned.
+								Versioned:          true,
+								VersionID:          versionID,
+								MTime:              version.ModTime,
+								DeleteReplication:  version.ReplicationState,
+								SrcPoolIdx:         idx,
+								DataMovement:       true,
+								DeleteMarker:       true, // make sure we create a delete marker
+								SkipDecommissioned: true, // make sure we skip the decommissioned pool
+								NoAuditLog:         true,
+							})
+					}
 					if err != nil {
 						// This can happen when rebalance stop races with ongoing rebalance workers.
 						// These rebalance failures can be ignored.

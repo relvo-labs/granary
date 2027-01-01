@@ -177,6 +177,14 @@ type moveDisk struct {
 	writeMetadata  func() error // for tiered versions
 	deleteVersion  error
 	deleteMetadata error
+	renameMarker   error
+}
+
+func (d *moveDisk) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (RenameDataResp, error) {
+	if dstVolume == d.bucket && d.renameMarker != nil && fi.Deleted {
+		return RenameDataResp{}, d.renameMarker
+	}
+	return d.StorageAPI.RenameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
 }
 
 func (d *moveDisk) WriteMetadata(ctx context.Context, origvolume, volume, path string, fi FileInfo) error {
@@ -435,13 +443,16 @@ func TestDecommissionStatus(t *testing.T) {
 	failure := func(name string) func(t *testing.T, f *tieredMoveFixture, bucket, object string) func() {
 		return tieredMoveFailures[slices.IndexFunc(tieredMoveFailures, func(failure tieredMoveFailure) bool { return failure.name == name })].start
 	}
-	onDrives := func(source bool, disk moveDisk) func(t *testing.T, f *tieredMoveFixture, bucket, object string) func() {
+	onDrives := func(source bool, n int, disk moveDisk) func(t *testing.T, f *tieredMoveFixture, bucket, object string) func() {
 		return func(_ *testing.T, f *tieredMoveFixture, bucket, _ string) func() {
 			idx := 0
 			if source {
 				idx = f.source
 			}
-			return f.replaceDrives(idx, func(_ int, drive StorageAPI) StorageAPI {
+			return f.replaceDrives(idx, func(i int, drive StorageAPI) StorageAPI {
+				if i >= n {
+					return drive
+				}
 				d := disk
 				d.StorageAPI, d.bucket = drive, bucket
 				return &d
@@ -457,9 +468,11 @@ func TestDecommissionStatus(t *testing.T) {
 		{"no failure", []string{"local", "marker", "tiered"}, func(*testing.T, *tieredMoveFixture, string, string) func() { return func() {} }, false},
 		{"tiered version", []string{"tiered"}, failure("write errors on all drives"), true},
 		{"lock of tiered version", []string{"tiered"}, failure("lock timeout"), true},
-		{"delete marker", []string{"local", "marker"}, onDrives(false, moveDisk{deleteVersion: errFaultyDisk}), true},
-		{"removal from the source", []string{"local", "tiered"}, onDrives(true, moveDisk{deleteMetadata: errFaultyDisk}), true},
-		{"removal of deleted object from the source", []string{"tiered", "local", "marker"}, onDrives(true, moveDisk{deleteMetadata: errFaultyDisk}), true},
+		{"delete marker", []string{"local", "marker"}, onDrives(false, 4, moveDisk{deleteVersion: errFaultyDisk}), true},
+		{"delete marker on two drives", []string{"local", "marker"}, onDrives(false, 2, moveDisk{deleteVersion: errFaultyDisk}), true},
+		{"delete marker after tiered version", []string{"local", "marker", "tiered"}, failure("no write quorum with two drives"), true},
+		{"removal from the source", []string{"local", "tiered"}, onDrives(true, 4, moveDisk{deleteMetadata: errFaultyDisk}), true},
+		{"removal of deleted object from the source", []string{"tiered", "local", "marker"}, onDrives(true, 4, moveDisk{deleteMetadata: errFaultyDisk}), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			forEachTieredMoveFixture(t, func(t *testing.T, f *tieredMoveFixture) {
@@ -510,4 +523,57 @@ func TestDecommissionStatus(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestDecommissionPartialDeleteMarker verifies that the source keeps a delete
+// marker while the other pool has it on too few drives.
+func TestDecommissionPartialDeleteMarker(t *testing.T) {
+	forEachTieredMoveFixture(t, func(t *testing.T, f *tieredMoveFixture) {
+		bucket, object := f.versions[true], f.object(mustGetUUID())
+		versions := f.putVersions(t, bucket, object, "local", "marker")
+		before := f.snapshot(t, bucket, object)
+		restore := f.replaceDrives(0, func(i int, drive StorageAPI) StorageAPI {
+			if i < 2 {
+				return &moveDisk{StorageAPI: drive, bucket: bucket, deleteVersion: errFaultyDisk}
+			}
+			return drive
+		})
+		if moved, failed := f.decommissionItems(t, bucket); moved != 1 || failed != 1 {
+			t.Errorf("%d versions were moved and %d failed, want 1 and 1", moved, failed)
+		}
+		restore()
+		// Healing reports an error if it can't write, but not if drives are offline.
+		restore = f.replaceDrives(0, func(i int, drive StorageAPI) StorageAPI {
+			if i < 2 {
+				return &moveDisk{StorageAPI: drive, bucket: bucket, renameMarker: errFaultyDisk}
+			}
+			return drive
+		})
+		if moved, failed := f.decommissionItems(t, bucket); moved != 1 || failed != 1 {
+			t.Errorf("%d versions were moved and %d failed again, want 1 and 1", moved, failed)
+		}
+		restore()
+		marker, err := f.drives[0].ReadVersion(t.Context(), "", bucket, object, versions[1].id, ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore = f.replaceDrives(0, func(i int, drive StorageAPI) StorageAPI {
+			if i < 2 {
+				return nil
+			}
+			return drive
+		})
+		if moved, err := f.z.healMovedDeleteMarker(t.Context(), bucket, marker, versions[1].id); !moved || !isErrWriteQuorum(err) {
+			t.Errorf("moved %t with error %v, want no write quorum", moved, err)
+		}
+		restore()
+		if !maps.Equal(before, f.snapshot(t, bucket, object)) {
+			t.Error("the source has changed")
+		}
+		f.assertReadable(t, bucket, object, versions)
+		if moved, failed := f.decommissionItems(t, bucket); moved != 2 || failed != 0 {
+			t.Errorf("%d versions were moved and %d failed later, want 2 and 0", moved, failed)
+		}
+		f.assertMoved(t, bucket, object, versions)
+	})
 }
