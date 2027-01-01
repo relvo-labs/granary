@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,6 +271,10 @@ func TestExpiryPurgePendingAfterRequest(t *testing.T) {
 				var queued []string
 				got := f.report(t, func() {
 					queued = expireAfter(t, f.obj, func() {
+						if strings.HasPrefix(test.queued, "DeleteVersionAction") {
+							f.get(t, ids[0]) // only for this version
+							return
+						}
 						f.s3OK(t, http.MethodGet, "", url.Values{"versions": {""}}, "")
 					}, func() {
 						if missed {
@@ -303,6 +308,14 @@ func TestExpiryPurgePendingAfterRequest(t *testing.T) {
 					t.Fatalf("setup: queued %v, want %s", queued, want)
 				}
 				got.assertRemoved(t)
+				wantErr := "waits to be replicated"
+				if action == "DeleteVersionAction" {
+					wantErr = noncurrentCurrentError
+				}
+				if !test.recent { // a newer version exists, so it is just not due
+					got.assertKept(t, ids[idx[0]-'0'], wantErr)
+				}
+				got.assertLogged(t, 0, "") // as expected, not a failure
 				slices.Reverse(left)
 				for i := range 4 {
 					if missed && i == 0 {
@@ -310,6 +323,50 @@ func TestExpiryPurgePendingAfterRequest(t *testing.T) {
 					}
 					f.assertVersionsOn(t, i, left...)
 				}
+			})
+		}
+	}
+}
+
+// The newer version can be in another pool while data is moved.
+func TestExpiryPurgePendingInPools(t *testing.T) {
+	for _, rule := range []string{purgeRuleAll, purgeRuleDays, freeVersionRuleExpire} {
+		for _, pending := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/pending=%v", rule, pending), func(t *testing.T) {
+				pools := newNoncurrentPoolFixtures(t, false)
+				f := pools[0]
+				f.s3OK(t, http.MethodPut, "", url.Values{"lifecycle": {""}},
+					`<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter></Filter>`+rule+`</Rule></LifecycleConfiguration>`)
+				version, latest := mustGetUUID(), mustGetUUID()
+				f.putInPool(t, version, f.nextOpts())
+				pools[1].putInPool(t, latest, f.nextOpts())
+				if pending {
+					internal := purgeTestARN + "=" + string(replication.VersionPurgePending) + ";"
+					if _, err := pools[1].sets.DeleteObject(t.Context(), f.bucket, noncurrentLockObject, ObjectOptions{
+						VersionID: latest, Versioned: true,
+						DeleteReplication: ReplicationState{VersionPurgeStatusInternal: internal, PurgeTargets: versionPurgeStatusesMap(internal)},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var task ObjectInfo
+				for _, oi := range f.versionsOn(t, 0) {
+					task = oi // as seen by the scanner of this pool, which doesn't know the other
+				}
+				queued := expireAfter(t, f.obj, func() {
+					f.get(t, version)
+					if rule == purgeRuleAll {
+						globalExpiryState.enqueueByDays(task, lifecycle.Event{Action: lifecycle.DeleteAllVersionsAction}, lcEventSrc_Scanner)
+					}
+				}, nil)
+				if !pending && rule != freeVersionRuleExpire {
+					if len(queued) == 0 {
+						t.Error("nothing was queued")
+					}
+					return // as before
+				}
+				f.assertVersions(t, version)
+				pools[1].assertVersions(t, latest)
 			})
 		}
 	}
@@ -621,15 +678,11 @@ func TestBatchExpirePurgePendingLatest(t *testing.T) {
 						if report := f.run(t, newBatchExpireJob(mustGetUUID(), test.retain)); report.Failed {
 							t.Errorf("the job failed: %+v", report)
 						}
-						var keys []string
+						var left []ObjectInfo
 						for _, i := range want {
-							keys = append(keys, batchExpireVersionKey(versions[i]))
+							left = append(left, versions[i])
 						}
-						slices.Sort(keys)
-						got := slices.DeleteFunc(f.versions(t), func(s string) bool { return !strings.HasPrefix(s, object) })
-						if !slices.Equal(got, keys) {
-							t.Errorf("versions left\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(keys, "\n"))
-						}
+						f.assertLeftOf(t, object, left...)
 					}
 					run(test.left)
 					if t.Failed() {
@@ -679,4 +732,63 @@ func TestBatchExpirePurgePendingAfterList(t *testing.T) {
 			})
 		}
 	})
+}
+
+// This also applies to the versions below, which are deleted one by one. They are
+// reported as failed then, for the job to be repeated.
+func TestBatchExpirePurgePendingBeforeDelete(t *testing.T) {
+	for _, lockEnabled := range []bool{false, true} {
+		forEachBatchExpireBackend(t, MakeBucketOptions{VersioningEnabled: true, LockEnabled: lockEnabled}, func(t *testing.T, f *batchExpireFixture) {
+			for _, status := range []replication.VersionPurgeStatusType{replication.VersionPurgePending, replication.VersionPurgeFailed, replication.VersionPurgeComplete} {
+				for _, retain := range []int{0, 1} {
+					if retain == 0 && !lockEnabled {
+						continue // see TestBatchExpirePurgePendingAfterList
+					}
+					t.Run(fmt.Sprintf("lock=%v/%s/retain %d", lockEnabled, status, retain), func(t *testing.T) {
+						object := "object-" + mustGetUUID()
+						version, latest := f.put(t, object, 3*time.Hour, nil), f.put(t, object, 2*time.Hour, nil)
+						var once sync.Once
+						f.api = &batchExpireLayer{ObjectLayer: f.obj, before: func([]ObjectToDelete) error {
+							once.Do(func() {
+								internal := purgeTestARN + "=" + string(status) + ";"
+								if _, err := f.obj.DeleteObject(t.Context(), batchExpireTestBucket, object, ObjectOptions{
+									VersionID: latest.VersionID, Versioned: true,
+									DeleteReplication: ReplicationState{VersionPurgeStatusInternal: internal, PurgeTargets: versionPurgeStatusesMap(internal)},
+								}); err != nil {
+									t.Error(err)
+								}
+							})
+							return nil
+						}}
+						report := f.run(t, newBatchExpireJob(mustGetUUID(), retain))
+						if !report.Failed {
+							t.Errorf("unexpected report: %+v", report)
+						}
+						want := []ObjectInfo{version}
+						if status != replication.VersionPurgeComplete {
+							want = append(want, latest)
+						}
+						f.assertLeftOf(t, object, want...)
+						if _, err := f.obj.DeleteObject(t.Context(), batchExpireTestBucket, object, ObjectOptions{DeletePrefix: true, DeletePrefixObject: true}); err != nil {
+							t.Fatal(err)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+// assertLeftOf verifies which versions of an object are left.
+func (f *batchExpireFixture) assertLeftOf(t *testing.T, object string, want ...ObjectInfo) {
+	t.Helper()
+	var keys []string
+	for _, oi := range want {
+		keys = append(keys, batchExpireVersionKey(oi))
+	}
+	slices.Sort(keys)
+	got := slices.DeleteFunc(f.versions(t), func(s string) bool { return !strings.HasPrefix(s, object) })
+	if !slices.Equal(got, keys) {
+		t.Errorf("versions left\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(keys, "\n"))
+	}
 }

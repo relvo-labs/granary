@@ -399,6 +399,7 @@ func (r *BatchJobExpire) expireAllVersions(ctx context.Context, api ObjectLayer,
 	_, err = api.DeleteObject(ctx, r.Bucket, encodeDirObject(object), ObjectOptions{
 		DeletePrefix:       true,
 		DeletePrefixObject: true, // use prefix delete on exact object (this is an optimization to avoid fan-out calls)
+		KeepPurgePending:   true,
 	})
 	return err
 }
@@ -406,9 +407,15 @@ func (r *BatchJobExpire) expireAllVersions(ctx context.Context, api ObjectLayer,
 // Expire expires object versions which have already matched supplied filter conditions.
 // The error of a version kept because of its retention or legal hold is ObjectLocked.
 func (r *BatchJobExpire) Expire(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete) []error {
+	return r.expire(ctx, api, vc, objsToDel, false)
+}
+
+// expire is Expire. With noncurrent, it also keeps versions that are the current one by then.
+func (r *BatchJobExpire) expire(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, objsToDel []ObjectToDelete, noncurrent bool) []error {
 	opts := ObjectOptions{
 		PrefixEnabledFn:  vc.PrefixEnabled,
 		VersionSuspended: vc.Suspended(),
+		NoncurrentOnly:   noncurrent,
 	}
 
 	allErrs := make([]error, 0, len(objsToDel))
@@ -448,7 +455,8 @@ var errBatchExpireOtherVersions = errors.New("other versions of the object could
 
 // expireLatestLast calls Expire for the given latest versions after all others,
 // and only if no other version of the same object failed. The rules apply to the
-// latest version, without it nothing would match the versions left behind.
+// latest version, without it nothing would match the versions left behind. The
+// others must still be noncurrent.
 // done is called with every result as soon as it is known, and returns whether
 // to try again after an error. These versions are returned in retry, and the
 // latest versions that were not tried because they wait for one in waiting.
@@ -475,7 +483,7 @@ func (r *BatchJobExpire) expireLatestLast(ctx context.Context, api ObjectLayer, 
 			continue
 		}
 		// The names in the slice passed to Expire may be changed.
-		for i, err := range r.Expire(ctx, api, vc, slices.Clone(objs)) {
+		for i, err := range r.expire(ctx, api, vc, slices.Clone(objs), !wantLatest) {
 			again := done(objs[i], err)
 			if err == nil || errors.As(err, &ObjectLocked{}) {
 				continue
@@ -756,6 +764,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 		versionsCount int
 		toDel         []expireObjInfo
 		expireAll     bool // all versions of prevObj are deleted at once
+		skipped       string
 		failed        bool
 		done          bool
 	)
@@ -783,6 +792,17 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 			if result.Err != nil {
 				failed = true
 				batchLogIf(ctx, result.Err)
+				continue
+			}
+			if result.Item.Name == skipped {
+				continue
+			}
+			if result.Item.IsLatest && !result.Item.VersionPurgeStatus.Empty() {
+				// It is no delete marker, and the version below becomes the
+				// current one. Until then the rules can't tell.
+				pushToExpire()
+				skipped = result.Item.Name
+				batchLogIf(ctx, fmt.Errorf("skipping object %s, %w", result.Item.Name, errVersionPurgePending))
 				continue
 			}
 			// Apply filter to find the matching rule to apply expiry
@@ -841,7 +861,9 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 					}
 					continue
 				}
-				versionsCount++
+				if result.Item.VersionPurgeStatus.Empty() {
+					versionsCount++ // others can't be read anymore
+				}
 			} else {
 				// switch the object
 				pushToExpire()
