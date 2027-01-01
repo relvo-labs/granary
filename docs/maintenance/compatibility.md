@@ -1205,7 +1205,10 @@ the source and the decommission ends as failed.
   fail with `Storage resources are insufficient for the write operation
   .minio.sys/config/`.
 - Repeating a decommission or a rebalance no longer removes delete markers that were
-  already moved. Before, a deleted object could be read again afterwards.
+  already moved. Before, a deleted object could be read again afterwards. The
+  replication state of the marker in the other pool is kept, so a marker can be sent
+  to another site once more. If the other pool can't be read, the source is kept: a
+  decommission counts a failure, and a rebalance logs the error.
 - **Don't upload objects again before the repeated decommission is complete** if
   their bucket has no versioning or it is suspended. The older content that is still
   in the source can replace the new one, see
@@ -1232,7 +1235,10 @@ tier before the object is removed from the source, unless another version uses i
   failed. The versions of the object are moved nevertheless. Start the decommission
   again when the tier is available. A rebalance logs the error and leaves the whole
   object in its pool, where the scanner tries it again.
-- This is also the case if the tier was removed from the configuration. Add it again
+- **If a tier is offline, make it available before you start a decommission or a
+  rebalance.** Each object with such a record tries to reach the tier, so many of them
+  can slow it down.
+- A decommission also fails if the tier was removed from the configuration. Add it again
   with the same name and target, then start the decommission again.
 - **Delete markers that were created by earlier releases are not repaired.** Such an
   object can't be read although only a newer version was deleted. The time of the
