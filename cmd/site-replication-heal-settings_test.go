@@ -1078,6 +1078,32 @@ func TestHealObjectLockNeedsVersioning(t *testing.T) {
 	}
 }
 
+// importSettings imports an archive with the given settings on one site.
+func (b *healBed) importSettings(t *testing.T, site int, settings healSettings) (report string) {
+	t.Helper()
+	bucket := b.sites[site].bucket
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, value := range settings {
+		w, err := zw.Create(bucket + "/" + healFiles[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.WriteString(w, strings.ReplaceAll(value, "BUCKET", bucket)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	globalDeploymentIDPtr.Store(&b.sites[site].id)
+	rec := recreateRequest(t, b.router, http.MethodPut, "/minio/admin/v3/import-bucket-metadata", buf.String(), nil, globalActiveCred)
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	return rec.Body.String()
+}
+
 // An import sends only what was imported. Settings that were made with the
 // bucket, or changed long ago, are not a change of today.
 func TestImportBucketMetadataKeepsOtherSites(t *testing.T) {
@@ -1099,22 +1125,8 @@ func TestImportBucketMetadataKeepsOtherSites(t *testing.T) {
 			}
 			want := healVariant(2)
 			want[healTags] = strings.ReplaceAll(healVariant(3)[healTags], "audit", "imported")
-			var buf bytes.Buffer
-			zw := zip.NewWriter(&buf)
-			w, err := zw.Create(b.sites[0].bucket + "/" + bucketTaggingConfig)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = io.WriteString(w, want[healTags]); err != nil {
-				t.Fatal(err)
-			}
-			if err = zw.Close(); err != nil {
-				t.Fatal(err)
-			}
-			globalDeploymentIDPtr.Store(&b.sites[0].id)
-			rec := recreateRequest(t, b.router, http.MethodPut, "/minio/admin/v3/import-bucket-metadata", buf.String(), nil, globalActiveCred)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tagging":{"isSet":true}`) {
-				t.Fatal(rec.Code, rec.Body)
+			if body := b.importSettings(t, 0, healSettings{healTags: want[healTags]}); !strings.Contains(body, `"tagging":{"isSet":true}`) {
+				t.Fatal(body)
 			}
 			if d := b.diff(t, 1, want); len(d) > 0 {
 				t.Errorf("after the import: %v", d)
@@ -1129,6 +1141,118 @@ func TestImportBucketMetadataKeepsOtherSites(t *testing.T) {
 			}
 		})
 	}
+}
+
+// versions sets the versioning of a site, at the given time after the creation of
+// its bucket. Object Lock is only enabled later, by the import.
+func (b *healBed) versions(t *testing.T, site int, config string, after time.Duration) {
+	t.Helper()
+	meta := recreateLoad(t, b.obj, b.sites[site].bucket)
+	meta.VersioningConfigXML, meta.VersioningConfigUpdatedAt = []byte(config), meta.Created.Add(after)
+	if err := globalBucketMetadataSys.save(t.Context(), meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Object Lock needs versioning. An import that only has Object Lock must not
+// leave other sites without it, and must not replace their own versioning,
+// unless that is older than the one of this site.
+func TestImportObjectLockSendsVersioning(t *testing.T) {
+	b := newHealBed(t, 3)
+	lock := healVariant(2)[healLock]
+	own, other := healVariant(3)[healVersions], healVariant(4)[healVersions]
+	for _, tc := range []struct {
+		name string
+		// The versioning of the importing site and the next one, and the time it
+		// was set after the creation of the bucket.
+		from, to           string
+		fromAfter, toAfter time.Duration
+		want               string
+	}{
+		{name: "missing", from: healDefaultVersions, want: healDefaultVersions},
+		{name: "missing, changed", from: own, fromAfter: -time.Hour, want: own},
+		{name: "unchanged", from: healDefaultVersions, to: healDefaultVersions, want: healDefaultVersions},
+		{name: "changed there", from: healDefaultVersions, to: other, toAfter: time.Millisecond, want: other},
+		{name: "changed there before the creation", from: healDefaultVersions, to: other, toAfter: -time.Hour, want: other},
+		{name: "older there", from: own, fromAfter: 2 * time.Millisecond, to: other, toAfter: time.Millisecond, want: own},
+		{name: "newer there", from: own, fromAfter: time.Millisecond, to: other, toAfter: 2 * time.Millisecond, want: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b.reset()
+			b.lock = false
+			b.create(t, 0)
+			b.create(t, 1, 0)
+			b.create(t, 2, 0, 1)
+			b.lock = true
+			b.versions(t, 0, tc.from, tc.fromAfter)
+			b.versions(t, 1, tc.to, tc.toAfter)
+			before := recreateLoad(t, b.obj, b.sites[1].bucket).VersioningConfigUpdatedAt
+			sent := recreateLoad(t, b.obj, b.sites[0].bucket).VersioningConfigUpdatedAt
+
+			if body := b.importSettings(t, 0, healSettings{healLock: lock}); !strings.Contains(body, `"olock":{"isSet":true}`) {
+				t.Fatal(body)
+			}
+			meta := recreateLoad(t, b.obj, b.sites[1].bucket)
+			if got := string(meta.ObjectLockConfigXML); got != lock {
+				t.Errorf("Object Lock %q, want %q", got, lock)
+			}
+			if got := string(meta.VersioningConfigXML); got != tc.want {
+				t.Errorf("versioning %q, want %q", got, tc.want)
+			}
+			// It was not changed by the import, and must not look like that.
+			wantTime := before
+			if tc.to != tc.want {
+				wantTime = sent
+			}
+			if got := meta.VersioningConfigUpdatedAt; !got.Equal(wantTime) {
+				t.Errorf("versioning changed at %v, want %v", got, wantTime)
+			}
+			locked := false
+			for _, item := range b.sites[1].received {
+				if item.ObjectLockConfig != nil {
+					locked = true
+				} else if item.Versioning != nil && locked {
+					t.Error("versioning was sent after Object Lock")
+				}
+			}
+		})
+	}
+	// A site that gets versioning from the import must not pass it on as a
+	// change of its own.
+	t.Run("third site", func(t *testing.T) {
+		b.reset()
+		b.lock = false
+		b.create(t, 0)
+		b.create(t, 1, 0)
+		b.create(t, 2, 0, 1)
+		b.lock = true
+		b.versions(t, 1, "", 0)
+		b.versions(t, 2, other, time.Millisecond)
+		b.importSettings(t, 0, healSettings{healLock: lock})
+		for run := range 6 {
+			b.healFrom(t, run%3)
+		}
+		for i := range b.sites {
+			if got := b.settings(t, i); got[healVersions] != other || got[healLock] != lock {
+				t.Errorf("site %d has versioning %q and Object Lock %q", i, got[healVersions], got[healLock])
+			}
+		}
+	})
+	// Importing both sends them together.
+	t.Run("both", func(t *testing.T) {
+		b.reset()
+		b.create(t, 0)
+		b.create(t, 1, 0)
+		b.create(t, 2, 0, 1)
+		b.versions(t, 1, "", 0)
+		b.importSettings(t, 0, healSettings{healLock: lock, healVersions: healDefaultVersions})
+		if got := b.settings(t, 1); got[healVersions] != healDefaultVersions || got[healLock] != lock {
+			t.Errorf("versioning %q and Object Lock %q", got[healVersions], got[healLock])
+		}
+		if n := len(b.sites[1].received); n != 1 {
+			t.Errorf("%d requests, want 1", n)
+		}
+	})
 }
 
 // All combinations of the own settings and those of another site.
