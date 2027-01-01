@@ -1037,14 +1037,24 @@ Only requests that have locked the object where it is stored remove such a versi
 now. Others leave it, and have it healed in the background, usually within seconds.
 Healing waits for uploads, and only removes the version if it is really broken.
 
+A version can also stay broken, for example if drives go offline during an upload.
+In versioned buckets, a request for the latest version then could remove the complete
+version before it instead, even under retention or legal hold. This also concerned
+deployments with one pool (issue #284). Now a version is only removed after all
+drives were asked for that version, and too few have it. If any drive can't answer,
+nothing is removed.
+
+- A dry run of healing no longer removes broken versions. It reports them, and
+  objects that can't be repaired, as healing would.
 - While a version is being stored, or until a broken one is healed, requests can
   fail with `503 SlowDownRead` where they returned `404` before. This includes an
   upload, which reads the tags of the existing object first. Repeat the request, as
   SDKs do.
 - A heal request of the admin API with `nolock` no longer removes broken versions.
-- **Versions that were lost before the upgrade don't come back.** If you have several
-  pools, compare important objects with their source or a replica, and upload what is
-  missing again. Servers that are not upgraded yet can still remove versions.
+- **Versions that were lost before the upgrade don't come back.** Compare important
+  objects with their source or a replica, above all if you have several pools or had
+  drives offline during uploads, and upload what is missing again. Servers that are not
+  upgraded yet can still remove versions.
 
 ## Moving objects between pools keeps tags, Expires and ETag
 
