@@ -304,6 +304,11 @@ Known limitations:
   version that some drives miss, if the others are too few to read it. Earlier
   releases removed what was left of it. The delete succeeds once the version has
   been healed or cleaned up.
+- With several server pools, a replicated delete of a version can fail with `503`
+  while too many drives of any pool are offline to read the object there, also in
+  buckets without Object Lock. Nothing is deleted by mistake. The delete succeeds
+  when it is repeated after the pool is back. If the nodes are down too, it waits
+  for their locks first, see [below](#several-pools-with-nodes-down).
 
 The destination decides, so upgrade it first. While its servers run different
 releases, those that are not upgraded yet still delete protected versions. The
@@ -616,18 +621,16 @@ missed. No configuration is needed, but in buckets with Object Lock enabled:
 - A version is also kept if its state cannot be determined: too few drives can
   be read, the lock metadata on a drive is incomplete or invalid, or the version
   has a retention and the server set with `MINIO_NTP_SERVER` does not answer.
-- Deleting many versions of one object takes longer, because each version is
-  read from all drives first. The object is locked during that time. If versions
-  have a retention, this includes one request to the server set with
-  `MINIO_NTP_SERVER`, which can take several seconds if it does not answer.
+- Deleting many versions of one object takes longer. A batch of up to 1000
+  versions is read from all drives and checked before any of them is deleted. If
+  versions have a retention, this includes one request to the server set with
+  `MINIO_NTP_SERVER`, which can take several seconds if it does not answer. The
+  object is locked until the batch is done, so protection cannot be set between
+  the check and the deletion, see
+  [below](#deletes-lock-the-nodes-that-uploads-use).
 
-Two limitations remain:
-
-- Protection that is set between the check and the deletion, usually a very
-  short time, can still be missed in some distributed deployments, see
-  [issue #263](https://github.com/relvo-labs/granary/issues/263).
-- A server that has not yet received the change that enabled Object Lock for a
-  bucket does not check the versions in it.
+One limitation remains: a server that has not yet received the change that
+enabled Object Lock for a bucket does not check the versions in it.
 
 If the Object Lock configuration of a bucket cannot be read, none of its
 noncurrent versions are deleted. This applies to any bucket. Versions that are
@@ -724,114 +727,11 @@ get default settings, delete and recreate the bucket.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
 
-## Stored names of directory objects are rejected
-
-A directory object, whose name ends with `/`, is stored under a name that ends
-with `__XLDIR__` instead. Since
-[issue #269](https://github.com/relvo-labs/granary/issues/269), requests can no
-longer use such names. They fail with HTTP 400 `XMinioInvalidObjectName`,
-whether the object exists or not, and also for users that no policy restricts.
-Deleting multiple objects reports the error for the key and deletes the others.
-A force delete is also rejected if any path element of the name ends that way.
-Listings with such a prefix only return names that start with it.
-
-Batch replication from another S3 server doesn't write objects with such names,
-and logs an error for each. If the job retries, its final counts and status can
-be wrong, see [issue #268](https://github.com/relvo-labs/granary/issues/268).
-
-With `x-minio-extract`, files in a ZIP archive whose name ends with `__XLDIR__`
-can no longer be read individually. Download the archive instead.
-
-Existing data stays available, use `foo/` instead of `foo__XLDIR__`. Content
-that was uploaded under the stored name with server-side encryption is an
-exception, but unless it is empty it could not be read before either, by
-either name. Unfinished multipart uploads with such a name can no longer be
-completed or aborted, and are removed by the cleanup of stale uploads. Upgrade
-all servers, since earlier releases still accept these names.
-
-## Deleting a bucket with Object Lock on several sites
-
-With site replication, a bucket that is deleted on one site is also deleted on
-the others. Since [issue #213](https://github.com/relvo-labs/granary/issues/213),
-a site keeps such a bucket if Object Lock is enabled and the bucket has any
-version or delete marker, protected or not. It also keeps it if it cannot read
-the bucket settings. Earlier releases deleted the bucket with all its versions,
-for example if it was still empty on the site where it was deleted. They still
-do so when asked by a newer release, so upgrade all sites. Buckets without
-Object Lock are deleted as before.
-
-The sites then differ until this is resolved. `mc admin replicate status`
-reports a mismatch for the bucket: some sites have it, others have marked it as
-deleted. The deletion is tried again about every 30 seconds by one of the sites
-that have deleted the bucket. With more than two sites, this is not always the
-one that received the request to delete it. That site logs `unable to delete
-bucket` with the name of each site that kept it, and the latter log `Bucket not
-empty`. Other buckets are not affected.
-
-First find out which site is right, then:
-
-1. Save the bucket policy, default retention and other settings of the bucket
-   that was kept.
-2. Create the bucket again, with Object Lock, on a site that deleted it. This
-   is also needed to delete the bucket everywhere: versions deleted before that
-   are no longer listed, but wait for the other site and keep the bucket from
-   becoming empty.
-3. Wait until the objects are replicated, and check the settings on all sites.
-   The settings of the bucket that was kept are copied to the new one, usually
-   within a minute. If a site runs a release without the fix for issue #272,
-   creating the bucket can still reset settings such as the policy and the
-   default retention everywhere. The protection of existing versions does not
-   change. Apply the saved settings again if necessary.
-4. To delete the bucket after all, delete all versions once their protection
-   allows it, then delete the empty bucket.
-
-## Repairing bucket settings on several sites
-
-If a setting of a bucket differs between sites, site replication copies it from
-the site that changed it last. Since
-[issue #272](https://github.com/relvo-labs/granary/issues/272), a site that has
-not changed the setting since its bucket was created is never the source.
-Before, a new bucket could remove the policy and the default retention from the
-other sites. This applies to the policy, tags, encryption, quota, versioning,
-Object Lock settings and replicated lifecycle expiry rules.
-
-- Removing a policy, tags, encryption or quota is now also copied to a site that
-  was not available at that time. Before, tags, encryption and quota came back
-  from that site.
-- Object Lock settings are now also sent to other sites, not only fetched by
-  them. A newer change of the default retention applies to all sites, including
-  a shorter one or its removal. An empty or older setting does not replace one
-  that was changed, and Object Lock itself is never disabled.
-- If no site has changed a setting since the bucket was created, existing
-  settings are not replaced, even if the sites differ. A site that has no
-  versioning or Object Lock settings at all, for example because the server
-  stopped while creating the bucket, adds them from another site. It does not add
-  Object Lock if versioning is suspended or excludes prefixes there, and logs
-  this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
-  because it may have been removed.
-- Adding a site now also sends the Object Lock settings of existing buckets
-  immediately, not only with the next repair. Object Lock without a default
-  retention that was not changed since the bucket was created does not replace a
-  retention on another site.
-- Object Lock settings are not repaired on a site where versioning of the bucket
-  is missing, suspended or excludes prefixes. The site that tries it logs this.
-  Missing versioning is added by the site itself, and Object Lock follows with
-  the next repair. In the other cases enable versioning without exclusions.
-- Importing bucket metadata sends only the imported settings to other sites.
-  Before, all settings of the bucket were sent and replaced later changes there.
-- If two sites changed a setting at exactly the same time, all sites choose the
-  same one.
-- Before the upgrade, check that tags, encryption and quota of each bucket are
-  the same on all sites. Older releases can leave a time that looks like the
-  setting was removed. If it is only present on another site and was not copied
-  yet, it could be removed there.
-- Upgrade all sites. An older release still uses the old rules for its own
-  repairs, and does not report when it removed tags, encryption or quota.
-
 ## Protected folder markers are kept
 
-A folder marker is an object whose name ends with `/`. Writing one always
-replaces its `null` version, also in a versioned bucket. Since
+A folder marker is an object whose name ends with `/`. Writing one
+replaces its `null` version, also in a versioned bucket. Only fan-out `POST`
+requests add a version there, unless versioning excludes folders. Since
 [issue #177](https://github.com/relvo-labs/granary/issues/177), this no longer
 replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold:
 
@@ -839,7 +739,8 @@ replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold
   repeated `mc mirror` runs and archive extractions keep working. The stored
   marker does not change: metadata, tags, retention and legal hold of the request
   are ignored, although they still have to be valid and permitted. The response
-  has the ETag of the stored marker. There is no event and no replication.
+  has the ETag of the stored marker, but no checksum. There is no event and no
+  replication.
 - Writing content is rejected with the usual error for protected objects (HTTP
   400, `InvalidRequest`). This includes copying a marker that has content onto
   itself to change its metadata. `X-Amz-Bypass-Governance-Retention` has no
@@ -854,7 +755,9 @@ is created again, or the delete marker is removed.
 To change the marker, use the retention, legal hold and tagging requests, or wait
 until it is no longer protected. Markers without protection are written as before.
 The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,
-FTP, SFTP and batch replication from a remote source. For replicated writes, see
+FTP, SFTP and batch replication from a remote source. The
+[stored name](#stored-names-of-directory-objects-are-rejected) of a marker can't
+be used instead. For replicated writes, see
 [above](#replication-into-object-lock-protected-versions).
 
 ## Default retention applies to uploads with legal hold and POST
@@ -871,7 +774,11 @@ as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
   follow the first rule;
 - any upload while the server set in `MINIO_NTP_SERVER` did not answer. If the
   default retention applies, such uploads are now rejected with HTTP 400
-  (`InvalidRequest`), so repeat them later.
+  (`InvalidRequest`), so repeat them later. Two cases need attention. An Extract
+  (Snowball) request that ignores errors still returns HTTP 200, but does not
+  write these entries; check that the objects exist before you delete the source.
+  Permitted replicas that are written with `POST` are rejected too. Bucket and
+  site replication do not use `POST`, so they are not affected.
 
 No additional permission is required. An explicit retention still takes
 precedence, and bucket and site replication only keep the lock of the source.
@@ -909,11 +816,15 @@ the policy had not seen. Some requests that used to succeed are now rejected:
   tag.
 - More than one `x-amz-tagging` value is rejected with HTTP 400 (`InvalidTag`),
   unless the header and the query parameter have the same value once each. Tags
-  in the query must now be valid, like those in the header.
+  in the query must now be valid, like those in the header. Tags that can't be
+  decoded are rejected wherever they are in the value, not only at its end.
 - When an archive is extracted, each entry is authorized with the tags in its own
   PAX records, which must be valid. As before, `x-amz-tagging` of the request
   itself is ignored, and entries with errors are skipped if the request asks for
-  that, but a denied entry fails the request.
+  that, but a denied entry fails the request. Before that, the request needs
+  `s3:PutObject` for the prefix it extracts to, without any tags. If a policy
+  only allows uploads with certain tags, allow this prefix separately. Otherwise
+  the whole request is rejected with HTTP 403.
 
 `CopyObject` uses `x-amz-tagging` only with `x-amz-tagging-directive: REPLACE`.
 Without it the request succeeds, but the value is now ignored, and the tags of
@@ -988,6 +899,31 @@ and query parameters do not count. In a bucket with default encryption:
   default encryption.
 - A `Deny` on the value `aws:kms` also rejects forms without encryption fields if
   the default is SSE-KMS.
+
+## Stored names of directory objects are rejected
+
+A directory object, whose name ends with `/`, is stored under a name that ends
+with `__XLDIR__` instead. Since
+[issue #269](https://github.com/relvo-labs/granary/issues/269), requests can no
+longer use such names. They fail with HTTP 400 `XMinioInvalidObjectName`,
+whether the object exists or not, and also for users that no policy restricts.
+Deleting multiple objects reports the error for the key and deletes the others.
+A force delete is also rejected if any path element of the name ends that way.
+Listings with such a prefix only return names that start with it.
+
+Batch replication from another S3 server doesn't write objects with such names,
+and logs an error for each. If the job retries, its final counts and status can
+be wrong, see [issue #268](https://github.com/relvo-labs/granary/issues/268).
+
+With `x-minio-extract`, files in a ZIP archive whose name ends with `__XLDIR__`
+can no longer be read individually. Download the archive instead.
+
+Existing data stays available, use `foo/` instead of `foo__XLDIR__`. Content
+that was uploaded under the stored name with server-side encryption is an
+exception, but unless it is empty it could not be read before either, by
+either name. Unfinished multipart uploads with such a name can no longer be
+completed or aborted, and are removed by the cleanup of stale uploads. Upgrade
+all servers, since earlier releases still accept these names.
 
 ## Deletes lock the nodes that uploads use
 
@@ -1090,18 +1026,25 @@ version it moved, unless its content was in a remote tier. Policies that deny ac
 `s3:ExistingObjectTag` no longer applied to these objects, and lifecycle rules
 with a tag filter didn't select them. Multipart objects that are encrypted or
 compressed also got another ETag. Versions are now stored in the other pool as
-they were.
+they were. As before, versions whose replicated deletion is not complete yet stay
+in the source pool, see
+[issue #222](https://github.com/relvo-labs/granary/issues/222).
 
 - An upgrade doesn't bring back what was lost. A version doesn't show whether it
   had tags. If a pool was rebalanced or decommissioned before the upgrade, compare
   the tags of all versions with a replica, a backup or the records of the
   application. `mc tag list --version-id` and `mc stat --version-id` show the
   current state.
-- Set missing tags again with `mc tag set --version-id`. `Expires` can only be set
-  by copying the object to itself with new metadata, which creates a new version
-  if versioning is enabled. The previous ETag can't be restored.
-- If the bucket is replicated, restore the tags before a resync. The replica could
-  lose its tags otherwise.
+- **If the bucket is replicated, export the tags of the replica first** and set
+  them again on the source. While they are missing on the source, every change of
+  the version that is replicated removes them from the replica as well. This
+  includes a resync and changes of retention or legal hold, so do those afterwards.
+- Set missing tags again with `mc tag set --version-id`.
+- `Expires` can only be set by copying the object to itself with new metadata. This
+  replaces all metadata: also send everything that should be kept, such as
+  `Content-Type`, user metadata, encryption, retention and legal hold. If
+  versioning is enabled, the copy is a new version and becomes the current one. A
+  multipart object gets another ETag. The previous ETag can't be restored.
 - An `Expires` value that isn't a valid HTTP date, such as `0`, is still removed.
   It was never returned to clients.
 
@@ -1110,3 +1053,87 @@ deletes, and changes of tags, retention or legal hold that are made meanwhile ca
 still be lost or undone, although the request was successful. This is tracked in
 [issue #277](https://github.com/relvo-labs/granary/issues/277) and
 [issue #230](https://github.com/relvo-labs/granary/issues/230).
+
+## Deleting a bucket with Object Lock on several sites
+
+With site replication, a bucket that is deleted on one site is also deleted on
+the others. Since [issue #213](https://github.com/relvo-labs/granary/issues/213),
+a site keeps such a bucket if Object Lock is enabled and the bucket has any
+version or delete marker, protected or not. It also keeps it if it cannot read
+the bucket settings. Earlier releases deleted the bucket with all its versions,
+for example if it was still empty on the site where it was deleted. They still
+do so when asked by a newer release, so upgrade all sites. Buckets without
+Object Lock are deleted as before.
+
+The sites then differ until this is resolved. `mc admin replicate status`
+reports a mismatch for the bucket: some sites have it, others have marked it as
+deleted. The deletion is tried again about every 30 seconds by one of the sites
+that have deleted the bucket. With more than two sites, this is not always the
+one that received the request to delete it. That site logs `unable to delete
+bucket` with the name of each site that kept it, and the latter log `Bucket not
+empty`. Other buckets are not affected.
+
+First find out which site is right, then:
+
+1. Save the bucket policy, default retention and other settings of the bucket
+   that was kept.
+2. Create the bucket again, with Object Lock, on a site that deleted it. This
+   is also needed to delete the bucket everywhere: versions deleted before that
+   are no longer listed, but wait for the other site and keep the bucket from
+   becoming empty.
+3. Wait until the objects are replicated, and check the settings on all sites.
+   The settings of the bucket that was kept are copied to the new one, usually
+   within a minute. If a site runs a release without the fix for issue #272,
+   creating the bucket can still reset settings such as the policy and the
+   default retention everywhere. The protection of existing versions does not
+   change. Apply the saved settings again if necessary.
+4. To delete the bucket after all, delete all versions once their protection
+   allows it, then delete the empty bucket.
+
+## Repairing bucket settings on several sites
+
+If a setting of a bucket differs between sites, site replication copies it from
+the site that changed it last. Since
+[issue #272](https://github.com/relvo-labs/granary/issues/272), a site that has
+not changed the setting since its bucket was created is never the source.
+Before, a new bucket could remove the policy and the default retention from the
+other sites. This applies to the policy, tags, encryption, quota, versioning,
+Object Lock settings and replicated lifecycle expiry rules.
+
+- Removing a policy, tags, encryption or quota is now also copied to a site that
+  was not available at that time. Before, tags, encryption and quota came back
+  from that site.
+- Object Lock settings are now also sent to other sites, not only fetched by
+  them. A newer change of the default retention applies to all sites, including
+  a shorter one or its removal. An empty or older setting does not replace one
+  that was changed, and Object Lock itself is never disabled.
+- If no site has changed a setting since the bucket was created, existing
+  settings are not replaced, even if the sites differ. A site that has no
+  versioning or Object Lock settings at all, for example because the server
+  stopped while creating the bucket, adds them from another site. It does not add
+  Object Lock if versioning is suspended or excludes prefixes there, and logs
+  this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
+  because it may have been removed.
+- Adding a site now also sends the Object Lock settings of existing buckets
+  immediately, not only with the next repair. Object Lock without a default
+  retention that was not changed since the bucket was created does not replace a
+  retention on another site.
+- Object Lock settings are not repaired on a site where versioning of the bucket
+  is missing, suspended or excludes prefixes. The site that tries it logs this.
+  Missing versioning is added by the site itself, and Object Lock follows with
+  the next repair. In the other cases enable versioning without exclusions.
+- Importing bucket metadata sends only the imported settings to other sites.
+  Before, all settings of the bucket were sent and replaced later changes there.
+  Imported Object Lock settings are sent with the versioning of the bucket, which
+  they need, but this does not replace a later change of versioning. Object Lock
+  settings without a retention in the file remove the default retention of the
+  bucket **on all sites**. Check the file before you import it.
+- If two sites changed a setting at exactly the same time, all sites choose the
+  same one.
+- Before the upgrade, check that the policy, tags, encryption, quota and Object
+  Lock settings of each bucket are the same on all sites. Older releases can
+  leave a time that looks like a setting was changed or removed later than it
+  was. Settings that only another site has could then be removed or replaced
+  there.
+- Upgrade all sites. An older release still uses the old rules for its own
+  repairs, and does not report when it removed tags, encryption or quota.
