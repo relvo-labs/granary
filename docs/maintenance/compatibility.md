@@ -774,10 +774,14 @@ expired, so it could be lost together with the source. Further changes:
   anymore. ILM traces show this. If drives have missed different changes, a version can
   be kept until the object is healed.
 - Batch expiration skips objects whose latest version is in this state, and logs their
-  names. Before, a rule of type `deleted` removed all their versions. `retainVersions`
+  names. The job can still end as complete, as its status doesn't mention them. Look for
+  them in the server log, and run the job again after the deletion is replicated.
+  Before, a rule of type `deleted` removed all their versions. `retainVersions`
   doesn't count such versions. If the latest version is deleted after the job has
   listed the object, the versions below are kept and the job reports them as failed.
   Start it again after the deletion is replicated.
+- Batch replication to a server that isn't MinIO copies the version below such
+  a version, as it is the current one. Before, it skipped the object.
 
 Deletions by users and by replication work as before. Some things are not covered:
 
@@ -1450,6 +1454,9 @@ no version of the object when the marker was created.
 - A drive that lost the state in this way isn't repaired by healing. If the removal of a
   marker is pending, the next attempt to replicate that stores it on all drives again. If
   no drive has it anymore, the marker stays, and has to be deleted with its version ID.
+- If a request to delete a marker by its version ID fails because too few drives are
+  available, healing can store that request on more drives. The marker is then removed
+  after the replication, as if the request had been repeated.
 - Times of the replication and the state of a resync can still be lost when a marker is
   moved to another pool, see
   [issue #282](https://github.com/relvo-labs/granary/issues/282). A marker can then be
