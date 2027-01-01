@@ -2283,13 +2283,14 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 }
 
 // checkBucketEmpty returns BucketNotEmpty if the bucket has any version,
-// including delete markers.
+// including delete markers, and free versions, which are the only record of
+// content to be removed from a tier.
 func checkBucketEmpty(ctx context.Context, objAPI ObjectLayer, bucket string) error {
 	results := make(chan itemOrErr[ObjectInfo])
 
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	err := objAPI.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1})
+	err := objAPI.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1, InclFreeVersions: true})
 	if err != nil {
 		s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, err))
 		return toObjectErr(err, bucket)
@@ -2634,13 +2635,16 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 				}
 				continue
 			}
-			fivs, err := entry.fileInfoVersions(bucket)
+			fivs, err := versionsToMove(entry, bucket)
 			if err != nil {
 				sendErr(err)
 				return
 			}
+			if opts.InclFreeVersions {
+				fivs.Versions = append(fivs.Versions, fivs.FreeVersions...)
+			}
 
-			// Note: entry.fileInfoVersions returns versions sorted in reverse chronological order based on ModTime
+			// Note: versionsToMove returns versions sorted in reverse chronological order based on ModTime
 			if opts.VersionsSort == WalkVersionsSortAsc {
 				versionsSorter(fivs.Versions).reverse()
 			}
