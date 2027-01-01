@@ -393,9 +393,11 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		// releases stored it as one when healing, with the same version ID. Real
 		// delete markers never have the ID of a free version. They stored delete
 		// markers without their replication and purge state, which is never removed
-		// otherwise, so one with a state is the right one.
+		// otherwise, so one with a state is the right one. A purge request that failed
+		// as too few drives were available can thus reach the others, as if it was
+		// tried again.
 		for i, fi := range partsMetadata {
-			if errs[i] != nil || !fi.ModTime.Equal(latestMeta.ModTime) {
+			if errs[i] != nil || fi.VersionID != latestMeta.VersionID || !fi.ModTime.Equal(latestMeta.ModTime) {
 				continue
 			}
 			if fi.TierFreeVersion() {
