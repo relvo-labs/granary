@@ -101,7 +101,8 @@ func TestAPIObjectLockConditionValuesMatchStored(t *testing.T) {
 			// Header values are not URL-decoded or split on commas.
 			{name: "url-encoded", header: mode("%43OMPLIANCE"), want: http.StatusBadRequest},
 			{name: "comma-joined", header: mode("COMPLIANCE,GOVERNANCE"), want: http.StatusBadRequest},
-			{name: "duplicate-first-allowed", header: mode("GOVERNANCE", "COMPLIANCE"), want: http.StatusOK, mode: "GOVERNANCE", date: untilNorm},
+			// Repeated headers are not authenticated (#256).
+			{name: "duplicate-first-allowed", header: mode("GOVERNANCE", "COMPLIANCE"), want: http.StatusForbidden},
 			{name: "governance-lower", header: mode("governance"), want: http.StatusOK, mode: "GOVERNANCE", date: untilNorm},
 		}
 		holdCases := []lockCase{
@@ -246,7 +247,7 @@ func TestAPIObjectLockReplicaHeaderValues(t *testing.T) {
 			{name: "mode-dotless-i", header: http.Header{xhttp.AmzObjectLockMode: {"complıance"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "mode-dotless-i-upper", header: http.Header{xhttp.AmzObjectLockMode: {"COMPLıANCE"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "mode-unknown", header: http.Header{xhttp.AmzObjectLockMode: {"FOREVER"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
-			{name: "mode-dotless-i-duplicate", header: http.Header{xhttp.AmzObjectLockMode: {"complıance", "GOVERNANCE"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
+			{name: "mode-dotless-i-duplicate", header: http.Header{xhttp.AmzObjectLockMode: {"complıance", "GOVERNANCE"}, xhttp.AmzObjectLockRetainUntilDate: {until}}, replicaWant: http.StatusForbidden, regularWant: http.StatusForbidden},
 			{name: "mode-dotless-i-without-date", header: http.Header{xhttp.AmzObjectLockMode: {"complıance"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "date-invalid", header: http.Header{xhttp.AmzObjectLockMode: {"GOVERNANCE"}, xhttp.AmzObjectLockRetainUntilDate: {"2099-01-01"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},
 			{name: "date-invalid-without-mode", header: http.Header{xhttp.AmzObjectLockRetainUntilDate: {"2099-01-01"}}, replicaWant: http.StatusBadRequest, regularWant: http.StatusBadRequest},

@@ -170,7 +170,11 @@ func TestAPIReplicaMetadataRetentionRules(t *testing.T) {
 						replicaLockOK(t, rec)
 						replicaLockAssert(t, obj, before, map[string]string{lockModeKey: tc.newMode[0], lockDateKey: tc.newDate[0], lockRetentionTSK: newer})
 					} else {
-						replicaRepairLocked(t, rec)
+						if len(tc.newMode) > 1 { // repeated headers are not authenticated (#256)
+							repeatedHeaderRejected(t, rec)
+						} else {
+							replicaRepairLocked(t, rec)
+						}
 						replicaLockAssert(t, obj, before, metadata)
 						if tags := replicaLockInfo(t, obj, before).UserTags; tags != "" {
 							t.Errorf("rejected copy stored tags %q", tags)

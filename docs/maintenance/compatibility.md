@@ -1417,3 +1417,41 @@ pools or a decommission. Now all ways to heal restore the record as it was.
   the cleanup, and deleting one leaves the content in the tier. The storage class of
   delete markers is not part of the S3 API, so many clients don't show it. Look at the
   XML of the response to `GET /bucket?versions`.
+
+## Repeated signed headers are rejected
+
+Since [issue #256](https://github.com/relvo-labs/granary/issues/256), signed
+requests are rejected with HTTP 403 (`SignatureDoesNotMatch`) if a header is
+repeated and the signature covers another value than the one that is used. This
+applies to the `Authorization` header and to presigned URLs, even if the values
+are equal:
+
+- with Signature Version 2: more than one `Content-Type`;
+- with Signature Version 2 and 4: more than one value of an `x-amz-*` header of
+  which only the first one is used. These are the headers for the date, content
+  hash, decoded length, session token, copy source with its range and
+  conditions, metadata and tagging directives, Object Lock, replication status,
+  server-side encryption, checksums and the archive options
+  `x-amz-meta-minio-snowball-*`.
+
+Headers that are used with all values can still be repeated, for example
+`x-amz-meta-*` and, with Signature Version 4, `Content-Type`. Requests without a
+signature are not affected. Common clients send each of these headers once; check
+proxies that add headers if requests are rejected after an upgrade.
+
+## Identity claims do not replace request conditions
+
+Since [issue #241](https://github.com/relvo-labs/granary/issues/241), claims from
+OpenID, LDAP or STS, and those of service accounts, are ignored in policy
+conditions if they have the name of a condition that the server or the request
+supplies. Examples are `prefix`, `delimiter`, `max-keys`, `signatureversion`,
+`x-amz-server-side-encryption`, `object-lock-mode`, `principaltype` and `userid`.
+This also applies to names with a namespace, such as `s3:prefix`, and to the
+`conditions` sent to an external authorization plugin. The plugin still receives
+all claims in `claims`.
+
+If a policy uses `aws:userid` or `aws:PrincipalType` with the value of a claim
+`userid` or `principaltype`, change it before upgrading: these keys now always
+have the value described in the
+[policy documentation](../multi-user/README.md#common-information-available-in-all-requests).
+Claims still supply `jwt:*`, `ldap:*`, `aws:username` and `aws:groups` as before.

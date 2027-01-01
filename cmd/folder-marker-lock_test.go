@@ -536,7 +536,7 @@ func TestAPIFolderMarkerLockNegative(t *testing.T) {
 			"status-header":   {put, "", http.Header{xhttp.AmzBucketReplicationStatus: {"REPLICA"}}, http.StatusForbidden, "AccessDenied"},
 			"status-query":    {put + "?X-Amz-Replication-Status=REPLICA", "data", nil, http.StatusForbidden, "AccessDenied"},
 			"replication":     {put, "data", http.Header{xhttp.MinIOSourceReplicationRequest: {"true"}}, http.StatusBadRequest, "InvalidRequest"},
-			"repeated-bypass": {put, "data", http.Header{xhttp.AmzObjectLockBypassGovernance: {"true", "true"}}, http.StatusBadRequest, "InvalidRequest"},
+			"repeated-bypass": {put, "data", http.Header{xhttp.AmzObjectLockBypassGovernance: {"true", "true"}}, http.StatusForbidden, "SignatureDoesNotMatch"},
 			"encoded-slash":   {strings.TrimSuffix(put, "/") + "%2F", "data", nil, http.StatusBadRequest, "InvalidRequest"},
 			"encoded-name":    {strings.TrimSuffix(put, "folder/") + "f%6Flder/", "data", nil, http.StatusBadRequest, "InvalidRequest"},
 			"stored-name":     {strings.TrimSuffix(put, "/") + globalDirSuffix, "data", nil, http.StatusBadRequest, "XMinioInvalidObjectName"},

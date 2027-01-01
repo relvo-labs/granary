@@ -225,6 +225,81 @@ func isMustSignMinIOHeader(method, header string) bool {
 		})
 }
 
+// singleValueSignedHeaders are the x-amz-* headers of which handlers use only the
+// first value to authorize a request or to decide what it reads or writes.
+// Signatures cover repeated headers as one value joined with ",", so that the
+// first one is not the value that was signed (#256). Entries are lower case.
+//
+// Not listed are headers that are used with all values (x-amz-meta-*,
+// x-amz-object-attributes, x-amz-trailer), those that reject repeated values
+// themselves (x-amz-storage-class, x-amz-tagging) and those that only select
+// what a response contains.
+var singleValueSignedHeaders = func() map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, name := range []string{
+		xhttp.AmzDate,
+		xhttp.AmzContentSha256,
+		xhttp.AmzSecurityToken,
+		xhttp.AmzDecodedContentLength,
+
+		xhttp.AmzCopySource,
+		xhttp.AmzCopySourceRange,
+		xhttp.AmzCopySourceIfMatch,
+		xhttp.AmzCopySourceIfNoneMatch,
+		xhttp.AmzCopySourceIfModifiedSince,
+		xhttp.AmzCopySourceIfUnmodifiedSince,
+		xhttp.AmzMetadataDirective,
+		xhttp.AmzTagDirective,
+
+		xhttp.AmzObjectLockEnabled,
+		xhttp.AmzObjectLockMode,
+		xhttp.AmzObjectLockRetainUntilDate,
+		xhttp.AmzObjectLockLegalHold,
+		xhttp.AmzObjectLockBypassGovernance,
+		xhttp.AmzBucketReplicationStatus,
+
+		xhttp.AmzServerSideEncryption,
+		xhttp.AmzServerSideEncryptionKmsID,
+		xhttp.AmzServerSideEncryptionKmsContext,
+		xhttp.AmzServerSideEncryptionCustomerAlgorithm,
+		xhttp.AmzServerSideEncryptionCustomerKey,
+		xhttp.AmzServerSideEncryptionCustomerKeyMD5,
+		xhttp.AmzServerSideEncryptionCopyCustomerAlgorithm,
+		xhttp.AmzServerSideEncryptionCopyCustomerKey,
+		xhttp.AmzServerSideEncryptionCopyCustomerKeyMD5,
+
+		xhttp.AmzChecksumAlgo,
+		xhttp.AmzChecksumType,
+		xhttp.AmzChecksumCRC32,
+		xhttp.AmzChecksumCRC32C,
+		xhttp.AmzChecksumCRC64NVME,
+		xhttp.AmzChecksumSHA1,
+		xhttp.AmzChecksumSHA256,
+
+		// Metadata that is also read as options of an archive upload.
+		xhttp.MinIOSnowballIgnoreDirs,
+		xhttp.MinIOSnowballIgnoreErrors,
+		xhttp.MinIOSnowballPrefix,
+	} {
+		names[strings.ToLower(name)] = struct{}{}
+	}
+	return names
+}()
+
+// hasRepeatedSingleValueHeader reports whether a header of
+// singleValueSignedHeaders has more than one value, even if they are equal.
+func hasRepeatedSingleValueHeader(headers http.Header) bool {
+	for name, values := range headers {
+		if len(values) < 2 {
+			continue
+		}
+		if _, ok := singleValueSignedHeaders[strings.ToLower(name)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // extractSignedHeaders extract signed headers from Authorization header
 func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header, APIErrorCode) {
 	reqHeaders := r.Header
@@ -257,6 +332,9 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 		if !slices.Contains(signedHeaders, header) {
 			return nil, ErrUnsignedHeaders
 		}
+	}
+	if hasRepeatedSingleValueHeader(reqHeaders) {
+		return nil, ErrSignatureDoesNotMatch
 	}
 	extractedSignedHeaders := make(http.Header)
 	for _, header := range signedHeaders {

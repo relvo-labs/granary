@@ -144,8 +144,9 @@ func TestSigV4HeaderCompatibility(t *testing.T) {
 				if presigned {
 					payload = unsignedPayload
 				}
-				// A signed copy source, including repeated values, remains valid.
-				headers := http.Header{xhttp.AmzCopySource: {"/bucket/source", "/bucket/source"}}
+				// A signed copy source, and repeated values of headers that are
+				// used with all of them, remain valid.
+				headers := http.Header{xhttp.AmzCopySource: {"/bucket/source"}, "X-Amz-Meta-Test": {"a", "b"}}
 				signSelectedV4(t, r, presigned, payload, headers)
 				r.Header.Set(xhttp.AmzContentSha256, payload)
 				r.Header.Set("Content-Type", "application/octet-stream")

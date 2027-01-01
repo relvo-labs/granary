@@ -142,9 +142,9 @@ func TestAPIContentSHA256ConditionPreserved(t *testing.T) {
 			{name: "presigned-appended-other", allowed: unsignedPayload, appendedHash: emptySHA256, presigned: true, want: http.StatusOK},
 			{name: "header", allowed: emptySHA256, want: http.StatusOK},
 			{name: "header-other", allowed: unsignedPayload, want: http.StatusForbidden},
-			// Header-signed payload verification also uses only the first value.
+			// Repeated headers are not authenticated (#256).
 			{name: "header-duplicate-second", allowed: unsignedPayload, headerHashes: []string{emptySHA256, unsignedPayload}, want: http.StatusForbidden},
-			{name: "header-duplicate-first", allowed: emptySHA256, headerHashes: []string{emptySHA256, unsignedPayload}, want: http.StatusOK},
+			{name: "header-duplicate-first", allowed: emptySHA256, headerHashes: []string{emptySHA256, unsignedPayload}, want: http.StatusForbidden},
 		} {
 			t.Run(instance+"/"+tc.name, func(t *testing.T) {
 				setTaggingTestPolicy(t, bucket, user, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"s3:x-amz-content-sha256":"%s"}}}`, bucket, tc.allowed))
@@ -153,7 +153,11 @@ func TestAPIContentSHA256ConditionPreserved(t *testing.T) {
 				if rec.Code >= http.StatusMultipleChoices {
 					code = apiErrorCode(t, rec)
 				}
-				if rec.Code != tc.want || (tc.want == http.StatusForbidden && code != "AccessDenied") {
+				wantCode := "AccessDenied"
+				if len(tc.headerHashes) > 1 {
+					wantCode = "SignatureDoesNotMatch"
+				}
+				if rec.Code != tc.want || (tc.want == http.StatusForbidden && code != wantCode) {
 					t.Errorf("HTTP %d %q, want %d", rec.Code, code, tc.want)
 				}
 			})

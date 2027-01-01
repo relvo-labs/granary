@@ -165,6 +165,8 @@ func testAPINewMultipartUploadReplicaAuthorization(obj ObjectLayer, instance, bu
 		{"mixed-case-header", "", http.Header{"x-aMz-rEpLiCaTiOn-sTaTuS": {"REPLICA"}, strings.ToLower(source): {"true"}}},
 		{"duplicate", "", http.Header{status: {"REPLICA", "REPLICA"}}},
 		{"replica-first", "", http.Header{status: {"REPLICA", "PENDING"}}},
+		{"invalid-first", "", http.Header{status: {"PENDING", "REPLICA"}}},
+		{"empty-first", "", http.Header{status: {"", "REPLICA"}}},
 		{"query", "X-Amz-Replication-Status=REPLICA", nil},
 		{"lowercase-query", "x-amz-replication-status=REPLICA", nil},
 		{"encoded-query", "%58-Amz-Replication-Status=%52EPLICA", nil},
@@ -181,8 +183,12 @@ func testAPINewMultipartUploadReplicaAuthorization(obj ObjectLayer, instance, bu
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("HTTP %d, want 403: %s", rec.Code, rec.Body.String())
 			}
-			if code := mpReplicaErrorCode(t, rec); code != "AccessDenied" {
-				t.Errorf("error code %q, want AccessDenied", code)
+			wantCode := "AccessDenied"
+			if len(tc.header[status]) > 1 { // not authenticated (#256)
+				wantCode = "SignatureDoesNotMatch"
+			}
+			if code := mpReplicaErrorCode(t, rec); code != wantCode {
+				t.Errorf("error code %q, want %s", code, wantCode)
 			}
 			mpReplicaAssertNoUpload(t, obj, bucket, object)
 
@@ -205,8 +211,6 @@ func testAPINewMultipartUploadReplicaAuthorization(obj ObjectLayer, instance, bu
 		{"edge", "", http.Header{status: {"REPLICA-EDGE"}}},
 		{"pending", "", http.Header{status: {"PENDING"}}},
 		{"encoded-value", "", http.Header{status: {"%52EPLICA"}}},
-		{"invalid-first", "", http.Header{status: {"PENDING", "REPLICA"}}},
-		{"empty-first", "", http.Header{status: {"", "REPLICA"}}},
 		{"comma-values", "", http.Header{status: {"PENDING,REPLICA"}}},
 		{"duplicate-query", "X-Amz-Replication-Status=PENDING&X-Amz-Replication-Status=REPLICA", nil},
 		{"header-overrides-query", "X-Amz-Replication-Status=REPLICA", http.Header{status: {"PENDING"}}},
@@ -314,7 +318,6 @@ func testAPIPutObjectPartReplicaEncryption(obj ObjectLayer, instance, bucket str
 	}{
 		{"pending", "", http.Header{status: {"PENDING"}}},
 		{"lowercase-value", "", http.Header{status: {"replica"}}},
-		{"invalid-first", "", http.Header{status: {"PENDING", "REPLICA"}}},
 		{"comma-values", "", http.Header{status: {"PENDING,REPLICA"}}},
 		{"empty", "", http.Header{status: {""}}},
 		{"duplicate-query", "X-Amz-Replication-Status=PENDING&X-Amz-Replication-Status=REPLICA", nil},

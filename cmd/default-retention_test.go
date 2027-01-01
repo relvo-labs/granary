@@ -251,7 +251,13 @@ func TestAPIDefaultRetentionExplicit(t *testing.T) {
 						t.Run(instance+"/"+object+"/"+name, func(t *testing.T) {
 							lock := incomplete.Clone()
 							maps.Copy(lock, header)
-							if rec := defaultRetentionWrite(t, router, operation, bucket, object+name, lock, cred); rec.Code != http.StatusBadRequest {
+							want := http.StatusBadRequest
+							// Repeated headers are not authenticated (#256). For
+							// fan-out they are only metadata of an entry.
+							if name == "empty-first" && operation != "fan-out" {
+								want = http.StatusForbidden
+							}
+							if rec := defaultRetentionWrite(t, router, operation, bucket, object+name, lock, cred); rec.Code != want {
 								t.Errorf("HTTP %d: %s", rec.Code, rec.Body)
 							}
 							if _, err := obj.GetObjectInfo(t.Context(), bucket, object+name, ObjectOptions{}); !isErrObjectNotFound(err) {

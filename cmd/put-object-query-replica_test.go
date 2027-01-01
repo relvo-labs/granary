@@ -83,8 +83,6 @@ func testAPIPutObjectQueryReplicaAuthorization(obj ObjectLayer, instance, bucket
 		{"header", "", http.Header{xhttp.AmzBucketReplicationStatus: {"REPLICA"}}, true, true},
 		{"lowercase-header", "", http.Header{strings.ToLower(xhttp.AmzBucketReplicationStatus): {"REPLICA"}}, true, true},
 		{"header-over-query", "X-Amz-Replication-Status=PENDING", http.Header{xhttp.AmzBucketReplicationStatus: {"REPLICA"}}, true, true},
-		// Preserve the old header gate even when joined values do not record REPLICA.
-		{"repeated-header", "", http.Header{xhttp.AmzBucketReplicationStatus: {"REPLICA", "PENDING"}}, true, true},
 		{"duplicate-query", "X-Amz-Replication-Status=REPLICA&X-Amz-Replication-Status=REPLICA", nil, false, false},
 		{"multi-query", "X-Amz-Replication-Status=PENDING&X-Amz-Replication-Status=REPLICA", nil, false, false},
 		{"empty-first-query", "X-Amz-Replication-Status=&X-Amz-Replication-Status=REPLICA", nil, false, false},
@@ -93,6 +91,17 @@ func testAPIPutObjectQueryReplicaAuthorization(obj ObjectLayer, instance, bucket
 		{"double-encoded", "X-Amz-Replication-Status=%2552EPLICA", nil, false, false},
 		{"query-overridden", "X-Amz-Replication-Status=REPLICA", http.Header{xhttp.AmzBucketReplicationStatus: {"PENDING"}}, false, false},
 		{"ordinary-metadata", "ordinary=value&x-amz-meta-query=query-value", http.Header{"X-Amz-Meta-Header": {"header-value"}}, false, false},
+	}
+	// Repeated headers are not authenticated (#256).
+	for name, cred := range map[string]auth.Credentials{"regular": regular, "replicator": replicator} {
+		t.Run(instance+"/"+name+"/repeated-header", func(t *testing.T) {
+			object := "query-replica-" + name + "-repeated-header"
+			header := http.Header{xhttp.AmzBucketReplicationStatus: {"REPLICA", "PENDING"}}
+			repeatedHeaderRejected(t, putQueryReplicaRequest(t, router, getPutObjectURL("", bucket, object), []byte("content"), header, cred))
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Errorf("rejected PUT created destination: %v", err)
+			}
+		})
 	}
 	for _, tc := range cases {
 		for _, principal := range []struct {
