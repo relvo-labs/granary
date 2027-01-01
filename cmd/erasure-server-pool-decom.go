@@ -758,15 +758,15 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 		got    ObjectInfo
 		dstErr error
 	)
-	status, purge := opts.DeleteMarkerReplicationStatus(), opts.VersionPurgeStatus()
+	srcPurge := opts.VersionPurgeStatus()
 	// conflicts returns whether the marker can't be stored in place of a version with
 	// the same ID. A null version is replaced, but not together with the request to
 	// remove it from the other site, or to remove the one that replaces it.
 	conflicts := func(marker bool, modTime time.Time, purgeStatus string) bool {
 		if opts.VersionID == nullVersionID {
-			return marker && !modTime.Equal(opts.MTime) && (purgeStatus != "" || purge != "")
+			return marker && !modTime.Equal(opts.MTime) && (purgeStatus != "" || srcPurge != "")
 		}
-		return !marker || !modTime.Equal(opts.MTime) || purge == replication.VersionPurgeComplete
+		return !marker || !modTime.Equal(opts.MTime) || srcPurge == replication.VersionPurgeComplete
 	}
 	for idx, pool := range z.serverPools {
 		// The pools that are not written to
@@ -819,13 +819,14 @@ func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, 
 		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
 	}
 
-	// Healing stores the marker without its state, so this comes last.
+	// Healing stores the marker without its state, so requests are stored afterwards.
+	state := &opts.DeleteReplication
+	state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
+	state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
+	state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
+	state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
+	status, purge := opts.DeleteMarkerReplicationStatus(), opts.VersionPurgeStatus()
 	if status == replication.Pending || status == replication.Failed || purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed {
-		state := &opts.DeleteReplication
-		state.ReplicationStatusInternal = mergeReplicationTargets(got.ReplicationStatusInternal, state.ReplicationStatusInternal)
-		state.Targets = replicationStatusesMap(state.ReplicationStatusInternal)
-		state.VersionPurgeStatusInternal = mergeReplicationTargets(got.VersionPurgeStatusInternal, state.VersionPurgeStatusInternal)
-		state.PurgeTargets = versionPurgeStatusesMap(state.VersionPurgeStatusInternal)
 		if _, err := dst.DeleteObject(ctx, bucket, object, opts); err != nil {
 			return true, err
 		}

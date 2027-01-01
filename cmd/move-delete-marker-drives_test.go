@@ -181,10 +181,11 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 		name   string
 		drives []int
 		null   bool
-		move   func(i int) markerMove
+		move   func(offline, stored uint) markerMove
 	}{
-		{"same marker", []int{4, 5, 7}, false, func(int) markerMove { return markerMove{dest: same, wantCompleted: true} }},
-		{"replication states", []int{4, 5}, false, func(i int) markerMove {
+		{"same marker", []int{4, 5, 7}, false, func(uint, uint) markerMove { return markerMove{dest: same, wantCompleted: true} }},
+		{"replication states", []int{4, 5}, false, func(offline, stored uint) markerMove {
+			i := int(offline + stored)
 			state := i % len(markerStates)
 			return markerMove{
 				source: markerVariant{state: state},
@@ -194,8 +195,15 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 				wantPurge: state == markerStatePurge, wantCompleted: true,
 			}
 		}},
+		{"request in the destination", []int{4}, false, func(offline, stored uint) markerMove {
+			return markerMove{
+				dest:      func(int) markerVariant { return markerVariant{state: markerStatePurge} },
+				wantPurge: bits.OnesCount(stored&^offline) >= 2, wantCompleted: true, // if the marker can be read
+			}
+		}},
 		// This is not expected. The marker must not get lost, but may need a decision.
-		{"another time", []int{4, 5}, false, func(i int) markerMove {
+		{"another time", []int{4, 5}, false, func(offline, stored uint) markerMove {
+			i := int(offline + stored)
 			state := i % len(markerStates)
 			return markerMove{
 				source: markerVariant{state: state},
@@ -206,7 +214,8 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 			}
 		}},
 		// The one of the source can be read, but has no write quorum.
-		{"another time on half of the drives", []int{4}, false, func(i int) markerMove {
+		{"another time on half of the drives", []int{4}, false, func(offline, stored uint) markerMove {
+			i := int(offline + stored)
 			return markerMove{
 				source:    markerVariant{state: markerStatePurge}, // this updates the marker, but not its time
 				wantPurge: true,
@@ -215,10 +224,11 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 				},
 			}
 		}},
-		{"older null version", []int{4}, true, func(int) markerMove {
+		{"older null version", []int{4}, true, func(uint, uint) markerMove {
 			return markerMove{dest: func(int) markerVariant { return markerVariant{age: time.Second} }, wantCompleted: true}
 		}},
-		{"null version with replication states", []int{5}, true, func(i int) markerMove {
+		{"null version with replication states", []int{5}, true, func(offline, stored uint) markerMove {
+			i := int(offline + stored)
 			state := i % len(markerStates)
 			return markerMove{
 				source: markerVariant{state: state},
@@ -242,7 +252,7 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 						if n > 5 && (online&(online+1) != 0 || other&(other+1) != 0) {
 							continue
 						}
-						m := tt.move(int(offline + stored))
+						m := tt.move(offline, stored)
 						m.object, m.stored = fmt.Sprintf("object-%d", stored), stored
 						moves = append(moves, m)
 					}
