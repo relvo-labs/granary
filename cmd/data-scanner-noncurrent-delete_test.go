@@ -517,6 +517,50 @@ func TestScannerNoncurrentPoolWriteQuorum(t *testing.T) {
 	}
 }
 
+// A pool without the version doesn't prevent its deletion, unless too many of
+// its drives are offline to tell. Then the deletion isn't reported as successful.
+func TestScannerNoncurrentMissingInOnePool(t *testing.T) {
+	for _, lockEnabled := range []bool{true, false} {
+		for has := range 2 {
+			t.Run(fmt.Sprintf("lock=%v/pool %d", lockEnabled, has), func(t *testing.T) {
+				pools := newNoncurrentPoolFixtures(t, lockEnabled)
+				f, other := pools[has], pools[1-has]
+				missing, unknown, current := mustGetUUID(), mustGetUUID(), mustGetUUID()
+				for _, id := range []string{missing, unknown, current} {
+					f.putInPool(t, id, f.nextOpts())
+				}
+				expire := func(versionID string) noncurrentReports {
+					return f.report(t, func() {
+						deleteObjectVersions(t.Context(), f.obj, f.bucket,
+							[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: versionID}}},
+							[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+					})
+				}
+
+				got := expire(missing)
+				f.assertVersions(t, unknown, current)
+				got.assertRemoved(t, missing)
+				got.assertLogged(t, 0, "")
+
+				restore := other.offline(other.sets.setDriveCount - 1)
+				got = expire(unknown)
+				restore()
+				got.assertRemoved(t)
+				if got.traces[unknown] == "" {
+					t.Error("no trace with an error for the version")
+				}
+				got.assertLogged(t, 1, unknown)
+				if lockEnabled {
+					// The other pool could have a protected copy.
+					f.assertVersions(t, unknown, current)
+				} else {
+					f.assertVersions(t, current)
+				}
+			})
+		}
+	}
+}
+
 // A version is kept if its lock metadata is not valid, which can't be told apart
 // from damaged protection.
 func TestScannerNoncurrentInvalidProtection(t *testing.T) {

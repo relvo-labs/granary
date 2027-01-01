@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1029,6 +1030,56 @@ func TestReplicaDeleteLockedInOnePool(t *testing.T) {
 					}
 				}
 			}
+		}
+	})
+}
+
+// If a pool can't be read, a replicated delete of a version in another pool can
+// fail, also without Object Lock. Nothing is deleted, and a later attempt works.
+func TestAPIReplicaDeleteWithPoolOffline(t *testing.T) {
+	replicaDeleteRun(t, func(t *testing.T, e *replicaDeleteEnv) {
+		if e.pool != 1 {
+			t.Skip("needs the version in the second pool")
+		}
+		unlocked := *e
+		unlocked.bucket = getRandomBucketName()
+		if err := e.z.MakeBucket(t.Context(), unlocked.bucket, MakeBucketOptions{VersioningEnabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if lcfg, err := globalBucketObjectLockSys.Get(unlocked.bucket); err != nil || lcfg.LockEnabled {
+			t.Fatalf("unexpected Object Lock: %+v, %v", lcfg, err)
+		}
+		unlocked.cred = newSSEReplTestUser(t, unlocked.bucket, "s3:DeleteObject", "s3:ReplicateDelete")
+
+		for name, e := range map[string]*replicaDeleteEnv{"unlocked": &unlocked, "object lock": e} {
+			t.Run(name, func(t *testing.T) {
+				const object = "offline"
+				version := e.putIn(t, 1, object, "", time.Hour, nil)
+				before := e.versions(t, object)
+
+				sets := e.z.serverPools[0]
+				sets.erasureDisksMu.Lock()
+				online := slices.Clone(sets.erasureDisks[0])
+				for i := range 3 { // one drive is not enough to read
+					sets.erasureDisks[0][i] = nil
+				}
+				sets.erasureDisksMu.Unlock()
+				rec := e.delete(t, object, "versionId="+version, replicaDeleteHeader(false), e.cred)
+				sets.erasureDisksMu.Lock()
+				copy(sets.erasureDisks[0], online)
+				sets.erasureDisksMu.Unlock()
+
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Errorf("HTTP %d: %s, want 503", rec.Code, rec.Body)
+				}
+				if after := e.versions(t, object); !slices.Equal(before, after) {
+					t.Errorf("versions changed from %v to %v", before, after)
+				}
+				e.accepted(t, object, "versionId="+version, replicaDeleteHeader(false), e.cred)
+				if after := e.versions(t, object); len(after) != 0 {
+					t.Errorf("%v left after the second attempt", after)
+				}
+			})
 		}
 	})
 }
