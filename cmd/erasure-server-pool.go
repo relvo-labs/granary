@@ -1215,7 +1215,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 
 	// Acquire a write lock before deleting the object.
-	lk := z.NewNSLock(bucket, object)
+	lk := z.newObjectWriteLock(bucket, object)
 	lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 	if err != nil {
 		return ObjectInfo{}, err
@@ -1344,6 +1344,10 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 // is set, it is called under the object lock for each version that would be
 // removed. An error keeps the version in all pools.
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
+	if parts := z.splitByLockNodes(objects); len(parts) > 1 {
+		return z.deleteObjectParts(ctx, bucket, objects, opts, parts)
+	}
+
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
 	objSets := set.NewStringSet()
@@ -1355,7 +1359,7 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 
 	// Acquire a bulk write lock across 'objects'
-	multiDeleteLock := z.NewNSLock(bucket, objSets.ToSlice()...)
+	multiDeleteLock := z.newObjectWriteLock(bucket, objSets.ToSlice()...)
 	lkctx, err := multiDeleteLock.GetLock(ctx, globalOperationTimeout)
 	if err != nil {
 		for i := range derrs {
@@ -1497,14 +1501,19 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 
 	cpSrcDstSame := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 
+	var commitLock objectWriteLocker
 	if !dstOpts.NoLock {
-		ns := z.NewNSLock(dstBucket, dstObject)
-		lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
-		if err != nil {
-			return ObjectInfo{}, err
+		ns := z.newObjectWriteLock(dstBucket, dstObject)
+		if !cpSrcDstSame && z.readsLockOtherNodes() {
+			commitLock = copyCommitLock{ns, dstOpts.CloseSourceFn}
+		} else {
+			lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return ObjectInfo{}, err
+			}
+			ctx = lkctx.Context()
+			defer ns.Unlock(lkctx)
 		}
-		ctx = lkctx.Context()
-		defer ns.Unlock(lkctx)
 		dstOpts.NoLock = true
 	}
 
@@ -1556,7 +1565,8 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		Versioned:                  dstOpts.Versioned,
 		VersionID:                  dstOpts.VersionID,
 		MTime:                      dstOpts.MTime,
-		NoLock:                     true,
+		NoLock:                     commitLock == nil,
+		commitLock:                 commitLock,
 		EncryptFn:                  dstOpts.EncryptFn,
 		WantChecksum:               dstOpts.WantChecksum,
 		WantServerSideChecksumType: dstOpts.WantServerSideChecksumType,
@@ -3004,7 +3014,7 @@ func (z *erasureServerPools) PutObjectMetadata(ctx context.Context, bucket, obje
 
 	if !opts.NoLock {
 		// Lock the object before updating metadata.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -3033,7 +3043,7 @@ func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object s
 
 	if !opts.NoLock {
 		// Lock the object before updating tags.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -3063,7 +3073,7 @@ func (z *erasureServerPools) DeleteObjectTags(ctx context.Context, bucket, objec
 
 	if !opts.NoLock {
 		// Lock the object before deleting tags.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -3106,7 +3116,7 @@ func (z *erasureServerPools) TransitionObject(ctx context.Context, bucket, objec
 
 	if !opts.NoLock {
 		// Acquire write lock before starting to transition the object.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 		if err != nil {
 			return err
@@ -3135,7 +3145,7 @@ func (z *erasureServerPools) RestoreTransitionedObject(ctx context.Context, buck
 
 	if !opts.NoLock {
 		// Acquire write lock before restoring transitioned object
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 		if err != nil {
 			return err
@@ -3189,7 +3199,7 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		return fmt.Errorf("error decommissioning %s/%s", bucket, object)
 	}
 	if !opts.NoLock {
-		ns := z.NewNSLock(bucket, object)
+		ns := z.newObjectWriteLock(bucket, object)
 		lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return err

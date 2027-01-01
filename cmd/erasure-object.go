@@ -1551,7 +1551,10 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	}
 
 	if !opts.NoLock {
-		lk := er.NewNSLock(bucket, object)
+		var lk objectWriteLocker = er.NewNSLock(bucket, object)
+		if opts.commitLock != nil {
+			lk = opts.commitLock
+		}
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -2561,6 +2564,7 @@ func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, obje
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
 		MTime:     oi.ModTime,
+		NoLock:    opts.NoLock,
 	}); err != nil {
 		storageLogIf(ctx, fmt.Errorf("Unable to update transition restore metadata for %s/%s(%s): %s", bucket, object, oi.VersionID, err))
 		return err
@@ -2598,6 +2602,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	// becomes a new version if the bucket is versioned.
 	oi = actualfi.ToObjectInfo(bucket, object, true)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
+	ropts.NoLock = opts.NoLock // the caller may hold the lock of the object
 	if canRestoreWithPutObject(oi.Parts) {
 		part := oi.Parts[0]
 		var rs *HTTPRangeSpec
@@ -2649,7 +2654,8 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 		})
 	}
 	_, err = er.completeMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
-		MTime: oi.ModTime,
+		MTime:  oi.ModTime,
+		NoLock: opts.NoLock,
 	}, oi.Parts)
 	return setRestoreHeaderFn(oi, err)
 }

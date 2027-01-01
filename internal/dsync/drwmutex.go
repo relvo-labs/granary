@@ -605,10 +605,37 @@ func releaseAll(ctx context.Context, ds *Dsync, tolerance int, owner string, loc
 	return !checkFailedUnlocks(*locks, tolerance)
 }
 
+// WriteLocked returns for every locker, in the order of GetLockers, whether it
+// granted the write lock that dm holds.
+func (dm *DRWMutex) WriteLocked() []bool {
+	dm.m.Lock()
+	defer dm.m.Unlock()
+
+	granted := make([]bool, len(dm.writeLocks))
+	for i, uid := range dm.writeLocks {
+		granted[i] = isLocked(uid)
+	}
+	return granted
+}
+
 // Unlock unlocks the write lock.
 //
 // It is a run-time error if dm is not locked on entry to Unlock.
 func (dm *DRWMutex) Unlock(ctx context.Context) {
+	// Do async unlocking.
+	// This means unlock will no longer block on the network or missing quorum.
+	go dm.unlock(ctx)()
+}
+
+// UnlockAndWait is like Unlock, but returns after the nodes have released the
+// lock, or have failed to for too long.
+func (dm *DRWMutex) UnlockAndWait(ctx context.Context) {
+	dm.unlock(ctx)()
+}
+
+// unlock stops refreshing the write lock, and returns the function that releases
+// it on the nodes.
+func (dm *DRWMutex) unlock(ctx context.Context) (release func()) {
 	dm.m.Lock()
 	dm.cancelRefresh()
 	dm.m.Unlock()
@@ -636,9 +663,7 @@ func (dm *DRWMutex) Unlock(ctx context.Context) {
 
 	isReadLock := false
 	started := time.Now()
-	// Do async unlocking.
-	// This means unlock will no longer block on the network or missing quorum.
-	go func() {
+	return func() {
 		ctx, done := context.WithTimeout(ctx, drwMutexUnlockCallTimeout)
 		defer done()
 		for !releaseAll(ctx, dm.clnt, tolerance, owner, &locks, isReadLock, restClnts, dm.Names...) {
@@ -647,7 +672,7 @@ func (dm *DRWMutex) Unlock(ctx context.Context) {
 				return
 			}
 		}
-	}()
+	}
 }
 
 // RUnlock releases a read lock held on dm.

@@ -988,3 +988,96 @@ and query parameters do not count. In a bucket with default encryption:
   default encryption.
 - A `Deny` on the value `aws:kms` also rejects forms without encryption fields if
   the default is SSE-KMS.
+
+## Deletes lock the nodes that uploads use
+
+Since [issue #263](https://github.com/relvo-labs/granary/issues/263), deletes and
+other changes of an object exclude uploads, healing and metadata updates of the
+same object in all deployments. They used to lock different nodes, or different
+lock tables on a single node, if there are
+
+- several pools, or
+- one pool with erasure sets on different nodes, such as 32 nodes with 16 drives
+  per set.
+
+There, a delete could remove a version whose retention or legal hold had just
+been stored. Other deployments are not affected and take the same locks as
+before.
+
+- The previous locks are still taken, so servers of both versions can run during
+  a rolling upgrade. The protection is complete once all servers are upgraded.
+- Deletes, copies, and with several pools also tag, retention, transition and
+  restore requests, take one more lock for every other group of nodes that stores
+  the object. These locks are taken at the same time, which adds one network round
+  trip. They are taken one after the other if some of the groups have nodes in
+  common. The timeout for getting a lock is for all of them together.
+- Deletes now also wait for conditional uploads of the object that are in progress,
+  as they always did with a single erasure set. With several pools, the changes
+  listed above do so too. With one pool, deletes also wait for downloads.
+- If a request can't get all locks, it releases those it has and tries again later,
+  first after about 0.2 seconds, then up to 5 seconds apart, until the timeout.
+  With several pools, this can delay downloads and uploads of the same object, see
+  below. Other objects are not affected.
+- A bulk delete with one pool processes the objects of each group of nodes
+  separately, so some can be deleted while others fail with a timeout.
+- With one pool whose erasure sets are on different nodes, copying to another
+  object locks the destination when it is stored, like an upload, and no longer
+  while the source is read.
+
+### Delays while requests wait for a lock
+
+With several pools, a request that waits for the lock of an object holds some of the
+locks for a short time whenever it tries again. Downloads and uploads of this object
+have to wait meanwhile. How long depends on the number of waiting requests for the
+object, on how often new ones arrive, and on how fast the nodes answer. These are the
+longest waits of single downloads and uploads in simulations of 4 minutes with two
+pools:
+
+| Requests for the same object | Nodes are down | Nodes don't answer | Single node |
+| --- | --- | --- | --- |
+| 1 waiting | up to 2 s | 2 s | 0.1 s |
+| 16 waiting | up to 2 s | 3 min | 4 s |
+| 64 waiting | up to 2 s | 4 min | 14 s |
+| 200 waiting | up to 2 s | 4 min | 1 min |
+| a new one every 0.3 s | up to 2 s | 4 min | 1.5 min |
+
+- *Nodes are down*: half of the nodes of a set in the other pool refuse connections,
+  and the others answer within 1 ms. More than 98% of the downloads and uploads took
+  less than a second. In 72 more runs, the longest wait was 5 seconds. If the nodes
+  need 5 ms to answer, it can be 12 seconds with 200 waiting requests.
+- *Nodes don't answer*: they still have a connection, but don't reply, so every try
+  takes a second. With 16 waiting requests, half of the downloads took 3 seconds or
+  more. With a new request every 0.3 seconds, it was more than 1.5 minutes. This ends
+  when the servers give up the connection, usually after 20 to 30 seconds. If a node
+  keeps it alive without handling locks, it lasts until the requests time out.
+- *Single node*: a deployment with several pools on one node, while a conditional
+  upload of the object is in progress. With 200 waiting requests, half of the
+  downloads took 7 seconds or more.
+
+### Several pools with nodes down
+
+With several pools, deletes, copies and changes of tags, metadata, retention, legal
+hold, transition or restore need the lock of the object in every pool, even if only
+one pool has the object. In each pool, the nodes of the erasure set that the object
+name belongs to have to grant it. If half or more of them are down, for example two
+of four, the request waits and then fails with a timeout. Nothing is changed. The
+wait is up to 5 minutes for single deletes, transitions and restores, and up to 10
+minutes for the others. It can become longer after repeated timeouts.
+
+If those nodes are in
+
+- the first erasure set of the first pool, these requests timed out before as well.
+- the erasure set that has the object, they failed before because of missing
+  drives. Only deleting all versions at once and forced deletes of a prefix
+  reported success, without the nodes that were down.
+- any other erasure set, **these requests worked before and fail now**. Exceptions
+  are batch expiry, and restoring an object in the first pool. They failed before.
+
+For a copy, this applies to the destination. Copies to a new name already failed
+before if too few drives of one of the pools were left to read from. Uploads,
+multipart uploads and downloads work or fail as before, apart from the delays
+described above. Deletes and changes work again once more than half of the nodes
+are back.
+
+Deletes of files that Granary stores for itself, such as those of IAM users, take
+the same locks as before.
