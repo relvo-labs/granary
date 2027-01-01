@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"errors"
+	"time"
 
 	"github.com/zeebo/xxh3"
 )
@@ -28,6 +29,7 @@ import (
 //   - fivs.FreeVersions has all the free versions
 //
 // if inclFreeVersions is true all the versions are in fivs.Versions, free and non-free versions alike.
+// Otherwise a version's successor is the next newer one in fivs.Versions, and the first one is the latest.
 //
 // Note: Only the scanner requires fivs.Versions to have exclusively non-free versions. This is used while enforcing NewerNoncurrentVersions lifecycle element.
 func getFileInfoVersions(xlMetaBuf []byte, volume, path string, inclFreeVersions bool) (FileInfoVersions, error) {
@@ -60,6 +62,18 @@ func getFileInfoVersions(xlMetaBuf []byte, volume, path string, inclFreeVersions
 	// Update numversions
 	for i := range fivs.Versions {
 		fivs.Versions[i].NumVersions = n
+	}
+	if len(fivs.FreeVersions) > 0 {
+		// A free version is as old as the deleted version it stands for. It
+		// neither makes the versions below it noncurrent, nor tells since when
+		// they are (issue #292). The time of the next remaining version is never
+		// earlier, so nothing expires sooner than with it.
+		var successor time.Time
+		for i := range fivs.Versions {
+			fivs.Versions[i].IsLatest = i == 0
+			fivs.Versions[i].SuccessorModTime = successor
+			successor = fivs.Versions[i].ModTime
+		}
 	}
 	return fivs, nil
 }

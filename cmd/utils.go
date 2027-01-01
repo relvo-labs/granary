@@ -914,6 +914,15 @@ func isDirObject(object string) bool {
 	return HasSuffix(object, globalDirSuffix)
 }
 
+// isEncodedDirObject returns whether object is the name that a directory object
+// is stored with, see encodeDirObject. Such names are for internal use only: the
+// object layer accepts them for the directory object, while policies are
+// evaluated with the name as requested. Hence requests must not use them, or
+// they would evade policies for the directory object (#269).
+func isEncodedDirObject(object string) bool {
+	return HasSuffix(object, globalDirSuffix)
+}
+
 // Helper method to return total number of nodes in cluster
 func totalNodeCount() int {
 	totalNodesCount := len(globalEndpoints.Hostnames())

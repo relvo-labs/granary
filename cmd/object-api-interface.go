@@ -122,6 +122,14 @@ type ObjectOptions struct {
 
 	PrefixEnabledFn func(prefix string) bool // function which returns true if versioning is enabled on prefix
 
+	// CloseSourceFn closes the source of a CopyObject, whose reader may hold a
+	// lock. CopyObject may call it once the source has been read.
+	CloseSourceFn func()
+
+	// commitLock is taken by PutObject to store the object, instead of the
+	// lock of its erasure set. Only set to copy objects.
+	commitLock objectWriteLocker
+
 	// IndexCB will return any index created but the compression.
 	// Object must have been read at this point.
 	IndexCB func() []byte
@@ -136,6 +144,23 @@ type ObjectOptions struct {
 
 	MetadataChg           bool                  // is true if it is a metadata update operation.
 	EvalRetentionBypassFn EvalRetentionBypassFn // only set for enforcing retention bypass on DeleteObject.
+	FailOnAnyPoolError    bool                  // set for DeleteObjects to return the error of any pool, even if another pool deleted the version.
+	// NoncurrentOnly makes DeleteObjects keep versions that have become the current
+	// one, or may have. Only set to expire noncurrent versions.
+	NoncurrentOnly bool
+	// EvalRetentionAllPools makes DeleteObject call EvalRetentionBypassFn for every
+	// copy in all pools before it deletes anything, if the bucket has Object Lock.
+	// Only set for deletes sent by replication.
+	EvalRetentionAllPools bool
+	// KeepDangling leaves dangling versions to healing, instead of removing them
+	// while reading them.
+	KeepDangling bool
+
+	// holdsSetLock is set by whoever has locked the object on the nodes of its
+	// erasure set, in every pool that is used. NoLock doesn't tell: other nodes
+	// may be locked, or none. Dangling versions are only removed with this lock,
+	// because a version that is being stored looks the same (issue #283).
+	holdsSetLock bool
 
 	FastGetObjInfo bool // Only for S3 Head/Get Object calls for now
 	NoAuditLog     bool // Only set for decom, rebalance, to avoid double audits.

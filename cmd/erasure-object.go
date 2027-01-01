@@ -89,7 +89,10 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		dstOpts.holdsSetLock = true
 	}
+	srcOpts.holdsSetLock = dstOpts.holdsSetLock && srcBucket == dstBucket && srcObject == dstObject
+
 	// Read metadata associated with the object from all disks.
 	storageDisks := er.getDisks()
 
@@ -221,6 +224,7 @@ func (er erasureObjects) GetObjectNInfo(ctx context.Context, bucket, object stri
 			return nil, err
 		}
 		ctx = lkctx.Context()
+		opts.holdsSetLock = true
 
 		// Release lock when the metadata is verified, and reader
 		// is ready to be read.
@@ -446,6 +450,7 @@ func (er erasureObjects) GetObjectInfo(ctx context.Context, bucket, object strin
 		}
 		ctx = lkctx.Context()
 		defer lk.RUnlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	return er.getObjectInfo(ctx, bucket, object, opts)
@@ -482,11 +487,32 @@ func joinErrs(errs []error) string {
 	return s
 }
 
+// deleteIfDangling removes a version that is left on too few drives to be read.
+// Without the lock of the set, it leaves that to healing, which takes the lock.
+//
+// If opts has no version ID, the drives may have returned different versions as
+// the latest one in metaArr. Then only versions are removed that are dangling
+// themselves, and healing decides if there is none (issue #284).
 func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object string, metaArr []FileInfo, errs []error, dataErrsByPart map[int][]int, opts ObjectOptions) (FileInfo, error) {
 	m, ok := isObjectDangling(metaArr, errs, dataErrsByPart)
 	if !ok {
-		// We only come here if we cannot figure out if the object
-		// can be deleted safely, in such a scenario return ReadQuorum error.
+		// Another version than the one that is dangling may have been looked at.
+		missing, unknown := danglingMetaErrsCount(errs)
+		if opts.VersionID != "" || missing == 0 || unknown > 0 {
+			// We only come here if we cannot figure out if the object
+			// can be deleted safely, in such a scenario return ReadQuorum error.
+			return FileInfo{}, errErasureReadQuorum
+		}
+	}
+	if ok && opts.holdsSetLock && opts.VersionID == "" {
+		if m, ok = er.deleteDanglingVersions(ctx, bucket, object, danglingCandidates(metaArr, ""), opts); ok {
+			return m, nil
+		}
+	}
+	if !ok || !opts.holdsSetLock {
+		for _, versionID := range danglingCandidates(metaArr, opts.VersionID) {
+			er.addPartial(bucket, object, versionID)
+		}
 		return FileInfo{}, errErasureReadQuorum
 	}
 	tags := make(map[string]string, 16)
@@ -562,6 +588,36 @@ func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object st
 	}
 
 	return m, nil
+}
+
+// deleteDanglingVersions reads every version by its ID from all drives, removes
+// those that are dangling, and returns the first one of them.
+func (er erasureObjects) deleteDanglingVersions(ctx context.Context, bucket, object string, versions []string, opts ObjectOptions) (m FileInfo, removed bool) {
+	for _, opts.VersionID = range versions {
+		if opts.VersionID == "" {
+			opts.VersionID = nullVersionID
+		}
+		metaArr, errs := readAllFileInfo(ctx, er.getDisks(), "", bucket, object, opts.VersionID, false, false)
+		if fi, err := er.deleteIfDangling(ctx, bucket, object, metaArr, errs, nil, opts); err == nil && !removed {
+			m, removed = fi, true
+		}
+	}
+	return m, removed
+}
+
+// danglingCandidates returns the versions of which one may be dangling, if
+// reading versionID, or the latest version, returned metaArr.
+func danglingCandidates(metaArr []FileInfo, versionID string) (versions []string) {
+	if versionID != "" {
+		return []string{versionID}
+	}
+	// The latest version can differ between the drives.
+	for _, fi := range metaArr {
+		if fi.IsValid() && !slices.Contains(versions, fi.VersionID) {
+			versions = append(versions, fi.VersionID)
+		}
+	}
+	return versions
 }
 
 func fileInfoFromRaw(ri RawFileInfo, bucket, object string, readData, inclFreeVers bool) (FileInfo, error) {
@@ -914,6 +970,9 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
 		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
+			// With KeepDangling, healing removes the version. If it was not queued
+			// for that, requests would fail until something else reads it.
+			opts.holdsSetLock = opts.holdsSetLock && !opts.KeepDangling
 			_, derr := er.deleteIfDangling(context.Background(), bucket, object, metaArr, errs, nil, opts)
 			if derr == nil {
 				if opts.VersionID != "" {
@@ -1268,6 +1327,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 			ctx = lkctx.Context()
 			defer ns.Unlock(lkctx)
 			opts.NoLock = true
+			opts.holdsSetLock = true
 		}
 
 		obj, err := er.getObjectInfo(ctx, bucket, object, opts)
@@ -1551,7 +1611,10 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	}
 
 	if !opts.NoLock {
-		lk := er.NewNSLock(bucket, object)
+		var lk objectWriteLocker = er.NewNSLock(bucket, object)
+		if opts.commitLock != nil {
+			lk = opts.commitLock
+		}
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -1834,8 +1897,9 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 }
 
 // evalRetentionForDelete reads the version that deleting object would remove and
-// calls opts.EvalRetentionBypassFn for it. The object must be locked by the
-// caller. It returns whether there is anything to delete.
+// calls opts.EvalRetentionBypassFn for it, if set. The object must be locked by
+// the caller. It returns whether there is anything to delete, and whether that
+// version is known to be noncurrent because there is a newer one.
 //
 // It is called for the copy of every drive, because reading the version picks
 // one of them and that drive may have missed an update of the retention or
@@ -1849,7 +1913,7 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 //
 // Unlike getObjectInfo this never removes or heals dangling versions, and tells
 // them apart from missing ones.
-func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found bool, err error) {
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found, noncurrent bool, err error) {
 	versioned := opts.Versioned
 	if opts.PrefixEnabledFn != nil {
 		versioned = opts.PrefixEnabledFn(object.ObjectName)
@@ -1857,7 +1921,7 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	versionID := object.VersionID
 	if versionID == "" {
 		if versioned {
-			return true, nil // only adds a delete marker
+			return true, false, nil // only adds a delete marker
 		}
 		versionID = nullVersionID
 	}
@@ -1867,7 +1931,7 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
 	copies := countErrs(errs, nil)
 	if missing > len(disks)/2 && copies == 0 {
-		return false, nil
+		return false, false, nil
 	}
 
 	pick := func(quorum int) error {
@@ -1892,7 +1956,20 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		if IsErr(err, errFileNotFound, errFileVersionNotFound) {
 			err = errErasureReadQuorum // some drives have it
 		}
-		return false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+		return false, false, toObjectErr(err, bucket, object.ObjectName, object.VersionID)
+	}
+
+	// Drives that missed a newer version present this one as the latest. This
+	// doesn't matter if the others are a majority. Free versions don't count.
+	var latest int
+	for i, fi := range metaArr {
+		if errs[i] == nil && fi.IsLatest {
+			latest++
+		}
+	}
+	noncurrent = latest == 0 || copies-latest > len(disks)/2
+	if opts.EvalRetentionBypassFn == nil {
+		return true, noncurrent, nil
 	}
 
 	for i, fi := range metaArr {
@@ -1905,13 +1982,13 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		}
 		cerr := opts.EvalRetentionBypassFn(fi.ToObjectInfo(bucket, object.ObjectName, versioned || opts.VersionSuspended), gerr)
 		if errors.As(cerr, &ObjectLocked{}) {
-			return true, cerr
+			return true, noncurrent, cerr
 		}
 		if err == nil {
 			err = cerr
 		}
 	}
-	return true, err
+	return true, noncurrent, err
 }
 
 func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object, dataDir string, onlineDisks []StorageAPI, writeQuorum int) error {
@@ -2252,6 +2329,7 @@ func (er erasureObjects) PutObjectMetadata(ctx context.Context, bucket, object s
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	disks := er.getDisks()
@@ -2329,6 +2407,7 @@ func (er erasureObjects) PutObjectTags(ctx context.Context, bucket, object strin
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	disks := er.getDisks()
@@ -2446,6 +2525,7 @@ func (er erasureObjects) TransitionObject(ctx context.Context, bucket, object st
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	fi, metaArr, onlineDisks, err := er.getObjectFileInfo(ctx, bucket, object, opts, true)
@@ -2469,7 +2549,7 @@ func (er erasureObjects) TransitionObject(ctx context.Context, bucket, object st
 	}
 
 	if fi.XLV1 {
-		if _, err = er.HealObject(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}); err != nil {
+		if _, err = er.healObjectWithLock(ctx, bucket, object, "", madmin.HealOpts{NoLock: true}, opts.holdsSetLock, false); err != nil {
 			return err
 		}
 		// Fetch FileInfo again. HealObject migrates object the latest
@@ -2561,6 +2641,9 @@ func (er erasureObjects) updateRestoreMetadata(ctx context.Context, bucket, obje
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
 		MTime:     oi.ModTime,
+		NoLock:    opts.NoLock,
+
+		holdsSetLock: opts.holdsSetLock,
 	}); err != nil {
 		storageLogIf(ctx, fmt.Errorf("Unable to update transition restore metadata for %s/%s(%s): %s", bucket, object, oi.VersionID, err))
 		return err
@@ -2598,6 +2681,7 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 	// becomes a new version if the bucket is versioned.
 	oi = actualfi.ToObjectInfo(bucket, object, true)
 	ropts := putRestoreOpts(bucket, object, opts.Transition.RestoreRequest, oi)
+	ropts.NoLock = opts.NoLock // the caller may hold the lock of the object
 	if canRestoreWithPutObject(oi.Parts) {
 		part := oi.Parts[0]
 		var rs *HTTPRangeSpec
@@ -2649,7 +2733,8 @@ func (er erasureObjects) restoreTransitionedObject(ctx context.Context, bucket s
 		})
 	}
 	_, err = er.completeMultipartUpload(ctx, bucket, object, res.UploadID, uploadedParts, ObjectOptions{
-		MTime: oi.ModTime,
+		MTime:  oi.ModTime,
+		NoLock: opts.NoLock,
 	}, oi.Parts)
 	return setRestoreHeaderFn(oi, err)
 }

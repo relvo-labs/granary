@@ -1146,6 +1146,10 @@ func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta m
 		if sc != "" {
 			emetadata[xhttp.AmzStorageClass] = sc
 		}
+		// The tags of the request have their own directive.
+		if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+			delete(emetadata, xhttp.AmzObjectTagging)
+		}
 		return emetadata, nil
 	}
 
@@ -1260,8 +1264,15 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
-		setRequestObjectTags(r, r.Header.Get(xhttp.AmzObjectTagging))
+	// Tags of the request are used only if they replace those of the source.
+	var requestTags string
+	replaceTags := isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective))
+	if replaceTags {
+		if requestTags, err = requestObjectTags(r); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		setRequestObjectTags(r, requestTags)
 	}
 	if s3Error := authorizeObjectTagRequest(ctx, r, objectAPI, policy.PutObjectAction, dstBucket, dstObject); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -1294,6 +1305,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Sanitize the source object name similar to NewMultipart and PutObject API
 	srcObject = trimLeadingSlash(srcObject)
+	if isEncodedDirObject(srcObject) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
 
 	if vid != "" && vid != nullVersionID {
 		_, err := uuid.Parse(vid)
@@ -1780,13 +1795,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	objTags := srcInfo.UserTags
-	// If x-amz-tagging-directive header is REPLACE, get passed tags.
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
-		objTags = r.Header.Get(xhttp.AmzObjectTagging)
-		if _, err := tags.ParseObjectTags(objTags); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
+	// If x-amz-tagging-directive header is REPLACE, use the passed tags.
+	if replaceTags {
+		objTags = requestTags
 	}
 
 	if objTags != "" {
@@ -1816,8 +1827,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	// apply default bucket configuration/governance headers for dest side.
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, dstBucket, dstObject, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 		opts:         &dstOpts,
+		marker:       marker,
 		metadataOnly: metadataReplication && srcInfo.metadataOnly,
 	})
 	if s3Err != ErrNone {
@@ -1891,6 +1904,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	var objInfo ObjectInfo
+	var markerKept bool
 	var os *objSweeper
 	if remoteCallRequired {
 		var dstRecords []dns.SrvRecord
@@ -1958,10 +1972,13 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 
 		copyObjectFn := objectAPI.CopyObject
+		dstOpts.CloseSourceFn = func() { gr.Close() }
 
 		// Copy source object to destination, if source and destination
 		// object is same then only metadata is updated.
-		objInfo, err = copyObjectFn(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		objInfo, markerKept, err = marker.put(nil, func() (ObjectInfo, error) {
+			return copyObjectFn(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		})
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
@@ -1973,8 +1990,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	response := generateCopyObjectResponse(objInfo.ETag, objInfo.ModTime)
 	encodedSuccessResponse := encodeResponse(response)
 
-	if dsc := mustReplicate(ctx, dstBucket, dstObject, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, dstOpts)); dsc.ReplicateAny() {
-		scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
+	if !markerKept {
+		if dsc := mustReplicate(ctx, dstBucket, dstObject, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, dstOpts)); dsc.ReplicateAny() {
+			scheduleReplication(ctx, objInfo, objectAPI, dsc, replication.ObjectReplicationType)
+		}
 	}
 
 	setPutObjHeaders(w, objInfo, false, r.Header)
@@ -1987,6 +2006,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Write success response.
 	writeSuccessResponseXML(w, encodedSuccessResponse)
+
+	if markerKept {
+		return // nothing was created
+	}
 
 	// Notify object created event.
 	sendEvent(eventArgs{
@@ -2087,14 +2110,12 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if objTags := r.Header.Get(xhttp.AmzObjectTagging); objTags != "" {
-		if _, err := tags.ParseObjectTags(objTags); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-
-		metadata[xhttp.AmzObjectTagging] = objTags
+	objTags, err := requestObjectTags(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
 	}
+	setObjectTagMetadata(metadata, objTags)
 
 	var (
 		md5hex              = clientETag.String()
@@ -2136,7 +2157,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	setRequestObjectTags(r, r.Header.Get(xhttp.AmzObjectTagging))
+	setRequestObjectTags(r, objTags)
 	if _, replicationRequest := r.Header[xhttp.MinIOSourceReplicationRequest]; !replicationRequest {
 		if err := validatePutVersionID(ctx, r, bucket, object); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -2285,8 +2306,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
+	marker := &folderMarkerWrite{empty: actualSize == 0}
 	retentionMode, retentionDate, legalHold, s3Err := checkObjectLockWriteAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 		opts:    &opts,
+		marker:  marker,
 		replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
 	})
 	if s3Err == ErrNone && retentionMode.Valid() {
@@ -2363,9 +2386,26 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Create the object..
-	objInfo, err := putObject(ctx, bucket, object, pReader, opts)
+	objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+		return putObject(ctx, bucket, object, pReader, opts)
+	})
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if markerKept {
+		// Describe the stored marker, but not its KMS key, which the caller
+		// may not be allowed to know. Nothing was created, so there is no event
+		// and nothing to replicate.
+		switch kind, _ := crypto.IsEncrypted(objInfo.UserDefined); kind {
+		case crypto.S3:
+			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+		case crypto.S3KMS:
+			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+		}
+		objInfo.ETag = getDecryptedETag(r.Header, objInfo, false)
+		setPutObjHeaders(w, objInfo, false, r.Header)
+		writeSuccessResponseHeadersOnly(w)
 		return
 	}
 
@@ -2682,6 +2722,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	var invalidStorageClass atomic.Bool
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
+		if isEncodedDirObject(object) {
+			return ObjectNameInvalid{Bucket: bucket, Object: object}
+		}
+
 		r := entryReq.Clone(entryReq.Context())
 		ctx, mergeTags := newExtractEntryContext(ctx)
 		defer mergeTags()
@@ -2725,6 +2769,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			versionSet bool
 			hdrs       http.Header
 			entryClass []string // storage class set by the entry's PAX metadata
+			entryTags  string   // tags set by the entry's PAX metadata, the only ones stored
 		)
 
 		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
@@ -2738,6 +2783,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			// to policy conditions, so this does not bypass authorization. Only
 			// distinct storage-class keys within the surviving map, including case
 			// aliases, can be preserved by Add for multi-value rejection here.
+			// The same applies to tags (#197).
 			for k, v := range tarHdrs.PAXRecords {
 				if strings.EqualFold(k, "minio.versionId") {
 					versionSet = true
@@ -2745,7 +2791,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 				}
 				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
 					k = after
-					if strings.EqualFold(k, xhttp.AmzStorageClass) {
+					if strings.EqualFold(k, xhttp.AmzStorageClass) || strings.EqualFold(k, xhttp.AmzObjectTagging) {
 						hdrs.Add(k, v)
 					} else {
 						hdrs.Set(k, v)
@@ -2762,6 +2808,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			if err != nil {
 				return err
 			}
+			if entryTags, err = validatedObjectTags(hdrs); err != nil {
+				return err
+			}
+			setObjectTagMetadata(m, entryTags)
 			maps.Copy(metadata, m)
 			if class, ok := m[xhttp.AmzStorageClass]; ok {
 				entryClass = []string{class}
@@ -2774,6 +2824,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		// Match putOpts normalization before deriving version-specific policy inputs.
 		versionID = strings.TrimSpace(versionID)
 		authReq := r.Clone(r.Context())
+		setRequestObjectTags(authReq, entryTags)
 		if entryClass != nil {
 			setStorageClassCondition(authReq, func(*http.Request) []string { return entryClass })
 		}
@@ -2827,8 +2878,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		opts.MTime = extractObjectModTime(info.ModTime(), UTCNow())
 		opts.IndexCB = idxCb
 
+		marker := &folderMarkerWrite{empty: actualSize == 0}
 		retentionMode, retentionDate, legalHold, s3err := checkObjectLockWriteAllowed(ctx, authReq, bucket, object, getObjectInfo, retPerms, holdPerms, objectLockWrite{
 			opts:    &opts,
+			marker:  marker,
 			replica: metadata[ReservedMetadataPrefixLower+ReplicaStatus] == replication.Replica.String(),
 		})
 		if s3err == ErrNone && retentionMode.Valid() {
@@ -2894,8 +2947,10 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		// Create the object..
-		objInfo, err := putObject(ctx, bucket, object, pReader, opts)
-		if err != nil {
+		objInfo, markerKept, err := marker.put(pReader, func() (ObjectInfo, error) {
+			return putObject(ctx, bucket, object, pReader, opts)
+		})
+		if err != nil || markerKept {
 			return err
 		}
 
@@ -3031,7 +3086,14 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 			return
 		}
 	}
-	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
+	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
+	authOpts := opts
+	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok || replica {
+		// Replication must not remove anything before Object Lock is checked (#195).
+		lcfg, lerr := globalBucketObjectLockSys.Get(bucket)
+		authOpts.KeepDangling = lerr != nil || lcfg.LockEnabled
+	}
+	authInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, authOpts)
 	// Keep the authenticated headers available for retention-bypass checks.
 	authReq := r.Clone(r.Context())
 	if err == nil {
@@ -3044,7 +3106,6 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	replica := r.Header.Get(xhttp.AmzBucketReplicationStatus) == replication.Replica.String()
 	if replica {
 		if s3Error := authorizeRequest(ctx, authReq, policy.ReplicateDeleteAction); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -3105,14 +3166,21 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	vID := opts.VersionID
 	if replica {
 		opts.SetReplicaStatus(replication.Replica)
-		if opts.VersionPurgeStatus().Empty() {
-			// opts.VersionID holds delete marker version ID to replicate and not yet present on disk
-			vID = ""
-		}
 	}
+	// What a replicated delete says about itself does not matter: a delete marker may be
+	// sent for a version ID that does not exist yet, but not for that of a protected
+	// version (#195).
+	opts.EvalRetentionAllPools = replica || opts.ReplicationRequest
 	opts.SetEvalRetentionBypassFn(func(goi ObjectInfo, gerr error) (err error) {
 		err = nil
-		if vID != "" {
+		check := vID != ""
+		if opts.EvalRetentionAllPools && (gerr == nil || isErrMethodNotAllowed(gerr)) {
+			// The version was read. The error only says that it is a delete marker, which
+			// has no lock, or that its deletion waits to be replicated. In that case it
+			// looks like a delete marker too, but still has its content and its lock.
+			check, gerr = true, nil
+		}
+		if check {
 			authReq := r.Clone(r.Context())
 			setExistingObjectTags(authReq, goi.UserTags)
 			err := enforceRetentionBypassForDelete(ctx, authReq, bucket, ObjectToDelete{
@@ -3130,8 +3198,16 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	deleteObject := objectAPI.DeleteObject
 
+	deleteOpts := opts
+	if opts.VersionID != "" && !opts.DeleteMarker {
+		// A replication request only goes to the pool with the latest version. That is
+		// needed to choose a pool for a delete marker, but the version to delete can be in
+		// another pool. It would be kept there, protected or not, and reported as deleted.
+		deleteOpts.ReplicationRequest = false
+	}
+
 	// http://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectDELETE.html
-	objInfo, err := deleteObject(ctx, bucket, object, opts)
+	objInfo, err := deleteObject(ctx, bucket, object, deleteOpts)
 	if err != nil {
 		if _, ok := err.(BucketNotFound); ok {
 			// When bucket doesn't exist specially handle it.

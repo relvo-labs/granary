@@ -159,7 +159,8 @@ check covers every request that writes to an existing version, not only those
 marked `REPLICA`: replication requests without that status, such as batch
 replication, and multipart completion are checked too. The check uses the
 version actually written, including the null version of a directory object
-(`prefix/`). Ordinary writes of directory objects are unchanged (issue #177).
+(`prefix/`). Ordinary writes of directory objects have their own rules, see
+[below](#protected-folder-markers-are-kept).
 
 Only metadata-only CopyObject replication within the same bucket, object and
 version may synchronize tags, retention, legal hold and other metadata.
@@ -248,6 +249,70 @@ Earlier releases stored the time of a replicated legal hold as the retention
 time. Such versions are read as they are and corrected by the next
 synchronization. This change adds no configuration or storage-format
 migration.
+
+### Replicated deletes
+
+Since issue #195, a replicated delete no longer removes or replaces a
+destination version that is still protected by COMPLIANCE, GOVERNANCE or a legal
+hold. Earlier releases skipped the check for every delete marked `REPLICA`. The
+check looks at the stored version while the object is locked, not at what the
+request says about it. It reads the copies on all drives of all server pools
+before anything is deleted: if one copy is protected, or the state of the version
+cannot be determined, all copies are kept. Other versions of the object are kept
+too, even if too few drives have them. It covers the null version, directory
+objects, versions whose own deletion still waits to be replicated, and delete
+markers that a batch job pulls from a remote bucket. Buckets without Object Lock
+skip this check.
+
+A GOVERNANCE version that was deleted on the source with a bypass is rejected as
+well, because replication does not send the bypass. A request that sends
+`X-Amz-Bypass-Governance-Retention: true` itself still needs
+`s3:BypassGovernanceRetention`.
+
+Replicating new delete markers, and deleting delete markers and missing,
+unprotected or expired versions, works as before. So do deletes that are not
+replicated. With several server pools, a replicated delete of a version now looks
+for it in the other pools too, not only in that of the latest version. Earlier
+releases reported success and kept the version there. This also applies to buckets
+without Object Lock and can read more metadata there.
+
+What to expect on the source after a rejection:
+
+- The destination returns the WORM error (`400`). The source keeps the version
+  with its content. It is no longer readable, and a `HEAD` request for the
+  version returns `405` with `X-Minio-Replication-Delete-Status: FAILED`. The
+  server log and the `s3:Replication:OperationFailedReplication` event report
+  the failure too.
+- There is no immediate retry. The deletion is sent once more each time the
+  scanner visits the version, and when a client lists the object or requests that
+  version. It succeeds once the destination version is not
+  protected anymore, and then removes the source version as well.
+
+To resolve a failure, decide which side is right. If the version should be
+deleted, wait until its retention expires, turn off its legal hold on the
+destination, or delete a GOVERNANCE version there with a bypass; the next attempt
+then completes. There is no way to undo the deletion on the source: to keep the
+object, copy the version from the destination to a new one.
+
+Known limitations:
+
+- The destination also keeps a protected version when a batch replication job
+  sends the delete, but the job can still end as complete. Check the versions
+  that must be deleted at the destination separately. See
+  [issue #268](https://github.com/relvo-labs/granary/issues/268).
+- With Object Lock, a replicated delete can fail with `503` for an unprotected
+  version that some drives miss, if the others are too few to read it. Earlier
+  releases removed what was left of it. The delete succeeds once the version has
+  been healed or cleaned up.
+- With several server pools, a replicated delete of a version can fail with `503`
+  while too many drives of any pool are offline to read the object there, also in
+  buckets without Object Lock. Nothing is deleted by mistake. The delete succeeds
+  when it is repeated after the pool is back. If the nodes are down too, it waits
+  for their locks first, see [below](#several-pools-with-nodes-down).
+
+The destination decides, so upgrade it first. While its servers run different
+releases, those that are not upgraded yet still delete protected versions. The
+release of the source does not matter. No configuration or storage format changes.
 
 ## Root access off requires strong root credentials
 
@@ -540,6 +605,117 @@ way around. An earlier release that resumes a job still deletes protected
 versions, so upgrade all servers before running expiration jobs on buckets with
 Object Lock, and cancel such jobs before a downgrade.
 
+## Lifecycle expiration keeps protected noncurrent versions
+
+Since [issue #210](https://github.com/relvo-labs/granary/issues/210), the
+lifecycle expiration of noncurrent versions checks the retention and legal hold
+again shortly before it deletes a version, on all drives and in all pools.
+Earlier releases only looked at the drive that was scanned. They permanently deleted a
+version that was protected after the scan, or whose protection that drive had
+missed. No configuration is needed, but in buckets with Object Lock enabled:
+
+- A version is kept as long as the copy on any drive that can be read shows
+  protection. As with [batch expiration](#batch-expiration-keeps-versions-protected-by-object-lock),
+  this can take longer than expected if a drive missed the removal of a legal
+  hold or governance retention.
+- A version is also kept if its state cannot be determined: too few drives can
+  be read, the lock metadata on a drive is incomplete or invalid, or the version
+  has a retention and the server set with `MINIO_NTP_SERVER` does not answer.
+- Deleting many versions of one object takes longer. A batch of up to 1000
+  versions is read from all drives and checked before any of them is deleted. If
+  versions have a retention, this includes one request to the server set with
+  `MINIO_NTP_SERVER`, which can take several seconds if it does not answer. The
+  object is locked until the batch is done, so protection cannot be set between
+  the check and the deletion, see
+  [below](#deletes-lock-the-nodes-that-uploads-use).
+
+One limitation remains: a server that has not yet received the change that
+enabled Object Lock for a bucket does not check the versions in it.
+
+If the Object Lock configuration of a bucket cannot be read, none of its
+noncurrent versions are deleted. This applies to any bucket. Versions that are
+kept are considered again by the next scan, and expire once nothing prevents it.
+
+For any bucket, `s3:ObjectRemoved:Delete` events and `ILMExpiry` audit entries
+are no longer sent for noncurrent versions that could not be deleted. Earlier
+releases sent them in this case, without any sign of the failure. With several
+pools, the deletion has to succeed in all of them. It also counts as failed if a
+pool without the version has too few drives online to confirm that; no event
+follows later in this case. Receivers can see fewer events than before; those
+that remain are for versions that are gone. Failures are written to the server
+log. Every version that is kept or could not be deleted shows up with an error in
+ILM traces (`mc admin trace --call ilm`), also if the Object Lock configuration
+cannot be read. Audit entries
+for objects with more than 1000 expired versions now name the right rule for all
+of them.
+
+In a cluster with servers of different releases, each server expires the
+versions it finds on its own drives. Servers with an earlier release still
+delete protected versions and send events for failed deletions until they are
+upgraded. Upgrade all servers without delay, or disable rules for noncurrent
+versions in buckets with Object Lock until that is done.
+
+## Lifecycle expiration keeps the current version
+
+Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
+noncurrent versions no longer apply to the current version of an object, with the
+exceptions below. Earlier releases could delete it permanently, or move it to a
+tier. This could happen in buckets with versioning and a rule for noncurrent
+versions, in two cases:
+
+- The latest version was in a remote tier and was deleted by its version ID.
+  Until its content is removed from the tier, the server keeps an internal
+  record, which the scanner took for a newer version. The version before it is
+  the current one again, but was treated as noncurrent.
+- The newer versions of an object were deleted between the scan and the
+  expiration, or the scanned drive had missed their deletion. This doesn't need
+  a tier. Only the deletion is prevented in this case: the version can still be
+  moved to a tier, where it stays readable.
+
+One case remains, also without a tier. If the latest version was deleted by its ID
+and this deletion is still to be replicated, for example because the target is
+offline, the version before it can still expire as noncurrent. It is then missing
+once the replication is complete, see
+[issue #294](https://github.com/relvo-labs/granary/issues/294). Until this is fixed,
+don't delete the latest version by its ID in buckets that replicate such deletions
+while the target is offline, or disable the rules for noncurrent versions.
+
+No configuration is needed. **Versions that were already deleted do not come
+back**, and if their content was in a tier, it was removed there, too. Restore
+them from a replica or a backup. Objects can be affected if all of this applies:
+
+- The bucket has or had a rule with `NoncurrentVersionExpiration`.
+- Requests that deleted the latest version by its ID were sent, by clients or by
+  replication.
+- The object returns 404, or an older delete marker is its latest version, and no
+  request explains that. `mc ls --versions` shows what is left.
+
+If audit logs or bucket notifications are stored, look for an `ILMExpiry` entry,
+or an `s3:ObjectRemoved:Delete` event with the user agent
+`Internal: [ILM-Expiry]`, for a version that had no newer one at that time. The
+metadata of the object doesn't show what was deleted.
+
+Rules can apply at another time than before:
+
+- A noncurrent version expires, or is moved to a tier, by the age of the next
+  newer version that still exists. If a tiered version between them was deleted,
+  this is later than before. `NewerNoncurrentVersions` retains the configured
+  number; one version less could be left before.
+- Rules for the current version apply at once. Before, they waited until the
+  record of the deleted version was gone.
+- Before a noncurrent version is deleted, it is read from all drives, with the
+  object locked, and only deleted if a newer version exists. This is now done for
+  all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
+  for those with Object Lock, and also takes longer. A version is kept for the
+  next scan if too few drives can be read to tell. If all drives can be read, but
+  have missed different versions of the object, it can be kept until the object is
+  healed. ILM traces show versions that are kept because they are the current one.
+
+Each server expires the versions it finds on its own drives, so the current
+version can be deleted until all servers are upgraded. Until then, don't delete
+the latest version by its ID in such buckets, or disable the rules for noncurrent
+versions.
+
 ## Deleting all versions keeps nested objects
 
 Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
@@ -611,3 +787,464 @@ get default settings, delete and recreate the bucket.
   does not have it. An archive cannot suspend versioning together with it.
 - With bucket federation, a failed DNS update after a force create no longer
   deletes the bucket. Repeat the request with the header to register it.
+
+## Protected folder markers are kept
+
+A folder marker is an object whose name ends with `/`. Writing one
+replaces its `null` version, also in a versioned bucket. Only fan-out `POST`
+requests add a version there, unless versioning excludes folders. Since
+[issue #177](https://github.com/relvo-labs/granary/issues/177), this no longer
+replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold:
+
+- Creating the folder again, which is a write without content, still succeeds, so
+  repeated `mc mirror` runs and archive extractions keep working. The stored
+  marker does not change: metadata, tags, retention and legal hold of the request
+  are ignored, although they still have to be valid and permitted. The response
+  has the ETag of the stored marker, but no checksum. There is no event and no
+  replication.
+- Writing content is rejected with the usual error for protected objects (HTTP
+  400, `InvalidRequest`). This includes copying a marker that has content onto
+  itself to change its metadata. `X-Amz-Bypass-Governance-Retention` has no
+  effect on ordinary writes of a marker.
+- If the stored marker cannot be read, nothing is written and the request fails.
+- If versioning excludes folders in a bucket with Object Lock, which only an import
+  of bucket settings can do, fan-out requests check the marker before they lock it.
+  They can still replace one that is protected at the same moment
+  ([issue #285](https://github.com/relvo-labs/granary/issues/285)).
+
+A lifecycle rule can expire a protected marker by adding a delete marker, which
+hides the folder without removing the protected version. Creating the folder
+again then succeeds, but the folder stays hidden until the protection ends and it
+is created again, or the delete marker is removed.
+
+To change the marker, use the retention, legal hold and tagging requests, or wait
+until it is no longer protected. Markers without protection are written as before.
+The rules apply to `PUT`, `POST`, copies, archive extraction, multipart uploads,
+FTP, SFTP and batch replication from a remote source. The
+[stored name](#stored-names-of-directory-objects-are-rejected) of a marker can't
+be used instead. For replicated writes, see
+[above](#replication-into-object-lock-protected-versions).
+
+## Default retention applies to uploads with legal hold and POST
+
+Since [issue #198](https://github.com/relvo-labs/granary/issues/198), an S3
+upload that does not name a retention gets the default retention of the bucket,
+as on AWS. This includes FTP and SFTP. Earlier releases did not apply it to:
+
+- uploads with a legal hold, `ON` or `OFF`. The legal hold is stored in addition
+  to the default retention;
+- ordinary `POST` (form) uploads
+  ([issue #144](https://github.com/relvo-labs/granary/issues/144)). The form
+  still cannot set a retention or legal hold itself. Fan-out `POST` requests
+  follow the first rule;
+- any upload while the server set in `MINIO_NTP_SERVER` did not answer. If the
+  default retention applies, such uploads are now rejected with HTTP 400
+  (`InvalidRequest`), so repeat them later. Two cases need attention. An Extract
+  (Snowball) request that ignores errors still returns HTTP 200, but does not
+  write these entries; check that the objects exist before you delete the source.
+  Permitted replicas that are written with `POST` are rejected too. Bucket and
+  site replication do not use `POST`, so they are not affected.
+
+No additional permission is required. An explicit retention still takes
+precedence, and bucket and site replication only keep the lock of the source.
+Buckets without a default retention behave as before. Batch replication that
+pulls from a remote source is not covered; see
+[issue #208](https://github.com/relvo-labs/granary/issues/208).
+
+Consider this when upgrading:
+
+- Objects that are already stored do not get a retention. To protect them, use
+  `PutObjectRetention`. The same applies to a multipart upload that was started
+  with a legal hold before the upgrade and is completed afterwards.
+- Releasing the legal hold no longer makes such an object deletable: its version
+  is protected until the default retention ends. Jobs that upload with legal hold
+  `OFF` or by `POST` and then delete or replace that version, for example to clean
+  up temporary files, are now rejected. Use a bucket without a default retention
+  for them. Under GOVERNANCE, `s3:BypassGovernanceRetention` with the
+  `X-Amz-Bypass-Governance-Retention: true` header also allows it.
+- Folder markers created by `POST` are now protected, too. See
+  [above](#protected-folder-markers-are-kept).
+- Batch replication to a remote target does not mark its uploads as replicas. As
+  before, an object without a lock gets the default retention of the target
+  bucket. This now also applies to objects that only have a legal hold.
+
+## Tag conditions apply to the tags that are stored
+
+Since [issue #197](https://github.com/relvo-labs/granary/issues/197),
+`s3:RequestObjectTag/<key>` and `s3:RequestObjectTagKeys` are evaluated against
+the tags that an upload or copy stores. Earlier releases could store tags that
+the policy had not seen. Some requests that used to succeed are now rejected:
+
+- `PutObject` and `CreateMultipartUpload` accept `x-amz-tagging` as a header or,
+  for example in presigned URLs, as a query parameter. The policy now also sees
+  the query parameter, so it can deny such a request, or allow one that needs a
+  tag.
+- More than one `x-amz-tagging` value is rejected with HTTP 400 (`InvalidTag`),
+  unless the header and the query parameter have the same value once each. Tags
+  in the query must now be valid, like those in the header. Tags that can't be
+  decoded are rejected wherever they are in the value, not only at its end.
+- When an archive is extracted, each entry is authorized with the tags in its own
+  PAX records, which must be valid. As before, `x-amz-tagging` of the request
+  itself is ignored, and entries with errors are skipped if the request asks for
+  that, but a denied entry fails the request. Before that, the request needs
+  `s3:PutObject` for the prefix it extracts to, without any tags. If a policy
+  only allows uploads with certain tags, allow this prefix separately. Otherwise
+  the whole request is rejected with HTTP 403.
+
+`CopyObject` uses `x-amz-tagging` only with `x-amz-tagging-directive: REPLACE`.
+Without it the request succeeds, but the value is now ignored, and the tags of
+the source are kept, also with `x-amz-metadata-directive: REPLACE`. Clients that
+relied on the metadata directive to set tags have to add the tagging directive.
+
+Tags that are already stored do not change, nor do those of multipart uploads
+started before the upgrade. If policies or lifecycle rules depend on tags, check
+the tags of existing objects.
+
+## POST policies must allow the fan-out list
+
+Since [issue #196](https://github.com/relvo-labs/granary/issues/196), a form with
+an `x-minio-fanout-list` field, even an empty one, is rejected with HTTP 403
+(`AccessDenied`) unless its signed policy has a condition for that field, as for
+other form fields. Earlier releases ignored the policy for this list, so a form
+limited to one key prefix could write any key that its signer may write. The
+field can appear only once, except with the setting described below. Forms
+without it are not affected.
+
+To allow fan-out, add a condition to the policy before signing it:
+
+```json
+["starts-with", "$x-minio-fanout-list", ""]
+```
+
+- This allows **any list, and therefore any key**. The conditions for `$key`,
+  `$content-type`, metadata and so on apply only to the form fields, not to the
+  entries. What remains are the permissions of the signer:
+  `s3:PutObjectFanOut` and `s3:PutObject` for every key. Do not give such a form
+  to someone who may not use all of them.
+- Use `eq` with the complete list to allow only certain keys. It is compared byte
+  by byte, including line breaks. `starts-with` with a longer value is not a
+  restriction, because more entries can follow it.
+
+`PutObjectFanOut` of minio-go signs its own policy without this condition, and
+its `PostPolicy` type has no method to add it. For such clients, set
+`MINIO_API_POST_FANOUT_WITHOUT_POLICY=on` on every server and restart. Any other
+value means off. **With this setting, everyone who has a signed form without
+the condition can again write all keys that its signer may write with fan-out.**
+If you use it, deny `s3:PutObjectFanOut` to accounts that sign forms for others.
+Such a form can also repeat the field. If the policy has a condition, it still
+applies, and the field can appear only once.
+
+minio-go also sends no `Content-Length` with `PutObjectFanOut`. As in earlier
+releases, the server rejects this with HTTP 400 (`EmptyRequestBody`), so the
+function only works through a proxy that buffers requests.
+
+Two more changes apply with and without the setting
+([issue #175](https://github.com/relvo-labs/granary/issues/175)):
+
+- One entry of the list can have at most 32 KiB of JSON. This is enough for the
+  longest key, ten of the longest tags and 2 KiB of metadata with the escaping
+  that JSON encoders commonly use. A larger entry is rejected with HTTP 400
+  (`MalformedPOSTRequest`). The limits of 1000 entries and 20 MiB for the form
+  fields are unchanged.
+- Expired forms are rejected before the list is decoded, and each entry is only
+  decoded after the ones before it are authorized. A form with several problems
+  can therefore fail with HTTP 403 (`AccessDenied`) instead of 400. As before,
+  nothing is written if any entry is invalid or not allowed.
+
+## Encryption conditions of POST uploads include the bucket default
+
+For form uploads, conditions on `s3:x-amz-server-side-encryption` and
+`s3:x-amz-server-side-encryption-aws-kms-key-id` are evaluated against the
+encryption that is used: the form fields or, if there are none, the default
+encryption of the bucket or server. AWS looks only at the request. HTTP headers
+and query parameters do not count. In a bucket with default encryption:
+
+- A `Deny` with `Null` true for `s3:x-amz-server-side-encryption`, which is meant
+  to enforce the form field, does not match, and the upload is stored with the
+  default encryption.
+- A `Deny` on the value `aws:kms` also rejects forms without encryption fields if
+  the default is SSE-KMS.
+
+## Stored names of directory objects are rejected
+
+A directory object, whose name ends with `/`, is stored under a name that ends
+with `__XLDIR__` instead. Since
+[issue #269](https://github.com/relvo-labs/granary/issues/269), requests can no
+longer use such names. They fail with HTTP 400 `XMinioInvalidObjectName`,
+whether the object exists or not, and also for users that no policy restricts.
+Deleting multiple objects reports the error for the key and deletes the others.
+A force delete is also rejected if any path element of the name ends that way.
+Listings with such a prefix only return names that start with it.
+
+Batch replication from another S3 server doesn't write objects with such names,
+and logs an error for each. If the job retries, its final counts and status can
+be wrong, see [issue #268](https://github.com/relvo-labs/granary/issues/268).
+
+With `x-minio-extract`, files in a ZIP archive whose name ends with `__XLDIR__`
+can no longer be read individually. Download the archive instead.
+
+Existing data stays available, use `foo/` instead of `foo__XLDIR__`. Content
+that was uploaded under the stored name with server-side encryption is an
+exception, but unless it is empty it could not be read before either, by
+either name. Unfinished multipart uploads with such a name can no longer be
+completed or aborted, and are removed by the cleanup of stale uploads. Upgrade
+all servers, since earlier releases still accept these names.
+
+## Deletes lock the nodes that uploads use
+
+Since [issue #263](https://github.com/relvo-labs/granary/issues/263), deletes and
+other changes of an object exclude uploads, healing and metadata updates of the
+same object in all deployments. They used to lock different nodes, or different
+lock tables on a single node, if there are
+
+- several pools, or
+- one pool with erasure sets on different nodes, such as 32 nodes with 16 drives
+  per set.
+
+There, a delete could remove a version whose retention or legal hold had just
+been stored. Other deployments are not affected and take the same locks as
+before.
+
+- The previous locks are still taken, so servers of both versions can run during
+  a rolling upgrade. The protection is complete once all servers are upgraded.
+- Deletes, copies, and with several pools also tag, retention, transition and
+  restore requests, take one more lock for every other group of nodes that stores
+  the object. These locks are taken at the same time, which adds one network round
+  trip. They are taken one after the other if some of the groups have nodes in
+  common. The timeout for getting a lock is for all of them together.
+- Deletes now also wait for conditional uploads of the object that are in progress,
+  as they always did with a single erasure set. With several pools, the changes
+  listed above do so too. With one pool, deletes also wait for downloads.
+- If a request can't get all locks, it releases those it has and tries again later,
+  first after about 0.2 seconds, then up to 5 seconds apart, until the timeout.
+  With several pools, this can delay downloads and uploads of the same object, see
+  below. Other objects are not affected.
+- A bulk delete with one pool processes the objects of each group of nodes
+  separately, so some can be deleted while others fail with a timeout.
+- With one pool whose erasure sets are on different nodes, copying to another
+  object locks the destination when it is stored, like an upload, and no longer
+  while the source is read.
+
+### Delays while requests wait for a lock
+
+With several pools, a request that waits for the lock of an object holds some of the
+locks for a short time whenever it tries again. Downloads and uploads of this object
+have to wait meanwhile. How long depends on the number of waiting requests for the
+object, on how often new ones arrive, and on how fast the nodes answer. These are the
+longest waits of single downloads and uploads in simulations of 4 minutes with two
+pools:
+
+| Requests for the same object | Nodes are down | Nodes don't answer | Single node |
+| --- | --- | --- | --- |
+| 1 waiting | up to 2 s | 2 s | 0.1 s |
+| 16 waiting | up to 2 s | 3 min | 4 s |
+| 64 waiting | up to 2 s | 4 min | 14 s |
+| 200 waiting | up to 2 s | 4 min | 1 min |
+| a new one every 0.3 s | up to 2 s | 4 min | 1.5 min |
+
+- *Nodes are down*: half of the nodes of a set in the other pool refuse connections,
+  and the others answer within 1 ms. More than 98% of the downloads and uploads took
+  less than a second. In 72 more runs, the longest wait was 5 seconds. If the nodes
+  need 5 ms to answer, it can be 12 seconds with 200 waiting requests.
+- *Nodes don't answer*: they still have a connection, but don't reply, so every try
+  takes a second. With 16 waiting requests, half of the downloads took 3 seconds or
+  more. With a new request every 0.3 seconds, it was more than 1.5 minutes. This ends
+  when the servers give up the connection, usually after 20 to 30 seconds. If a node
+  keeps it alive without handling locks, it lasts until the requests time out.
+- *Single node*: a deployment with several pools on one node, while a conditional
+  upload of the object is in progress. With 200 waiting requests, half of the
+  downloads took 7 seconds or more.
+
+### Several pools with nodes down
+
+With several pools, deletes, copies and changes of tags, metadata, retention, legal
+hold, transition or restore need the lock of the object in every pool, even if only
+one pool has the object. In each pool, the nodes of the erasure set that the object
+name belongs to have to grant it. If half or more of them are down, for example two
+of four, the request waits and then fails with a timeout. Nothing is changed. The
+wait is up to 5 minutes for single deletes, transitions and restores, and up to 10
+minutes for the others. It can become longer after repeated timeouts.
+
+If those nodes are in
+
+- the first erasure set of the first pool, these requests timed out before as well.
+- the erasure set that has the object, they failed before because of missing
+  drives. Only deleting all versions at once and forced deletes of a prefix
+  reported success, without the nodes that were down.
+- any other erasure set, **these requests worked before and fail now**. Exceptions
+  are batch expiry, and restoring an object in the first pool. They failed before.
+
+For a copy, this applies to the destination. Copies to a new name already failed
+before if too few drives of one of the pools were left to read from. Uploads,
+multipart uploads and downloads work or fail as before, apart from the delays
+described above. Deletes and changes work again once more than half of the nodes
+are back.
+
+Deletes of files that Granary stores for itself, such as those of IAM users, take
+the same locks as before.
+
+## Reads keep versions that are being uploaded
+
+Earlier releases could lose an upload that they reported as successful. The drives
+of an erasure set don't store a version at the same instant. A request that read
+the object in between took the version for what is left of a broken one, and removed
+it from all drives, even under retention or legal hold. It could also remove the
+complete version before it (issue #283). This concerns
+
+- deployments with several server pools, for any request that reads the object
+  meanwhile: downloads, `HEAD`, or another upload of the same object
+- deployments with one pool for a few requests that don't lock the object where it is
+  stored: S3 Select if the erasure sets are on different nodes, some listings, such
+  as with `max-keys=1` and the name of the object as prefix, and copies of an object
+  to itself.
+
+Only requests that have locked the object where it is stored remove such a version
+now. Others leave it, and have it healed in the background, usually within seconds.
+Healing waits for uploads, and only removes the version if it is really broken. This
+includes pools that are decommissioned, or for which that failed or was canceled.
+Nothing is repaired there, as before. Decommission and rebalance remove a broken
+version themselves and go on with the others. If the object has other versions, they
+are moved, but the first decommission can end as failed because it still finds them
+in the old pool. Nothing is lost. Start the decommission again to complete it.
+
+A version can also stay broken, for example if drives go offline during an upload.
+In versioned buckets, a request for the latest version then could remove the complete
+version before it instead, even under retention or legal hold. This also concerned
+deployments with one pool (issue #284). Now a version is only removed after all
+drives were asked for that version, and too few have it. If any drive can't answer,
+nothing is removed, and a decommission fails as it did before. Repeat it when all
+drives of the pool are online.
+
+- A dry run of healing no longer removes broken versions. It reports them, and
+  objects that can't be repaired, as healing would.
+- While a version is being stored, or until a broken one is healed, requests can
+  fail with `503 SlowDownRead` where they returned `404` before. This includes an
+  upload, which reads the tags of the existing object first. Repeat the request, as
+  SDKs do.
+- `mc admin heal` also lists objects in pools that are decommissioned, to remove
+  broken versions there.
+- A heal request of the admin API with `nolock` no longer removes broken versions.
+- **Versions that were lost before the upgrade don't come back.** Compare important
+  objects with their source or a replica, above all if you have several pools or had
+  drives offline during uploads, and upload what is missing again. Servers that are not
+  upgraded yet can still remove versions.
+
+## Moving objects between pools keeps tags, Expires and ETag
+
+Before [issue #281](https://github.com/relvo-labs/granary/issues/281), a rebalance
+or a decommission removed the tags and the `Expires` header of every object
+version it moved, unless its content was in a remote tier. Policies that deny access by
+`s3:ExistingObjectTag` no longer applied to these objects, and lifecycle rules
+with a tag filter didn't select them. Multipart objects that are encrypted or
+compressed also got another ETag. Versions are now stored in the other pool as
+they were. As before, versions whose replicated deletion is not complete yet stay
+in the source pool, see
+[issue #222](https://github.com/relvo-labs/granary/issues/222).
+
+- An upgrade doesn't bring back what was lost. A version doesn't show whether it
+  had tags. If a pool was rebalanced or decommissioned before the upgrade, compare
+  the tags of all versions with a replica, a backup or the records of the
+  application. `mc tag list --version-id` and `mc stat --version-id` show the
+  current state.
+- **If the bucket is replicated, export the tags of the replica first** and set
+  them again on the source. While they are missing on the source, every change of
+  the version that is replicated removes them from the replica as well. This
+  includes a resync and changes of retention or legal hold, so do those afterwards.
+- Set missing tags again with `mc tag set --version-id`.
+- `Expires` can only be set by copying the object to itself with new metadata. This
+  replaces all metadata: also send everything that should be kept, such as
+  `Content-Type`, user metadata, encryption, retention and legal hold. If
+  versioning is enabled, the copy is a new version and becomes the current one. A
+  multipart object gets another ETag. The previous ETag can't be restored.
+- An `Expires` value that isn't a valid HTTP date, such as `0`, is still removed.
+  It was never returned to clients.
+
+**Stop changing objects while a pool is rebalanced or decommissioned.** Uploads,
+deletes, and changes of tags, retention or legal hold that are made meanwhile can
+still be lost or undone, although the request was successful. This is tracked in
+[issue #277](https://github.com/relvo-labs/granary/issues/277) and
+[issue #230](https://github.com/relvo-labs/granary/issues/230).
+
+## Deleting a bucket with Object Lock on several sites
+
+With site replication, a bucket that is deleted on one site is also deleted on
+the others. Since [issue #213](https://github.com/relvo-labs/granary/issues/213),
+a site keeps such a bucket if Object Lock is enabled and the bucket has any
+version or delete marker, protected or not. It also keeps it if it cannot read
+the bucket settings. Earlier releases deleted the bucket with all its versions,
+for example if it was still empty on the site where it was deleted. They still
+do so when asked by a newer release, so upgrade all sites. Buckets without
+Object Lock are deleted as before.
+
+The sites then differ until this is resolved. `mc admin replicate status`
+reports a mismatch for the bucket: some sites have it, others have marked it as
+deleted. The deletion is tried again about every 30 seconds by one of the sites
+that have deleted the bucket. With more than two sites, this is not always the
+one that received the request to delete it. That site logs `unable to delete
+bucket` with the name of each site that kept it, and the latter log `Bucket not
+empty`. Other buckets are not affected.
+
+First find out which site is right, then:
+
+1. Save the bucket policy, default retention and other settings of the bucket
+   that was kept.
+2. Create the bucket again, with Object Lock, on a site that deleted it. This
+   is also needed to delete the bucket everywhere: versions deleted before that
+   are no longer listed, but wait for the other site and keep the bucket from
+   becoming empty.
+3. Wait until the objects are replicated, and check the settings on all sites.
+   The settings of the bucket that was kept are copied to the new one, usually
+   within a minute. If a site runs a release without the fix for issue #272,
+   creating the bucket can still reset settings such as the policy and the
+   default retention everywhere. The protection of existing versions does not
+   change. Apply the saved settings again if necessary.
+4. To delete the bucket after all, delete all versions once their protection
+   allows it, then delete the empty bucket.
+
+## Repairing bucket settings on several sites
+
+If a setting of a bucket differs between sites, site replication copies it from
+the site that changed it last. Since
+[issue #272](https://github.com/relvo-labs/granary/issues/272), a site that has
+not changed the setting since its bucket was created is never the source.
+Before, a new bucket could remove the policy and the default retention from the
+other sites. This applies to the policy, tags, encryption, quota, versioning,
+Object Lock settings and replicated lifecycle expiry rules.
+
+- Removing a policy, tags, encryption or quota is now also copied to a site that
+  was not available at that time. Before, tags, encryption and quota came back
+  from that site.
+- Object Lock settings are now also sent to other sites, not only fetched by
+  them. A newer change of the default retention applies to all sites, including
+  a shorter one or its removal. An empty or older setting does not replace one
+  that was changed, and Object Lock itself is never disabled.
+- If no site has changed a setting since the bucket was created, existing
+  settings are not replaced, even if the sites differ. A site that has no
+  versioning or Object Lock settings at all, for example because the server
+  stopped while creating the bucket, adds them from another site. It does not add
+  Object Lock if versioning is suspended or excludes prefixes there, and logs
+  this. A missing policy, tags, encryption, quota or lifecycle rule is not added,
+  because it may have been removed.
+- Adding a site now also sends the Object Lock settings of existing buckets
+  immediately, not only with the next repair. Object Lock without a default
+  retention that was not changed since the bucket was created does not replace a
+  retention on another site.
+- Object Lock settings are not repaired on a site where versioning of the bucket
+  is missing, suspended or excludes prefixes. The site that tries it logs this.
+  Missing versioning is added by the site itself, and Object Lock follows with
+  the next repair. In the other cases enable versioning without exclusions.
+- Importing bucket metadata sends only the imported settings to other sites.
+  Before, all settings of the bucket were sent and replaced later changes there.
+  Imported Object Lock settings are sent with the versioning of the bucket, which
+  they need, but this does not replace a later change of versioning. Object Lock
+  settings without a retention in the file remove the default retention of the
+  bucket **on all sites**. Check the file before you import it.
+- If two sites changed a setting at exactly the same time, all sites choose the
+  same one.
+- Before the upgrade, check that the policy, tags, encryption, quota and Object
+  Lock settings of each bucket are the same on all sites. Older releases can
+  leave a time that looks like a setting was changed or removed later than it
+  was. Settings that only another site has could then be removed or replaced
+  there.
+- Upgrade all sites. An older release still uses the old rules for its own
+  repairs, and does not report when it removed tags, encryption or quota.

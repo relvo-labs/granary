@@ -180,7 +180,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	versioned := globalBucketVersioningSys.PrefixEnabled(srcBucket, srcObject)
 	versionSuspended := globalBucketVersioningSys.PrefixSuspended(srcBucket, srcObject)
 
-	lock := api.NewNSLock(r.Bucket, objInfo.Name)
+	lock := newObjectWriteLock(api, r.Bucket, encodeDirObject(objInfo.Name))
 	lkctx, err := lock.GetLock(ctx, globalOperationTimeout)
 	if err != nil {
 		return err
@@ -193,6 +193,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 		Versioned:        versioned,
 		VersionSuspended: versionSuspended,
 		NoLock:           true,
+		holdsSetLock:     true,
 	}
 	obj, err := api.GetObjectInfo(ctx, r.Bucket, objInfo.Name, opts)
 	if err != nil {
@@ -230,6 +231,8 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}, ObjectOptions{
 		VersionID: oi.VersionID,
 		NoLock:    true,
+
+		holdsSetLock: true,
 	}); err != nil {
 		return err
 	}

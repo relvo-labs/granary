@@ -689,6 +689,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 					continue
 				}
 
+				healed := false
 				for range 3 {
 					// GetObjectReader.Close is called by rebalanceObject
 					gr, err := set.GetObjectNInfo(ctx,
@@ -707,6 +708,13 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 						ignore = true
 						stopFn(0, nil)
 						break
+					}
+					if isErrReadQuorum(err) && !healed {
+						// This read has no lock, so it keeps a dangling version. Remove
+						// it with the lock, if it is one, and read again.
+						healed = true
+						set.healDangling(ctx, bucket, encodeDirObject(version.Name), versionID, madmin.HealOpts{})
+						continue
 					}
 					if err != nil {
 						failure = true
@@ -861,7 +869,8 @@ func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, b
 	if oi.isMultipart() {
 		res, err := z.NewMultipartUpload(ctx, bucket, oi.Name, ObjectOptions{
 			VersionID:    oi.VersionID,
-			UserDefined:  oi.UserDefined,
+			UserDefined:  dataMovementMetadata(oi),
+			PreserveETag: oi.ETag, // The ETag of encrypted or compressed parts isn't known.
 			NoAuditLog:   true,
 			DataMovement: true,
 			SrcPoolIdx:   poolIdx,
@@ -920,7 +929,7 @@ func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, b
 			DataMovement: true,
 			VersionID:    oi.VersionID,
 			MTime:        oi.ModTime,
-			UserDefined:  oi.UserDefined,
+			UserDefined:  dataMovementMetadata(oi),
 			PreserveETag: oi.ETag, // Preserve original ETag to ensure same metadata.
 			IndexCB: func() []byte {
 				return oi.Parts[0].Index // Preserve part Index to ensure decompression works.

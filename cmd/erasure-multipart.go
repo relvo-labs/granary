@@ -384,6 +384,7 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 			ctx = lkctx.Context()
 			defer ns.Unlock(lkctx)
 			opts.NoLock = true
+			opts.holdsSetLock = true
 		}
 
 		obj, err := er.getObjectInfo(ctx, bucket, object, opts)
@@ -1121,6 +1122,7 @@ func (er erasureObjects) completeMultipartUpload(ctx context.Context, bucket str
 			ctx = lkctx.Context()
 			defer ns.Unlock(lkctx)
 			opts.NoLock = true
+			opts.holdsSetLock = true
 		}
 
 		obj, err := er.getObjectInfo(ctx, bucket, object, opts)

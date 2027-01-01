@@ -31,27 +31,51 @@ import (
 
 type fanOutAuthField struct{ name, value string }
 
-// Keep field order and repetitions intact so the parser sees the actual attack inputs.
+// fanOutAuthRequest signs a policy that allows the encryption fields and any
+// fan-out list among the given fields. A policy can't allow a repeated list.
 func fanOutAuthRequest(t *testing.T, bucket, prefix, signature string, cred auth.Credentials, fields []fanOutAuthField) *http.Request {
 	t.Helper()
-	now := UTCNow()
-	document := newPostPolicyBytesV2(bucket, prefix, now.Add(5*time.Minute))
-	if signature == "v4" {
-		document = buildGenericPolicy(now, cred.AccessKey, "us-east-1", bucket, prefix, false)
-	}
-	// Encryption form fields must also satisfy the signed POST policy.
+	var conditions []any
+	lists := 0
 	for _, field := range fields {
-		if strings.HasPrefix(strings.ToLower(field.name), "x-amz-server-side-encryption") {
-			var policyDocument map[string]any
-			if err := json.Unmarshal(document, &policyDocument); err != nil {
-				t.Fatal(err)
-			}
-			policyDocument["conditions"] = append(policyDocument["conditions"].([]any), []string{"starts-with", "$" + strings.ToLower(field.name), ""})
-			var err error
-			document, err = json.Marshal(policyDocument)
-			if err != nil {
-				t.Fatal(err)
-			}
+		name := strings.ToLower(field.name)
+		if strings.HasPrefix(name, "x-amz-server-side-encryption") {
+			conditions = append(conditions, []string{"starts-with", "$" + name, ""})
+		}
+		if name == "x-minio-fanout-list" {
+			lists++
+		}
+	}
+	if lists == 1 {
+		conditions = append(conditions, []string{"starts-with", "$x-minio-fanout-list", ""})
+	}
+	return fanOutPolicyRequest(t, bucket, prefix, signature, cred, 5*time.Minute, conditions, fields)
+}
+
+// fanOutPolicyRequest signs a policy with the given additional conditions.
+// Keep field order and repetitions intact so the parser sees the actual attack inputs.
+func fanOutPolicyRequest(t *testing.T, bucket, prefix, signature string, cred auth.Credentials, expiry time.Duration, conditions []any, fields []fanOutAuthField) *http.Request {
+	t.Helper()
+	now := UTCNow()
+	document := newPostPolicyBytesV2(bucket, prefix, now.Add(expiry))
+	// The V4 policy reads the clock itself. Repeat it if the second changed in
+	// between, or its date condition doesn't match the form.
+	for signature == "v4" {
+		document = newPostPolicyBytesV4(getCredentialString(cred.AccessKey, "us-east-1", now), bucket, prefix, now.Add(expiry))
+		if bytes.Contains(document, []byte(now.Format(iso8601DateFormat))) {
+			break
+		}
+		now = UTCNow()
+	}
+	if len(conditions) > 0 {
+		var policyDocument map[string]any
+		if err := json.Unmarshal(document, &policyDocument); err != nil {
+			t.Fatal(err)
+		}
+		policyDocument["conditions"] = append(policyDocument["conditions"].([]any), conditions...)
+		var err error
+		if document, err = json.Marshal(policyDocument); err != nil {
+			t.Fatal(err)
 		}
 	}
 	encoded := base64.StdEncoding.EncodeToString(document)
@@ -135,6 +159,8 @@ func TestPostPolicyFanOutPutObjectAuthorization(t *testing.T) {
 						fields[0].value += "\n" + string(second)
 					}
 					if tc.split {
+						// Only the old behavior accepts a repeated list.
+						t.Setenv("MINIO_API_POST_FANOUT_WITHOUT_POLICY", "on")
 						fields = []fanOutAuthField{{name, string(first)}, {"X-Minio-Fanout-List", string(second)}}
 					}
 					if tc.ordinary {

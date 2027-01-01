@@ -36,7 +36,6 @@ import (
 	"github.com/minio/pkg/v3/wildcard"
 	"github.com/minio/pkg/v3/workers"
 	"github.com/minio/pkg/v3/xtime"
-	objectlock "github.com/relvo-labs/granary/internal/bucket/object/lock"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	xhttp "github.com/relvo-labs/granary/internal/http"
 	xioutil "github.com/relvo-labs/granary/internal/ioutil"
@@ -377,81 +376,14 @@ func (r *BatchJobExpire) walkPrefixes() []string {
 	return distinct
 }
 
-// errBatchExpireInvalidLock is returned for a version whose lock metadata is
-// incomplete or cannot be parsed.
-var errBatchExpireInvalidLock = errors.New("invalid retention or legal hold metadata")
-
-// checkBatchExpireLockMeta returns an error if meta has lock settings that
-// the parsers would ignore because they are not valid. Removing the retention
-// leaves both of its fields empty, which is valid.
-func checkBatchExpireLockMeta(meta map[string]string) error {
-	for k := range meta {
-		for _, key := range []string{objectlock.AmzObjectLockLegalHold, objectlock.AmzObjectLockMode, objectlock.AmzObjectLockRetainUntilDate} {
-			// The parsers only know these two forms.
-			if strings.EqualFold(k, key) && k != key && k != strings.ToLower(key) {
-				return errBatchExpireInvalidLock
-			}
-		}
-	}
-	lookup := func(key string) (string, bool) { // same as the parsers
-		v, ok := meta[strings.ToLower(key)]
-		if !ok {
-			v, ok = meta[key]
-		}
-		return v, ok
-	}
-	if _, ok := lookup(objectlock.AmzObjectLockLegalHold); ok && !objectlock.GetObjectLegalHoldMeta(meta).Status.Valid() {
-		return errBatchExpireInvalidLock
-	}
-	mode, hasMode := lookup(objectlock.AmzObjectLockMode)
-	until, hasUntil := lookup(objectlock.AmzObjectLockRetainUntilDate)
-	if hasMode != hasUntil {
-		return errBatchExpireInvalidLock
-	}
-	if mode == "" && until == "" {
-		return nil
-	}
-	if ret := objectlock.GetObjectRetentionMeta(meta); !ret.Mode.Valid() || ret.RetainUntilDate.IsZero() {
-		return errBatchExpireInvalidLock
-	}
-	return nil
-}
-
-// evalBatchExpireRetention returns ObjectLocked for a version under retention
-// or legal hold, and any other error if that cannot be determined. A batch job
-// cannot bypass governance retention.
-//
-// The rules are those of enforceRetentionForDeletion, but the time is requested
-// only once, by this function. It can take a network request, which must not be
-// repeated for every version while the objects are locked.
+// evalBatchExpireRetention returns the retention check for a batch of versions.
+// It gets the time in advance, so that the objects aren't locked meanwhile.
 func evalBatchExpireRetention(ctx context.Context) EvalRetentionBypassFn {
-	now, timeErr := objectlock.UTCNowNTP()
-	if timeErr != nil {
-		timeErr = fmt.Errorf("unable to check the retention without the time: %w", timeErr)
-		batchLogIf(ctx, timeErr)
+	now, err := expiryTime()
+	if err != nil {
+		batchLogIf(ctx, err)
 	}
-	return func(oi ObjectInfo, gerr error) error {
-		// An object version waiting for its deletion to be replicated is
-		// presented as a delete marker, but has data and its protection.
-		// Only object versions are erasure coded.
-		if !oi.DeleteMarker || oi.DataBlocks > 0 {
-			ret := objectlock.GetObjectRetentionMeta(oi.UserDefined)
-			if objectlock.GetObjectLegalHoldMeta(oi.UserDefined).Status == objectlock.LegalHoldOn ||
-				timeErr == nil && ret.Mode.Valid() && ret.RetainUntilDate.After(now) {
-				return ObjectLocked{Bucket: oi.Bucket, Object: oi.Name, VersionID: oi.VersionID}
-			}
-			if err := checkBatchExpireLockMeta(oi.UserDefined); err != nil {
-				return err
-			}
-			if timeErr != nil && ret.Mode.Valid() {
-				return timeErr
-			}
-		}
-		if isErrMethodNotAllowed(gerr) && (oi.DeleteMarker || !oi.VersionPurgeStatus.Empty()) {
-			return nil
-		}
-		return gerr
-	}
+	return evalRetentionForExpiry(func() (time.Time, error) { return now, err })
 }
 
 // expireAllVersions deletes all versions of an object at once, without looking

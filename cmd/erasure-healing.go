@@ -292,7 +292,9 @@ func objectErrToDriveState(reason error) string {
 }
 
 // Heals an object by re-writing corrupt/missing erasure blocks.
-func (er *erasureObjects) healObject(ctx context.Context, bucket string, object string, versionID string, opts madmin.HealOpts) (result madmin.HealResultItem, err error) {
+// healObject heals a version. holdsSetLock is for callers with opts.NoLock, see ObjectOptions.
+// With danglingOnly it does nothing but remove the version if it is dangling.
+func (er *erasureObjects) healObject(ctx context.Context, bucket string, object string, versionID string, opts madmin.HealOpts, holdsSetLock, danglingOnly bool) (result madmin.HealResultItem, err error) {
 	dryRun := opts.DryRun
 	scanMode := opts.ScanMode
 
@@ -327,6 +329,20 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		holdsSetLock = true
+	}
+
+	deleteIfDangling := func(metaArr []FileInfo, errs []error, dataErrsByPart map[int][]int) (FileInfo, error) {
+		if dryRun {
+			if m, ok := isObjectDangling(metaArr, errs, dataErrsByPart); ok && holdsSetLock {
+				return m, nil
+			}
+			return FileInfo{}, errErasureReadQuorum
+		}
+		return er.deleteIfDangling(ctx, bucket, object, metaArr, errs, dataErrsByPart, ObjectOptions{
+			VersionID:    versionID,
+			holdsSetLock: holdsSetLock,
+		})
 	}
 
 	// Re-read when we have lock...
@@ -343,9 +359,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	readQuorum, _, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
-		m, derr := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, nil, ObjectOptions{
-			VersionID: versionID,
-		})
+		m, derr := deleteIfDangling(partsMetadata, errs, nil)
 		errs = make([]error, len(errs))
 		if derr == nil {
 			derr = errFileNotFound
@@ -429,12 +443,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		return result, nil
 	}
 
-	// After this point, only have to repair data on disk - so
-	// return if it is a dry-run
-	if dryRun {
-		return result, nil
-	}
-
 	cannotHeal := !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
 	if cannotHeal && quorumETag != "" {
 		// This is an object that is supposed to be removed by the dangling code
@@ -455,9 +463,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	if cannotHeal {
 		// Allow for dangling deletes, on versions that have DataDir missing etc.
 		// this would end up restoring the correct readable versions.
-		m, err := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, dataErrsByPart, ObjectOptions{
-			VersionID: versionID,
-		})
+		m, err := deleteIfDangling(partsMetadata, errs, dataErrsByPart)
 		errs = make([]error, len(errs))
 		if err == nil {
 			err = errFileNotFound
@@ -473,6 +479,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		return er.defaultHealResult(m, storageDisks, storageEndpoints,
 			errs, bucket, object, versionID), err
+	}
+
+	// After this point, only have to repair data on disk - so
+	// return if it is a dry-run
+	if dryRun || danglingOnly {
+		return result, nil
 	}
 
 	cleanFileInfo := func(fi FileInfo) FileInfo {
@@ -1058,6 +1070,19 @@ func isObjectDangling(metaArr []FileInfo, errs []error, dataErrsByPart map[int][
 
 // HealObject - heal the given object, automatically deletes the object if stale/corrupted if `remove` is true.
 func (er erasureObjects) HealObject(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (hr madmin.HealResultItem, err error) {
+	return er.healObjectWithLock(ctx, bucket, object, versionID, opts, false, false)
+}
+
+// healDangling removes a version if it is dangling, and repairs nothing. It is
+// for pools that are decommissioned, which must not be written to, and for
+// callers that can't read a version and don't have the lock of the set.
+func (er erasureObjects) healDangling(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
+	return er.healObjectWithLock(ctx, bucket, object, versionID, opts, false, true)
+}
+
+// healObjectWithLock is HealObject for callers that may hold the lock of the set,
+// or only want to remove dangling versions, see healObject.
+func (er erasureObjects) healObjectWithLock(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts, holdsSetLock, danglingOnly bool) (hr madmin.HealResultItem, err error) {
 	// Create context that also contains information about the object and bucket.
 	// The top level handler might not have this information.
 	reqInfo := logger.GetReqInfo(ctx)
@@ -1096,13 +1121,20 @@ func (er erasureObjects) HealObject(ctx context.Context, bucket, object, version
 			errs, bucket, object, versionID), toObjectErr(err, bucket, object, versionID)
 	}
 
+	if _, unknown := danglingMetaErrsCount(errs); danglingOnly && unknown > 0 {
+		// It can't be told if the version is dangling. Don't wait for the lock,
+		// the drives of a decommissioned pool may be gone for good.
+		return er.defaultHealResult(FileInfo{}, storageDisks, storageEndpoints,
+			errs, bucket, object, versionID), nil
+	}
+
 	// Heal the object.
-	hr, err = er.healObject(healCtx, bucket, object, versionID, opts)
+	hr, err = er.healObject(healCtx, bucket, object, versionID, opts, holdsSetLock, danglingOnly)
 	if errors.Is(err, errFileCorrupt) && opts.ScanMode != madmin.HealDeepScan {
 		// Instead of returning an error when a bitrot error is detected
 		// during a normal heal scan, heal again with bitrot flag enabled.
 		opts.ScanMode = madmin.HealDeepScan
-		hr, err = er.healObject(healCtx, bucket, object, versionID, opts)
+		hr, err = er.healObject(healCtx, bucket, object, versionID, opts, holdsSetLock, danglingOnly)
 	}
 	return hr, toObjectErr(err, bucket, object, versionID)
 }

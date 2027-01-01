@@ -115,6 +115,10 @@ func TestPostPolicyFanOutFormLimits(t *testing.T) {
 			{"shared-budget", []fanOutAuthField{{"x-minio-fanout-list", strings.Repeat(" ", 19<<20)}, {"x-ignore-large", strings.Repeat("x", 1<<20)}}},
 		} {
 			t.Run(instance+"/"+tc.name, func(t *testing.T) {
+				if tc.name == "entry-count-across-fields" {
+					// Only the old behavior accepts a repeated list.
+					t.Setenv("MINIO_API_POST_FANOUT_WITHOUT_POLICY", "on")
+				}
 				req := fanOutAuthRequest(t, bucket, "limit", "v4", cred, tc.fields)
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, req)

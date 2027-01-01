@@ -607,16 +607,17 @@ func (z *erasureServerPools) getPoolIdxExistingWithOpts(ctx context.Context, buc
 // If the object does not exist ObjectNotFound error is returned.
 // If any other error is found, it is returned.
 // The check is skipped if there is only one pool, and 0, nil is always returned in that case.
-func (z *erasureServerPools) getPoolIdxExistingNoLock(ctx context.Context, bucket, object string) (idx int, err error) {
+func (z *erasureServerPools) getPoolIdxExistingNoLock(ctx context.Context, bucket, object string, holdsSetLock bool) (idx int, err error) {
 	return z.getPoolIdxExistingWithOpts(ctx, bucket, object, ObjectOptions{
 		NoLock:             true,
+		holdsSetLock:       holdsSetLock,
 		SkipDecommissioned: true,
 		SkipRebalancing:    true,
 	})
 }
 
-func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
-	idx, err = z.getPoolIdxExistingNoLock(ctx, bucket, object)
+func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, object string, size int64, holdsSetLock bool) (idx int, err error) {
+	idx, err = z.getPoolIdxExistingNoLock(ctx, bucket, object, holdsSetLock)
 	if err != nil && !isErrObjectNotFound(err) {
 		return idx, err
 	}
@@ -1215,16 +1216,37 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 
 	// Acquire a write lock before deleting the object.
-	lk := z.NewNSLock(bucket, object)
+	lk := z.newObjectWriteLock(bucket, object)
 	lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
 	ctx = lkctx.Context()
 	defer lk.Unlock(lkctx)
+	opts.holdsSetLock = true
 
 	if opts.DeletePrefix {
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
+	}
+
+	if opts.EvalRetentionAllPools {
+		// This must come first: reading the object below can remove dangling versions.
+		if rcfg, err := globalBucketObjectLockSys.Get(bucket); err != nil || rcfg.LockEnabled {
+			foundIn, err := z.evalRetentionForDelete(ctx, bucket, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: opts.VersionID}}, opts)
+			if err != nil {
+				return ObjectInfo{}, err
+			}
+			opts.EvalRetentionBypassFn = nil // done for all copies
+			if opts.VersionID != "" {
+				for _, poolIdx := range foundIn {
+					// If the version is dangling, this removes what is left of it. It would
+					// not be found below, and stay there although it is reported as deleted.
+					z.serverPools[poolIdx].GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, holdsSetLock: true})
+				}
+			}
+			// The reads below include other versions, which were not checked.
+			opts.KeepDangling = true
+		}
 	}
 
 	gopts := opts
@@ -1322,8 +1344,13 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 
 // DeleteObjects deletes objects or versions in bulk. If opts.EvalRetentionBypassFn
 // is set, it is called under the object lock for each version that would be
-// removed. An error keeps the version in all pools.
+// removed. An error keeps the version in all pools. With opts.NoncurrentOnly,
+// versions are also kept unless they are known to be noncurrent at that time.
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
+	if parts := z.splitByLockNodes(objects); len(parts) > 1 {
+		return z.deleteObjectParts(ctx, bucket, objects, opts, parts)
+	}
+
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
 	objSets := set.NewStringSet()
@@ -1335,7 +1362,7 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 
 	// Acquire a bulk write lock across 'objects'
-	multiDeleteLock := z.NewNSLock(bucket, objSets.ToSlice()...)
+	multiDeleteLock := z.newObjectWriteLock(bucket, objSets.ToSlice()...)
 	lkctx, err := multiDeleteLock.GetLock(ctx, globalOperationTimeout)
 	if err != nil {
 		for i := range derrs {
@@ -1346,7 +1373,7 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
 
-	if opts.EvalRetentionBypassFn != nil {
+	if opts.EvalRetentionBypassFn != nil || opts.NoncurrentOnly {
 		z.deleteEvaluatedObjects(ctx, bucket, objects, opts, dobjects, derrs)
 		return dobjects, derrs
 	}
@@ -1381,6 +1408,14 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 				derrs[i] = dErrsByPool[pool][i]
 			}
 		}
+		if opts.FailOnAnyPoolError {
+			for _, errs := range dErrsByPool {
+				if errs[i] != nil {
+					derrs[i] = errs[i]
+					break
+				}
+			}
+		}
 	}
 
 	for i := range dobjects {
@@ -1389,10 +1424,43 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	return dobjects, derrs
 }
 
+// evalRetentionForDelete calls opts.EvalRetentionBypassFn for the version that
+// deleting object would remove, in all pools, and returns the pools that have
+// something to delete. The version must not be deleted in any pool if there is an
+// error. The object must be locked by the caller, and its name be encoded.
+//
+// With opts.NoncurrentOnly it returns errVersionNotNoncurrent if no pool has a
+// newer version. One is enough: while data is moved, another pool can have only the
+// older versions. Without opts.EvalRetentionBypassFn it also doesn't matter then if
+// another pool can't be read, and that pool is returned, too.
+func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (foundIn []int, err error) {
+	var noncurrent bool
+	for poolIdx, pool := range z.serverPools {
+		found, hasNewer, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+		noncurrent = noncurrent || hasNewer
+		// A protected version stays that way, whatever other pools have.
+		if perr != nil && (err == nil || errors.As(perr, &ObjectLocked{})) {
+			err = perr
+		}
+		if found || perr != nil && opts.EvalRetentionBypassFn == nil {
+			foundIn = append(foundIn, poolIdx)
+		}
+	}
+	if opts.NoncurrentOnly {
+		switch {
+		case noncurrent && opts.EvalRetentionBypassFn == nil:
+			err = nil
+		case !noncurrent && len(foundIn) > 0 && err == nil:
+			err = errVersionNotNoncurrent
+		}
+	}
+	return foundIn, err
+}
+
 // deleteEvaluatedObjects deletes the objects without an error in derrs for which
-// opts.EvalRetentionBypassFn returns no error in any pool, and sets the results
-// in dobjects and derrs. The objects must be locked by the caller. Object names
-// are expected to be encoded.
+// evalRetentionForDelete returns no error, and sets the results in dobjects and
+// derrs. The objects must be locked by the caller. Object names are expected to
+// be encoded.
 func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error) {
 	// Objects to delete by pool, and their indices.
 	objsByPool := make([][]ObjectToDelete, len(z.serverPools))
@@ -1403,17 +1471,7 @@ func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket 
 			continue
 		}
 		var foundIn []int
-		for poolIdx, pool := range z.serverPools {
-			found, err := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
-			// A protected version stays that way, whatever other pools have.
-			if err != nil && (derrs[i] == nil || errors.As(err, &ObjectLocked{})) {
-				derrs[i] = err
-			}
-			if found {
-				foundIn = append(foundIn, poolIdx)
-			}
-		}
-		if derrs[i] != nil {
+		if foundIn, derrs[i] = z.evalRetentionForDelete(ctx, bucket, object, opts); derrs[i] != nil {
 			continue
 		}
 		for _, poolIdx := range foundIn {
@@ -1461,18 +1519,53 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 
 	cpSrcDstSame := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 
-	if !dstOpts.NoLock {
-		ns := z.NewNSLock(dstBucket, dstObject)
-		lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
-		if err != nil {
-			return ObjectInfo{}, err
+	// checkPrecond is called with the lock of the destination, unless the caller
+	// was expected to take it.
+	holdsSetLock := !dstOpts.NoLock || dstOpts.holdsSetLock
+	checkPrecond := func(ctx context.Context) error {
+		if dstOpts.CheckPrecondFn == nil {
+			return nil
 		}
-		ctx = lkctx.Context()
-		defer ns.Unlock(lkctx)
+		dstInfo, _, err := z.getLatestObjectInfoWithIdx(ctx, dstBucket, dstObject, ObjectOptions{
+			VersionID:        dstOpts.VersionID,
+			Versioned:        dstOpts.Versioned,
+			VersionSuspended: dstOpts.VersionSuspended,
+			NoLock:           true,
+			holdsSetLock:     holdsSetLock,
+		})
+		if err == nil && dstOpts.CheckPrecondFn(dstInfo) {
+			return PreConditionFailed{}
+		}
+		if err != nil && !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
+			return err
+		}
+		return nil
+	}
+
+	var commitLock objectWriteLocker
+	if !dstOpts.NoLock {
+		ns := z.newObjectWriteLock(dstBucket, dstObject)
+		if !cpSrcDstSame && z.readsLockOtherNodes() {
+			commitLock = copyCommitLock{ns, dstOpts.CloseSourceFn, checkPrecond}
+		} else {
+			lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return ObjectInfo{}, err
+			}
+			ctx = lkctx.Context()
+			defer ns.Unlock(lkctx)
+			dstOpts.holdsSetLock = true
+		}
 		dstOpts.NoLock = true
 	}
 
-	poolIdx, err := z.getPoolIdxNoLock(ctx, dstBucket, dstObject, srcInfo.Size)
+	if commitLock == nil {
+		if err := checkPrecond(ctx); err != nil {
+			return ObjectInfo{}, err
+		}
+	}
+
+	poolIdx, err := z.getPoolIdxNoLock(ctx, dstBucket, dstObject, srcInfo.Size, dstOpts.holdsSetLock)
 	if err != nil {
 		return objInfo, err
 	}
@@ -1505,7 +1598,8 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		Versioned:                  dstOpts.Versioned,
 		VersionID:                  dstOpts.VersionID,
 		MTime:                      dstOpts.MTime,
-		NoLock:                     true,
+		NoLock:                     commitLock == nil,
+		commitLock:                 commitLock,
 		EncryptFn:                  dstOpts.EncryptFn,
 		WantChecksum:               dstOpts.WantChecksum,
 		WantServerSideChecksumType: dstOpts.WantServerSideChecksumType,
@@ -1821,7 +1915,9 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		}
 	}
 
-	if len(prefix) > 0 && maxKeys == 1 && marker == "" {
+	// The stored name of a directory object would find that object, although its
+	// name doesn't have the prefix (#269).
+	if len(prefix) > 0 && maxKeys == 1 && marker == "" && !isEncodedDirObject(prefix) {
 		// Optimization for certain applications like
 		// - Cohesity
 		// - Actifio, Splunk etc.
@@ -2202,6 +2298,34 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 	return nil
 }
 
+// checkBucketEmpty returns BucketNotEmpty if the bucket has any version,
+// including delete markers.
+func checkBucketEmpty(ctx context.Context, objAPI ObjectLayer, bucket string) error {
+	results := make(chan itemOrErr[ObjectInfo])
+
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	err := objAPI.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1})
+	if err != nil {
+		s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, err))
+		return toObjectErr(err, bucket)
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r, found := <-results:
+		if found {
+			if r.Err != nil {
+				s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, r.Err))
+				return toObjectErr(r.Err, bucket)
+			}
+			return toObjectErr(errVolumeNotEmpty, bucket)
+		}
+	}
+	return nil
+}
+
 // DeleteBucket - deletes a bucket on all serverPools simultaneously,
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
@@ -2227,27 +2351,8 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 
 	if !opts.Force {
-		results := make(chan itemOrErr[ObjectInfo])
-
-		ctx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		err := z.Walk(ctx, bucket, "", results, WalkOptions{Limit: 1})
-		if err != nil {
-			s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, err))
-			return toObjectErr(err, bucket)
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case r, found := <-results:
-			if found {
-				if r.Err != nil {
-					s3LogIf(ctx, fmt.Errorf("unable to verify if the bucket %s is empty: %w", bucket, r.Err))
-					return toObjectErr(r.Err, bucket)
-				}
-				return toObjectErr(errVolumeNotEmpty, bucket)
-			}
+		if err := checkBucketEmpty(ctx, z, bucket); err != nil {
+			return err
 		}
 
 		// Always pass force to the lower level
@@ -2639,9 +2744,7 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 		if opts.Pool != nil && *opts.Pool != idx {
 			continue
 		}
-		if z.IsSuspended(idx) {
-			continue
-		}
+		suspended := z.IsSuspended(idx)
 		errs := make([]error, len(erasureSet.sets))
 		wk, _ := workers.New(3)
 		for idx, set := range erasureSet.sets {
@@ -2652,7 +2755,14 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 			go func(idx int, set *erasureObjects) {
 				defer wk.Give()
 
-				errs[idx] = set.listAndHeal(ctx, bucket, prefix, opts.Recursive, opts.ScanMode, healEntry)
+				err := set.listAndHeal(ctx, bucket, prefix, opts.Recursive, opts.ScanMode, healEntry)
+				if suspended {
+					// The pool is only listed to remove dangling versions, see HealObject.
+					// It may be gone, which must not fail healing of the others.
+					healingLogOnceIf(ctx, err, fmt.Sprintf("heal-suspended-pool-%d-%d", set.poolIndex, set.setIndex))
+					return
+				}
+				errs[idx] = err
 			}(idx, set)
 		}
 		wk.Wait()
@@ -2669,31 +2779,39 @@ func (z *erasureServerPools) HealObjects(ctx context.Context, bucket, prefix str
 	return nil
 }
 
+// HealObject heals a version in all pools. Nothing is written to a pool that is
+// decommissioned, or for which this failed or was canceled. Dangling versions
+// are removed there too, since nothing else does that for reads that have found
+// them, and they fail requests and the decommission (issue #283).
 func (z *erasureServerPools) HealObject(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
 	object = encodeDirObject(object)
 
 	errs := make([]error, len(z.serverPools))
 	results := make([]madmin.HealResultItem, len(z.serverPools))
+	suspended := make([]bool, len(z.serverPools))
 	var wg sync.WaitGroup
 	for idx, pool := range z.serverPools {
-		if z.IsSuspended(idx) {
-			continue
+		heal := pool.HealObject
+		if suspended[idx] = z.IsSuspended(idx); suspended[idx] {
+			heal = pool.getHashedSet(object).healDangling
 		}
 		wg.Add(1)
-		go func(idx int, pool *erasureSets) {
+		go func(idx int) {
 			defer wg.Done()
-			result, err := pool.HealObject(ctx, bucket, object, versionID, opts)
+			result, err := heal(ctx, bucket, object, versionID, opts)
 			result.Object = decodeDirObject(result.Object)
 			errs[idx] = err
 			results[idx] = result
-		}(idx, pool)
+		}(idx)
 	}
 	wg.Wait()
 
-	// Return the first nil error
-	for idx, err := range errs {
-		if err == nil {
-			return results[idx], nil
+	// Return the first nil error, preferably of a pool that is healed.
+	for _, inSuspended := range []bool{false, true} {
+		for idx, err := range errs {
+			if err == nil && suspended[idx] == inSuspended {
+				return results[idx], nil
+			}
 		}
 	}
 
@@ -2942,13 +3060,14 @@ func (z *erasureServerPools) PutObjectMetadata(ctx context.Context, bucket, obje
 
 	if !opts.NoLock {
 		// Lock the object before updating metadata.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -2971,13 +3090,14 @@ func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object s
 
 	if !opts.NoLock {
 		// Lock the object before updating tags.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -3001,13 +3121,14 @@ func (z *erasureServerPools) DeleteObjectTags(ctx context.Context, bucket, objec
 
 	if !opts.NoLock {
 		// Lock the object before deleting tags.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	opts.MetadataChg = true
@@ -3044,13 +3165,14 @@ func (z *erasureServerPools) TransitionObject(ctx context.Context, bucket, objec
 
 	if !opts.NoLock {
 		// Acquire write lock before starting to transition the object.
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 		if err != nil {
 			return err
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	// Avoid transitioning an object from a pool being decommissioned.
@@ -3073,13 +3195,14 @@ func (z *erasureServerPools) RestoreTransitionedObject(ctx context.Context, buck
 
 	if !opts.NoLock {
 		// Acquire write lock before restoring transitioned object
-		lk := z.NewNSLock(bucket, object)
+		lk := z.newObjectWriteLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalDeleteOperationTimeout)
 		if err != nil {
 			return err
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.holdsSetLock = true
 	}
 
 	// Avoid restoring object from a pool being decommissioned.
@@ -3127,7 +3250,7 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		return fmt.Errorf("error decommissioning %s/%s", bucket, object)
 	}
 	if !opts.NoLock {
-		ns := z.NewNSLock(bucket, object)
+		ns := z.newObjectWriteLock(bucket, object)
 		lkctx, err := ns.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
 			return err
@@ -3135,8 +3258,9 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		ctx = lkctx.Context()
 		defer ns.Unlock(lkctx)
 		opts.NoLock = true
+		opts.holdsSetLock = true
 	}
-	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size)
+	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size, opts.holdsSetLock)
 	if err != nil {
 		return err
 	}

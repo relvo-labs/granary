@@ -19,11 +19,13 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/relvo-labs/granary/internal/amztime"
@@ -378,51 +380,88 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h htt
 	hash.AddChecksumHeader(w, cs)
 }
 
-func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event) {
-	for remaining := toDel; len(remaining) > 0; toDel = remaining {
-		if len(toDel) > maxDeleteList {
-			remaining = toDel[maxDeleteList:]
-			toDel = toDel[:maxDeleteList]
-		} else {
-			remaining = nil
-		}
-		vc, _ := globalBucketVersioningSys.Get(bucket)
-		deletedObjs, errs := o.DeleteObjects(ctx, bucket, toDel, ObjectOptions{
-			PrefixEnabledFn:  vc.PrefixEnabled,
-			VersionSuspended: vc.Suspended(),
-		})
+// errVersionNotNoncurrent is returned for a version that expired as noncurrent, but
+// is the current one when it should be deleted.
+var errVersionNotNoncurrent = errors.New("version is not known to be noncurrent")
 
-		for i, dobj := range deletedObjs {
+// deleteObjectVersions deletes versions that expired by lifecycle rules, each
+// with its event in lcEvent. Versions are kept if they are protected by Object
+// Lock at the time of the deletion, or if that is unknown. The scanner selected
+// them earlier, from the metadata of a single drive, which can be outdated. It
+// selects versions that are kept, or that failed, again in its next cycle.
+//
+// With noncurrent, versions are also kept if they are the current version by then.
+// It is not set to expire a delete marker that is the only version.
+func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event, noncurrent bool) {
+	// The time is only requested for the first version with a retention, and
+	// is good enough for the others: an earlier time keeps more of them. This
+	// way the server that is asked delays each object at most once.
+	evalRetention := evalRetentionForExpiry(sync.OnceValues(expiryTime))
+	for len(toDel) > 0 {
+		lcfg, err := globalBucketObjectLockSys.Get(bucket)
+		if err != nil {
+			for i, obj := range toDel {
+				oi := ObjectInfo{Bucket: bucket, Name: decodeDirObject(obj.ObjectName), VersionID: obj.VersionID}
+				globalLifecycleSys.trace(oi)(ILMExpiry, newLifecycleAuditEvent(lcEventSrc_Scanner, lcEvent[i]).Tags(), err)
+			}
+			ilmLogOnceIf(ctx, fmt.Errorf("Keeping expired noncurrent versions, unable to read the Object Lock configuration of %s: %w", bucket, err), "noncurrent-expiry-lock-config"+bucket)
+			return
+		}
+		n := min(len(toDel), maxDeleteList)
+		batch, events := toDel[:n], lcEvent[:n]
+		toDel, lcEvent = toDel[n:], lcEvent[n:]
+
+		vc, _ := globalBucketVersioningSys.Get(bucket)
+		opts := ObjectOptions{
+			PrefixEnabledFn:    vc.PrefixEnabled,
+			VersionSuspended:   vc.Suspended(),
+			FailOnAnyPoolError: true, // the version may still exist in that pool
+			NoncurrentOnly:     noncurrent,
+		}
+		if lcfg.LockEnabled {
+			opts.EvalRetentionBypassFn = evalRetention
+		}
+		_, errs := o.DeleteObjects(ctx, bucket, batch, opts)
+
+		logged := make(map[string]struct{})
+		for i, obj := range batch {
+			// DeleteObjects encodes the names, and doesn't return them
+			// for all errors.
 			oi := ObjectInfo{
 				Bucket:    bucket,
-				Name:      dobj.ObjectName,
-				VersionID: dobj.VersionID,
+				Name:      decodeDirObject(obj.ObjectName),
+				VersionID: obj.VersionID,
 			}
 			traceFn := globalLifecycleSys.trace(oi)
-			tags := newLifecycleAuditEvent(lcEventSrc_Scanner, lcEvent[i]).Tags()
+			tags := newLifecycleAuditEvent(lcEventSrc_Scanner, events[i]).Tags()
+
+			if err := errs[i]; err != nil {
+				traceFn(ILMExpiry, tags, err)
+				if errors.As(err, &ObjectLocked{}) || errors.Is(err, errVersionNotNoncurrent) {
+					continue // as expected, not a failure
+				}
+				// Log one version for each error, all versions of
+				// an object usually fail for the same reason.
+				if _, ok := logged[err.Error()]; !ok {
+					logged[err.Error()] = struct{}{}
+					ilmLogOnceIf(ctx, fmt.Errorf("DeleteObjects(%s, %s, %s): %w", bucket, oi.Name, oi.VersionID, err), "noncurrent-expiry"+pathJoin(bucket, oi.Name))
+				}
+				continue
+			}
 
 			// Send audit for the lifecycle delete operation
-			auditLogLifecycle(
-				ctx,
-				oi,
-				ILMExpiry, tags, traceFn)
+			auditLogLifecycle(ctx, oi, ILMExpiry, tags, traceFn)
 
-			evArgs := eventArgs{
+			sendEvent(eventArgs{
 				EventName:  event.ObjectRemovedDelete,
 				BucketName: bucket,
 				Object: ObjectInfo{
-					Name:      dobj.ObjectName,
-					VersionID: dobj.VersionID,
+					Name:      oi.Name,
+					VersionID: oi.VersionID,
 				},
 				UserAgent: "Internal: [ILM-Expiry]",
 				Host:      globalLocalNodeName,
-			}
-			if errs[i] != nil {
-				evArgs.RespElements = map[string]string{
-					"error": fmt.Sprintf("failed to delete %s(%s), with error %v", dobj.ObjectName, dobj.VersionID, errs[i]),
-				}
-			}
-			sendEvent(evArgs)
+			})
 		}
 	}
 }

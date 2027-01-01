@@ -161,7 +161,10 @@ type distLockInstance struct {
 
 // Lock - block until write lock is taken or timeout has occurred.
 func (di *distLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout) (LockContext, error) {
-	lockSource := getSource(2)
+	return di.getLock(ctx, timeout, getSource(2))
+}
+
+func (di *distLockInstance) getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (LockContext, error) {
 	start := UTCNow()
 
 	newCtx, cancel := context.WithCancel(ctx)
@@ -229,21 +232,32 @@ type localLockInstance struct {
 // path. The returned lockInstance object encapsulates the nsLockMap,
 // volume, path and operation ID.
 func (n *nsLockMap) NewNSLock(lockers func() ([]dsync.NetLocker, string), volume string, paths ...string) RWLocker {
-	sort.Strings(paths)
-	opsID := mustGetUUID()
 	if n.isDistErasure {
-		drwmutex := dsync.NewDRWMutex(&dsync.Dsync{
-			GetLockers: lockers,
-			Timeouts:   dsync.DefaultTimeouts,
-		}, pathsJoinPrefix(volume, paths...)...)
-		return &distLockInstance{drwmutex, opsID}
+		return newDistLockInstance(lockers, volume, paths...)
 	}
-	return &localLockInstance{n, volume, paths, opsID}
+	return n.newLocalLockInstance(volume, paths...)
+}
+
+func newDistLockInstance(lockers func() ([]dsync.NetLocker, string), volume string, paths ...string) *distLockInstance {
+	sort.Strings(paths)
+	drwmutex := dsync.NewDRWMutex(&dsync.Dsync{
+		GetLockers: lockers,
+		Timeouts:   dsync.DefaultTimeouts,
+	}, pathsJoinPrefix(volume, paths...)...)
+	return &distLockInstance{drwmutex, mustGetUUID()}
+}
+
+func (n *nsLockMap) newLocalLockInstance(volume string, paths ...string) *localLockInstance {
+	sort.Strings(paths)
+	return &localLockInstance{n, volume, paths, mustGetUUID()}
 }
 
 // Lock - block until write lock is taken or timeout has occurred.
 func (li *localLockInstance) GetLock(ctx context.Context, timeout *dynamicTimeout) (_ LockContext, timedOutErr error) {
-	lockSource := getSource(2)
+	return li.getLock(ctx, timeout, getSource(2))
+}
+
+func (li *localLockInstance) getLock(ctx context.Context, timeout *dynamicTimeout, lockSource string) (_ LockContext, timedOutErr error) {
 	start := UTCNow()
 	const readLock = false
 	success := make([]int, len(li.paths))
