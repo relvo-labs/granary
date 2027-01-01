@@ -655,6 +655,56 @@ delete protected versions and send events for failed deletions until they are
 upgraded. Upgrade all servers without delay, or disable rules for noncurrent
 versions in buckets with Object Lock until that is done.
 
+## Lifecycle expiration keeps the current version
+
+Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
+noncurrent versions no longer apply to the current version of an object. Earlier
+releases could delete it permanently, or move it to a tier. This could happen in
+buckets with versioning and a rule for noncurrent versions, in two cases:
+
+- The latest version was in a remote tier and was deleted by its version ID.
+  Until its content is removed from the tier, the server keeps an internal
+  record, which the scanner took for a newer version. The version before it is
+  the current one again, but was treated as noncurrent.
+- The newer versions of an object were deleted between the scan and the
+  expiration, or the scanned drive had missed their deletion. This doesn't need
+  a tier.
+
+No configuration is needed. **Versions that were already deleted do not come
+back**, and if their content was in a tier, it was removed there, too. Restore
+them from a replica or a backup. Objects can be affected if all of this applies:
+
+- The bucket has or had a rule with `NoncurrentVersionExpiration`.
+- Requests that deleted the latest version by its ID were sent, by clients or by
+  replication.
+- The object returns 404, or an older delete marker is its latest version, and no
+  request explains that. `mc ls --versions` shows what is left.
+
+If audit logs or bucket notifications are stored, look for an `ILMExpiry` entry,
+or an `s3:ObjectRemoved:Delete` event with the user agent
+`Internal: [ILM-Expiry]`, for a version that had no newer one at that time. The
+metadata of the object doesn't show what was deleted.
+
+Rules can apply at another time than before:
+
+- A noncurrent version expires, or is moved to a tier, by the age of the next
+  newer version that still exists. If a tiered version between them was deleted,
+  this is later than before. `NewerNoncurrentVersions` retains the configured
+  number; one version less could be left before.
+- Rules for the current version apply at once. Before, they waited until the
+  record of the deleted version was gone.
+- Before a noncurrent version is deleted, it is read from all drives, with the
+  object locked, and only deleted if a newer version exists. This is now done for
+  all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
+  for those with Object Lock, and also takes longer. A version is kept for the
+  next scan if too few drives can be read to tell. ILM traces show versions that
+  are kept because they are the current one.
+
+Each server expires the versions it finds on its own drives, so the current
+version can be deleted until all servers are upgraded. Until then, don't delete
+the latest version by its ID in such buckets, or disable the rules for noncurrent
+versions.
+
 ## Deleting all versions keeps nested objects
 
 Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
