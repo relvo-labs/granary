@@ -331,6 +331,19 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		holdsSetLock = true
 	}
 
+	deleteIfDangling := func(metaArr []FileInfo, errs []error, dataErrsByPart map[int][]int) (FileInfo, error) {
+		if dryRun {
+			if m, ok := isObjectDangling(metaArr, errs, dataErrsByPart); ok && holdsSetLock {
+				return m, nil
+			}
+			return FileInfo{}, errErasureReadQuorum
+		}
+		return er.deleteIfDangling(ctx, bucket, object, metaArr, errs, dataErrsByPart, ObjectOptions{
+			VersionID:    versionID,
+			holdsSetLock: holdsSetLock,
+		})
+	}
+
 	// Re-read when we have lock...
 	partsMetadata, errs := readAllFileInfo(ctx, storageDisks, "", bucket, object, versionID, true, true)
 	if isAllNotFound(errs) {
@@ -345,10 +358,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	readQuorum, _, err := objectQuorumFromMeta(ctx, partsMetadata, errs, er.defaultParityCount)
 	if err != nil {
-		m, derr := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, nil, ObjectOptions{
-			VersionID:    versionID,
-			holdsSetLock: holdsSetLock,
-		})
+		m, derr := deleteIfDangling(partsMetadata, errs, nil)
 		errs = make([]error, len(errs))
 		if derr == nil {
 			derr = errFileNotFound
@@ -432,12 +442,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		return result, nil
 	}
 
-	// After this point, only have to repair data on disk - so
-	// return if it is a dry-run
-	if dryRun {
-		return result, nil
-	}
-
 	cannotHeal := !latestMeta.XLV1 && !latestMeta.Deleted && xlMetaToHealCount > latestMeta.Erasure.ParityBlocks
 	if cannotHeal && quorumETag != "" {
 		// This is an object that is supposed to be removed by the dangling code
@@ -458,10 +462,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 	if cannotHeal {
 		// Allow for dangling deletes, on versions that have DataDir missing etc.
 		// this would end up restoring the correct readable versions.
-		m, err := er.deleteIfDangling(ctx, bucket, object, partsMetadata, errs, dataErrsByPart, ObjectOptions{
-			VersionID:    versionID,
-			holdsSetLock: holdsSetLock,
-		})
+		m, err := deleteIfDangling(partsMetadata, errs, dataErrsByPart)
 		errs = make([]error, len(errs))
 		if err == nil {
 			err = errFileNotFound
@@ -477,6 +478,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		return er.defaultHealResult(m, storageDisks, storageEndpoints,
 			errs, bucket, object, versionID), err
+	}
+
+	// After this point, only have to repair data on disk - so
+	// return if it is a dry-run
+	if dryRun {
+		return result, nil
 	}
 
 	cleanFileInfo := func(fi FileInfo) FileInfo {

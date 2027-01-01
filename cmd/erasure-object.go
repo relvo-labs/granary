@@ -489,14 +489,27 @@ func joinErrs(errs []error) string {
 
 // deleteIfDangling removes a version that is left on too few drives to be read.
 // Without the lock of the set, it leaves that to healing, which takes the lock.
+//
+// If opts has no version ID, the drives may have returned different versions as
+// the latest one in metaArr. Then only versions are removed that are dangling
+// themselves, and healing decides if there is none (issue #284).
 func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object string, metaArr []FileInfo, errs []error, dataErrsByPart map[int][]int, opts ObjectOptions) (FileInfo, error) {
 	m, ok := isObjectDangling(metaArr, errs, dataErrsByPart)
 	if !ok {
-		// We only come here if we cannot figure out if the object
-		// can be deleted safely, in such a scenario return ReadQuorum error.
-		return FileInfo{}, errErasureReadQuorum
+		// Another version than the one that is dangling may have been looked at.
+		missing, unknown := danglingMetaErrsCount(errs)
+		if opts.VersionID != "" || missing == 0 || unknown > 0 {
+			// We only come here if we cannot figure out if the object
+			// can be deleted safely, in such a scenario return ReadQuorum error.
+			return FileInfo{}, errErasureReadQuorum
+		}
 	}
-	if !opts.holdsSetLock {
+	if ok && opts.holdsSetLock && opts.VersionID == "" {
+		if m, ok = er.deleteDanglingVersions(ctx, bucket, object, danglingCandidates(metaArr, ""), opts); ok {
+			return m, nil
+		}
+	}
+	if !ok || !opts.holdsSetLock {
 		for _, versionID := range danglingCandidates(metaArr, opts.VersionID) {
 			er.addPartial(bucket, object, versionID)
 		}
@@ -575,6 +588,21 @@ func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object st
 	}
 
 	return m, nil
+}
+
+// deleteDanglingVersions reads every version by its ID from all drives, removes
+// those that are dangling, and returns the first one of them.
+func (er erasureObjects) deleteDanglingVersions(ctx context.Context, bucket, object string, versions []string, opts ObjectOptions) (m FileInfo, removed bool) {
+	for _, opts.VersionID = range versions {
+		if opts.VersionID == "" {
+			opts.VersionID = nullVersionID
+		}
+		metaArr, errs := readAllFileInfo(ctx, er.getDisks(), "", bucket, object, opts.VersionID, false, false)
+		if fi, err := er.deleteIfDangling(ctx, bucket, object, metaArr, errs, nil, opts); err == nil && !removed {
+			m, removed = fi, true
+		}
+	}
+	return m, removed
 }
 
 // danglingCandidates returns the versions of which one may be dangling, if
