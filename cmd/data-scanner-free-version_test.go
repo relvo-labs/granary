@@ -249,7 +249,7 @@ func TestScannerNoncurrentWithFreeVersions(t *testing.T) {
 			}
 
 			expired, transitioned := f.scanAndApply(t)
-			got := append(expired, transitioned...)
+			got := slices.Concat(expired, transitioned)
 			slices.Sort(got)
 			slices.Sort(want)
 			if !slices.Equal(got, want) {
