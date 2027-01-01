@@ -746,6 +746,10 @@ replaces a marker that is under COMPLIANCE or GOVERNANCE retention or legal hold
   itself to change its metadata. `X-Amz-Bypass-Governance-Retention` has no
   effect on ordinary writes of a marker.
 - If the stored marker cannot be read, nothing is written and the request fails.
+- If versioning excludes folders in a bucket with Object Lock, which only an import
+  of bucket settings can do, fan-out requests check the marker before they lock it.
+  They can still replace one that is protected at the same moment
+  ([issue #285](https://github.com/relvo-labs/granary/issues/285)).
 
 A lifecycle rule can expire a protected marker by adding a delete marker, which
 hides the folder without removing the protected version. Creating the folder
@@ -1035,14 +1039,18 @@ complete version before it (issue #283). This concerns
 
 Only requests that have locked the object where it is stored remove such a version
 now. Others leave it, and have it healed in the background, usually within seconds.
-Healing waits for uploads, and only removes the version if it is really broken.
+Healing waits for uploads, and only removes the version if it is really broken. This
+includes pools that are decommissioned, or for which that failed or was canceled.
+Nothing is repaired there, as before. Decommission and rebalance remove a broken
+version themselves and go on with the others.
 
 A version can also stay broken, for example if drives go offline during an upload.
 In versioned buckets, a request for the latest version then could remove the complete
 version before it instead, even under retention or legal hold. This also concerned
 deployments with one pool (issue #284). Now a version is only removed after all
 drives were asked for that version, and too few have it. If any drive can't answer,
-nothing is removed.
+nothing is removed, and a decommission fails as it did before. Repeat it when all
+drives of the pool are online.
 
 - A dry run of healing no longer removes broken versions. It reports them, and
   objects that can't be repaired, as healing would.
@@ -1050,6 +1058,8 @@ nothing is removed.
   fail with `503 SlowDownRead` where they returned `404` before. This includes an
   upload, which reads the tags of the existing object first. Repeat the request, as
   SDKs do.
+- `mc admin heal` also lists objects in pools that are decommissioned, to remove
+  broken versions there.
 - A heal request of the admin API with `nolock` no longer removes broken versions.
 - **Versions that were lost before the upgrade don't come back.** Compare important
   objects with their source or a replica, above all if you have several pools or had

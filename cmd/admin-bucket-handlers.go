@@ -1052,7 +1052,8 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 		}
 		// Object Lock needs versioning, which other sites may not have. Unless it
 		// was imported too, send it first and with its own time, so that it
-		// doesn't replace a later change there.
+		// doesn't replace a later change there. If that fails, Object Lock is sent
+		// nevertheless, and repairing the sites adds versioning later (#285).
 		versioningAt := meta.VersioningConfigUpdatedAt
 		if versioningAt.IsZero() {
 			versioningAt = meta.Created
