@@ -35,7 +35,7 @@ Every workflow calls the Makefile, so a local run uses the same commands.
 | `go-race.yml` (manual) | `ci-test-race` |
 | `release-dryrun.yml` (manual) | `ci-go-version`, `release-image` (both image platforms; no push) |
 
-`ci-test` is the `make test` command (`go test -v -tags kqueue,dev ./...` with
+`ci-test` is the `make test` command (`go test -v -timeout 30m -tags kqueue,dev ./...` with
 `CGO_ENABLED=0`, `MINIO_API_REQUESTS_MAX=10000`). `ci-test-race` runs the
 unchanged `buildscripts/race.sh` (`GORACE=history_size=7`). The full race suite
 used to run on Ready inside `go-lint.yml`; it is resource-heavy and now runs

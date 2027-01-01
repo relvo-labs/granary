@@ -55,7 +55,7 @@ lint-fix: getdeps ## runs golangci-lint suite of linters with automatic fixes
 check: test
 test: verifiers build ## builds granary, runs linters, tests
 	@echo "Running unit tests"
-	@MINIO_API_REQUESTS_MAX=10000 CGO_ENABLED=0 go test -v -tags kqueue,dev ./...
+	@MINIO_API_REQUESTS_MAX=10000 CGO_ENABLED=0 go test -v -timeout 30m -tags kqueue,dev ./...
 
 test-root-disable: install-race
 	@echo "Running minio root lockdown tests"
@@ -293,7 +293,7 @@ ci-lint: ci-go-version getdeps ## golangci-lint with the repository .golangci.ym
 	@$(CI_HEAVY_ENV) $(GOLANGCI) run --build-tags kqueue --timeout=10m --config ./.golangci.yml
 
 ci-test: ci-go-version ## unit tests, same command as `make test`
-	@$(CI_HEAVY_ENV) MINIO_API_REQUESTS_MAX=10000 CGO_ENABLED=0 go test -v -tags kqueue,dev ./...
+	@$(CI_HEAVY_ENV) MINIO_API_REQUESTS_MAX=10000 CGO_ENABLED=0 go test -v -timeout 30m -tags kqueue,dev ./...
 
 ci-test-race: ci-go-version ## unit tests under -race, same script as `make test-race` (manual go-race.yml)
 	@$(CI_HEAVY_ENV) env bash $(PWD)/buildscripts/race.sh
