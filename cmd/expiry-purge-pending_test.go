@@ -354,7 +354,10 @@ func TestExpiryPurgePendingInPools(t *testing.T) {
 					task = oi // as seen by the scanner of this pool, which doesn't know the other
 				}
 				queued := expireAfter(t, f.obj, func() {
-					f.get(t, version)
+					code := f.get(t, version).Code
+					if expires := !pending && rule != freeVersionRuleExpire; (code == http.StatusOK) == expires {
+						t.Errorf("GET: HTTP %d, expires %v", code, expires)
+					}
 					if rule == purgeRuleAll {
 						globalExpiryState.enqueueByDays(task, lifecycle.Event{Action: lifecycle.DeleteAllVersionsAction}, lcEventSrc_Scanner)
 					}
