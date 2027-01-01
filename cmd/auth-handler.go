@@ -739,7 +739,7 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 	}
 
 	// Always set or clear every Object Lock condition: getConditionValues also
-	// imports request headers and identity claims under these names.
+	// imports request headers under these names.
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(retMode)}
 	// Keep the precision the retention is stored with (milliseconds).

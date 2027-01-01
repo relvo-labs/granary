@@ -200,6 +200,20 @@ var reservedConditionNames = func() map[string]bool {
 	return names
 }()
 
+// identityConditionNames are the reserved names that claims of the identity
+// supply: jwt:*, ldap:*, and aws:username and aws:groups, which have the same
+// names as ldap:username, ldap:groups and jwt:groups.
+var identityConditionNames = func() map[string]bool {
+	names := make(map[string]bool)
+	for _, key := range append([]condition.KeyName{
+		condition.AWSUsername, condition.AWSGroups,
+		condition.LDAPUser, condition.LDAPUsername, condition.LDAPGroups,
+	}, condition.JWTKeys...) {
+		names[reservedConditionName(key.Name())] = true
+	}
+	return names
+}()
+
 // singleValueConditionValues returns the request condition values that the
 // handlers actually read; see singleValueConditionHeaders.
 func singleValueConditionValues(r *http.Request) map[string][]string {
@@ -268,6 +282,22 @@ func reservedConditionInput(name string, claims map[string]any) bool {
 	}
 	for key := range claims {
 		if reservedConditionName(name) == reservedConditionName(strings.TrimPrefix(key, "ldap")) {
+			return true
+		}
+	}
+	return false
+}
+
+// reservedClaim reports whether a claim has the name of a condition that the
+// server or the request supplies, which the claim must not replace (issue #241).
+// It also applies to encoded and namespaced names, such as s3:prefix: the
+// built-in policies don't read them, but external authorization plugins could.
+func reservedClaim(claim string) bool {
+	for _, name := range []string{claim, strings.TrimPrefix(claim, "ldap")} {
+		if identityConditionNames[reservedConditionName(name)] {
+			continue
+		}
+		if reservedConditionInput(name, nil) {
 			return true
 		}
 	}
@@ -439,9 +469,9 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 
 	// JWT specific values
 	//
-	// Add all string claims
+	// Add all string claims, except those named like a condition above.
 	for k, v := range claims {
-		if reservedTagCondition(strings.TrimPrefix(k, "ldap")) {
+		if reservedClaim(k) {
 			continue
 		}
 		vStr, ok := v.(string)
@@ -493,7 +523,6 @@ func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[s
 		}
 	}
 
-	// Set after the claims, which must not replace the selected version.
 	args["versionid"] = []string{versionIDConditionValue(vid)}
 
 	// PutObjectLegalHold applies XML rather than headers. Its parsed status
