@@ -1,6 +1,6 @@
 # Unofficial fork maintenance plan
 
-Version: 0.3.2
+Version: 0.3.3
 
 This plan covers the initial maintenance of Granary (`relvo-labs/granary`,
 formerly `relvo-labs/minio`). On 2026-11-14 the owner renamed the fork to
@@ -11,10 +11,10 @@ with Docker Hub `docker.io/neil0628/granary` images. The owner’s later
 runs on the maintainer host with local buildx for linux/amd64 and linux/arm64;
 Actions performs manual dry-run builds only. Credentials stay on the host,
 with no repository secret. Public `docker.io/neil0628/granary` images
-`v2026.11.14` and `v2026.11.22` are published for linux/amd64 and linux/arm64;
-anonymous read-back on 2026-11-22 confirmed `:latest` points to the
-`v2026.11.22` index. No git tag or GitHub Release was created. Future releases still require their own qualification
-and owner go-ahead. See [release.md](release.md).
+`v2026.11.14`, `v2026.11.22` and `v2026.12.31` are published for linux/amd64
+and linux/arm64; anonymous read-back on 2026-12-31 confirmed `:latest` points
+to the `v2026.12.31` index. No git tag or GitHub Release was created. Future
+releases still require their own qualification and owner go-ahead. See [release.md](release.md).
 This plan does not authorize merging pull requests, deploying services, or
 changing production data.
 

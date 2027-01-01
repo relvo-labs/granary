@@ -1,7 +1,7 @@
 # Docker Hub image release (#39)
 
 Granary is an unofficial fork derived from MinIO, without upstream endorsement.
-As of 2026-11-22, **`docker.io/neil0628/granary:v2026.11.22` is public** for
+As of 2026-12-31, **`docker.io/neil0628/granary:v2026.12.31` is public** for
 linux/amd64 and linux/arm64, `:latest` points to it, and Helm defaults to that
 version. Neil's
 2026-11-14 decision in #39 replaces the GHCR proposal with maintainer-host
@@ -14,6 +14,142 @@ does not make chart provisioning fully working.
 
 ## Published releases
 
+### v2026.12.31
+
+Security release. **Upgrade as soon as possible:** in earlier releases a
+presigned V2 URL that names a second account can be used as that account (#248,
+PR #249).
+
+Anonymous read-back on **2026-12-31** (empty Docker config) confirmed:
+
+| Field | Value |
+| --- | --- |
+| Version image | `docker.io/neil0628/granary:v2026.12.31` |
+| Alias | `docker.io/neil0628/granary:latest` (same index at read-back) |
+| OCI index digest (both tags) | `sha256:7b1eb05ce3b02fe027291e2831a4b9619f8483be92f355a36fe3958bddc3f508` |
+| linux/amd64 manifest digest | `sha256:f1ed22ff66b57f50c9561ae3d46acecb5aff4b0fe0e6df72414c750a5c7cae9f` |
+| linux/arm64 manifest digest | `sha256:79d3ea0de5327b0124c2ce43507cbb633c4b1caba4ff040fb72e221caa0d873c` |
+| Source commit | `fbeb6f4eb516237af334fe580f6ca838d1bcea6a` (master) |
+| Binary release tag | `RELEASE.2026-12-31T11-15-49Z.v2026.12.31` |
+| Go toolchain | `1.27.5` |
+
+Before upgrading, read the [compatibility exceptions](compatibility.md). Check
+at least these:
+
+- Behind a reverse proxy, set `MINIO_API_TRUSTED_UPSTREAM_PROXIES` if policies
+  use `aws:SourceIp`. By default no proxy is trusted, so these conditions see
+  the proxy's address: valid requests can be denied, and `Deny` rules for client
+  addresses stop working.
+- LDAP clients behind such a proxy also share one limit for failed logins until
+  the proxy is trusted.
+- With OpenID, also with a single provider: the `iss` claim of the tokens must
+  be exactly the `issuer` of the discovery document, or logins to the Console
+  and STS fail. Follow the
+  [issuer check](../sts/web-identity.md#issuer-validation--upgrade-note),
+  especially for Keycloak with different internal and external URLs and for
+  Microsoft Entra ID with shared discovery.
+- With root access turned off by `MINIO_API_ROOT_ACCESS`, set strong root
+  credentials. The server doesn't start with the public defaults, unless the
+  value is exactly `off` and a KMS that supports MAC derives the credentials.
+- SigV4 clients must sign `x-minio-*` headers that affect a write, a delete or
+  authorization. Metadata of presigned V2 uploads must be sent as headers.
+- Compare the retention of replicated versions on both sides. A retention that
+  an earlier release lost is not restored. If the ETag or size of a protected
+  version differs between the sides, for example after a restore from a tier,
+  later lock and tag changes don't reach the destination. Set them there by
+  hand.
+- Console users have to sign in again.
+
+Changes since `v2026.11.22` (security fixes unless noted):
+
+- Authentication and identity:
+  - One verified identity per request; `x-minio-*` headers that affect a write,
+    a delete or authorization must be signed (#244, #248, PR #249).
+  - OpenID keys are scoped per provider and the issuer is verified
+    (CVE-2026-55802, #75, PR #135).
+  - Default root credentials are refused if root access is disabled by the
+    environment (#161, PR #184).
+  - Console session keys are derived from the root secret
+    (CVE-2026-113466, #109, PR #122).
+  - Forwarding headers count only from trusted proxies (CVE-2026-55820, #108,
+    PR #114).
+- Authorization:
+  - Policy conditions use only the values that handlers use (#90, PR #146),
+    including legal hold and `DurationSeconds` (#148, PR #180) and Object Lock
+    headers (#143, PR #179).
+  - POST policy fan-out requires `s3:PutObject` for every target
+    (CVE-2026-55801, #105, PR #120) and filters entry metadata (#127, PR #136).
+  - POST form parsing is bounded and SSE conditions match the applied
+    encryption (#126, PR #173).
+  - Listing a zip archive requires `s3:GetObject`, and an index stored with the
+    upload of an SSE archive is encrypted (CVE-2026-55816, CVE-2026-55817, #107,
+    PR #121). Plaintext indexes stored by earlier releases are not rewritten.
+  - Site replication devnull and netperf require authentication
+    (CVE-2026-55815, #106, PR #113).
+- Replication and Object Lock:
+  - Replica status, source flag, modification time, ETag and version ID are
+    accepted only from authorized replication (CVE-2026-55800, #104, PR #115;
+    #84, PR #137; #138, PR #152; #129, PR #145; #139, PR #174; #160, PR #171).
+  - Replicated writes can't replace the content of protected versions, and
+    metadata updates keep their lock (#178, #194, PR #186). Replicated deletes
+    are not covered; see #195 below.
+  - Replication headers don't bypass the filter for reserved metadata
+    (#85, PR #140).
+- Uploads and data:
+  - Ambiguous or invalid storage classes are rejected (#147, PR #157).
+  - Entries of an extracted archive don't share request state (#95, PR #192),
+    and their modification time is capped at the server's time (#151, PR #156).
+  - Remote tier data is kept until the version is removed (#203, PR #218).
+- Credentials in admin responses are redacted for tiers (#221, PR #233), and for
+  batch jobs, bucket metadata exports and remote targets (#212, PR #224).
+- S3 Select: CSV delimiters are converted only in the bytes read, and a panic
+  in the query workers ends the query instead of the server (#162, PR #188).
+- FTP and SFTP directory removal stays inside the directory. For SFTP, staging
+  of out-of-order upload data is bounded and source addresses in certificates
+  are enforced (#207, #211, PR #225).
+- Go 1.27.5 and updated dependencies and base image (#158, PR #159; #110,
+  PR #112).
+- Documentation: record of `v2026.11.22` (PR #101).
+
+Known problems that can lose data or protection. They exist in earlier releases
+too:
+
+- Decommissioning a pool can lose object versions
+  ([#204](https://github.com/relvo-labs/granary/issues/204)). Don't start one.
+- Batch expiration deletes versions protected by Object Lock
+  ([#206](https://github.com/relvo-labs/granary/issues/206)).
+- Lifecycle rules for noncurrent versions can delete a version that was
+  protected after the scan, and a restore from a tier can undo a legal hold set
+  while it runs ([#210](https://github.com/relvo-labs/granary/issues/210)).
+- After a drive missed an update, Object Lock checks can use its old lock state
+  ([#246](https://github.com/relvo-labs/granary/issues/246)).
+- Replicated deletes can remove protected versions on the destination
+  ([#195](https://github.com/relvo-labs/granary/issues/195)). Give
+  `s3:ReplicateDelete` only to the replication identity.
+- In buckets without Object Lock, lifecycle rules that delete all versions can
+  also delete a new upload
+  ([#261](https://github.com/relvo-labs/granary/issues/261)).
+- These rules, batch expiration, decommissioning and rebalancing can also delete
+  objects nested below the name of the deleted object
+  ([#209](https://github.com/relvo-labs/granary/issues/209)).
+- Background cleanup can delete an object `a/<uuid>` next to an object `a`
+  ([#251](https://github.com/relvo-labs/granary/issues/251)).
+- Creating a bucket again with `x-minio-force-create` resets its settings,
+  including Object Lock
+  ([#205](https://github.com/relvo-labs/granary/issues/205)).
+
+Qualification: the 14 canonical local gates (including full tagged tests, lint
+and vulncheck) passed on the source commit, and both platform binaries were run
+with `--version` and no network. On linux/amd64, one server with one drive and
+one with four drives were upgraded from `v2026.11.22`, restarted and taken back
+to `v2026.11.22`. Every step checked object content, versions, tags, the
+retention mode, that deletes of versions under retention or legal hold are
+denied, anonymous access by bucket policy, presigned URLs, and one `AssumeRole`
+session created before the upgrade. The published linux/amd64 binary is
+identical to the tested one. Not tested: retention dates, OpenID and LDAP
+logins, several servers, rolling upgrades, replication between sites, and a
+running server on linux/arm64.
+
 ### v2026.11.22
 
 Anonymous read-back on **2026-11-22** (empty Docker config) confirmed:
@@ -21,8 +157,8 @@ Anonymous read-back on **2026-11-22** (empty Docker config) confirmed:
 | Field | Value |
 | --- | --- |
 | Version image | `docker.io/neil0628/granary:v2026.11.22` |
-| Alias | `docker.io/neil0628/granary:latest` (same index at read-back) |
-| OCI index digest (both tags) | `sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9` |
+| Alias | `latest` pointed here until `v2026.12.31` |
+| OCI index digest | `sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9` |
 | linux/amd64 manifest digest | `sha256:b3cbd66caf6c42978b42ab77a74f44693c4d31b032126c4fef9d6db5a8e85965` |
 | linux/arm64 manifest digest | `sha256:0d4b91c8769db0e759d59144e4fb0babc814b38892c1c41fc7d6983dbf2f8785` |
 | Source commit | `ca652414fa81d26bea7bb116a3681c5f00cf78b2` (master) |
@@ -148,9 +284,9 @@ On the selected clean master commit, with a date within today UTC plus or
 minus one day:
 
 ```sh
-make release-image VERSION=v2026.11.15
+make release-image VERSION=vYYYY.MM.DD
 # Equivalent, with an optional exact source check:
-bash buildscripts/release-image.sh --dry-run --commit "$(git rev-parse HEAD)" v2026.11.15
+bash buildscripts/release-image.sh --dry-run --commit "$(git rev-parse HEAD)" vYYYY.MM.DD
 ```
 
 The default is dry run. It creates a task-scoped docker-container buildx
@@ -195,11 +331,11 @@ tracing or record credentials in evidence. After owner go-ahead, use the same
 qualified clean source and date:
 
 ```sh
-bash buildscripts/release-image.sh --push --commit "$(git rev-parse HEAD)" v2026.11.15
+bash buildscripts/release-image.sh --push --commit "$(git rev-parse HEAD)" vYYYY.MM.DD
 ```
 
 After both local architecture checks pass, the script builds the multi-arch
-index from the same source and cached layers and pushes `:v2026.11.15` and
+index from the same source and cached layers and pushes `:vYYYY.MM.DD` and
 `:latest`. `--metadata-file` captures `containerimage.digest` from the push.
 The version tag must then be readable through both the anonymous Hub API
 and a buildx manifest inspect with a fresh empty Docker config. A failed
@@ -210,7 +346,7 @@ index digests and the anonymous digest with the captured pushed digest.
 Missing metadata or any mismatch fails. Independent read-back commands are:
 
 ```sh
-docker buildx imagetools inspect docker.io/neil0628/granary:v2026.11.15
+docker buildx imagetools inspect docker.io/neil0628/granary:v2026.12.31
 docker buildx imagetools inspect docker.io/neil0628/granary:latest
 ```
 

@@ -45,7 +45,7 @@ granary server /data{1...12}
 ```
 
 Example: Start Granary server in an 8 drives setup, using the published
-`v2026.11.22` image pinned by index digest. Granary is an unofficial fork
+`v2026.12.31` image pinned by index digest. Granary is an unofficial fork
 derived from MinIO, without MinIO endorsement. See the
 [release record](../maintenance/release.md#published-releases).
 
@@ -62,7 +62,7 @@ podman run \
   -v /mnt/data6:/data6 \
   -v /mnt/data7:/data7 \
   -v /mnt/data8:/data8 \
-  docker.io/neil0628/granary:v2026.11.22@sha256:93c512d694a2e3ce18cf271bbe17ba4b7c76e5f63e170bc71b6d3587c02caff9 server /data{1...8} --console-address ":9001"
+  docker.io/neil0628/granary:v2026.12.31@sha256:7b1eb05ce3b02fe027291e2831a4b9619f8483be92f355a36fe3958bddc3f508 server /data{1...8} --console-address ":9001"
 ```
 
 ### 3. Test your setup
