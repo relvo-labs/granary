@@ -522,9 +522,13 @@ func (f *healFreeVersionFixture) putPurgePending(t *testing.T, rule string, kind
 				opts.MTime = UTCNow().Add(-time.Hour)
 			}
 			if strings.Contains(kind, "marker") {
+				opts.VersionSuspended = !opts.Versioned // otherwise there is no marker
 				oi, err := f.z.DeleteObject(t.Context(), bucket, object, opts)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if oi.VersionID == "" {
+					oi.VersionID = nullVersionID
 				}
 				versions = append(versions, movedVersion{id: oi.VersionID})
 				continue

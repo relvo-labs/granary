@@ -159,10 +159,11 @@ func TestAddDeleteMarkerLikeDelete(t *testing.T) {
 	}
 }
 
-// putMarkerState stores a version and a delete marker with a replication state.
-func (f *healFreeVersionFixture) putMarkerState(t *testing.T, state ReplicationState) (bucket, object string, versions []movedVersion) {
+// putMarkerState stores a version and a delete marker with a replication state. The kind
+// of the marker is "marker" or "null marker".
+func (f *healFreeVersionFixture) putMarkerState(t *testing.T, kind string, state ReplicationState) (bucket, object string, versions []movedVersion) {
 	t.Helper()
-	bucket, object, versions = f.putPurgePending(t, purgeRuleMarker, "local", "marker")
+	bucket, object, versions = f.putPurgePending(t, purgeRuleMarker, "local", kind)
 	marker, err := f.drives[0].ReadVersion(t.Context(), "", bucket, object, versions[1].id, ReadOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +187,7 @@ func TestHealDeleteMarkerState(t *testing.T) {
 		for _, way := range healWays {
 			for name, state := range deleteMarkerStates {
 				t.Run(way.name+"/"+name, func(t *testing.T) {
-					bucket, object, versions := f.putMarkerState(t, state)
+					bucket, object, versions := f.putMarkerState(t, "marker", state)
 					want := f.headers(t, f.drives[0], bucket, object)
 					f.assertDrives(t, bucket, object, want)
 					listed := f.listed(t, bucket, object)
@@ -263,9 +264,19 @@ func TestHealDrivesPurgePending(t *testing.T) {
 func TestHealDeleteMarkerMixedReleases(t *testing.T) {
 	forEachHealFreeVersionFixture(t, func(t *testing.T, f *healFreeVersionFixture) {
 		for name, state := range deleteMarkerStates {
-			for _, old := range []int{0, len(f.drives) - 1} {
-				t.Run(fmt.Sprintf("%s/old %d", name, old), func(t *testing.T) {
-					bucket, object, versions := f.putMarkerState(t, state)
+			for _, test := range []struct {
+				kind string
+				old  int
+			}{
+				{"marker", 0}, {"marker", len(f.drives) - 1},
+				{"null marker", 0}, {"null marker", len(f.drives) - 1},
+			} {
+				old := test.old
+				t.Run(fmt.Sprintf("%s/%s/old %d", name, test.kind, old), func(t *testing.T) {
+					bucket, object, versions := f.putMarkerState(t, test.kind, state)
+					if (versions[1].id == nullVersionID) != (test.kind == "null marker") {
+						t.Fatalf("setup: marker with ID %s", versions[1].id)
+					}
 					want := f.headers(t, f.drives[0], bucket, object)
 					marker, err := f.drives[old].ReadVersion(t.Context(), "", bucket, object, versions[1].id, ReadOptions{})
 					if err != nil {

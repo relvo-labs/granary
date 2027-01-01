@@ -781,7 +781,10 @@ expired, so it could be lost together with the source. Further changes:
   listed the object, the versions below are kept and the job reports them as failed.
   Start it again after the deletion is replicated.
 - Batch replication to a server that isn't MinIO copies the version below such
-  a version, as it is the current one. Before, it skipped the object.
+  a version, as it is the current one. Before, it skipped the object. Jobs with a filter
+  for tags or metadata are an exception. As before, they send every version that
+  matches, and delete the object at the target for a version in this state, in any
+  order. See [issue #208](https://github.com/relvo-labs/granary/issues/208).
 
 Deletions by users and by replication work as before. Some things are not covered:
 
