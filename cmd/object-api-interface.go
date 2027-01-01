@@ -174,6 +174,10 @@ type WalkOptions struct {
 	AskDisks     string                   // dictates how many disks are being listed
 	VersionsSort WalkVersionsSortOrder    // sort order for versions of the same object; default: Ascending order in ModTime
 	Limit        int                      // maximum number of items, 0 means no limit
+
+	// InclFreeVersions also returns the free versions of an object, after its
+	// other versions.
+	InclFreeVersions bool
 }
 
 // ExpirationOptions represents object options for object expiration at objectLayer.

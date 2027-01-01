@@ -712,6 +712,7 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 // pool, and its free versions apart from them. These are only records of content to
 // be removed from a tier, and not delete markers. The version after them may be the
 // latest one.
+// Others that act on the versions of an object, such as lifecycle rules, use it too.
 func versionsToMove(entry metaCacheEntry, bucket string) (FileInfoVersions, error) {
 	fivs, err := getFileInfoVersions(entry.metadata, bucket, entry.name, false)
 	if err != nil || len(fivs.FreeVersions) == 0 {

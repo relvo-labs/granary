@@ -348,7 +348,8 @@ func triggerExpiryAndRepl(ctx context.Context, o listPathOptions, obj metaCacheE
 		}
 	}
 
-	fiv, err := obj.fileInfoVersions(o.Bucket)
+	// Free versions are no delete markers, and don't make other versions noncurrent.
+	fiv, err := versionsToMove(obj, o.Bucket)
 	if err != nil {
 		return skip
 	}

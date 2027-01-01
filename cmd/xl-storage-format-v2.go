@@ -1633,6 +1633,9 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 			ModTime:   fi.ModTime.UnixNano(),
 			MetaSys:   make(map[string][]byte),
 		}
+		if fi.TierFreeVersion() {
+			ventry.DeleteMarker.setFreeVersion(fi)
+		}
 	} else {
 		ventry.Type = ObjectType
 		ventry.ObjectV2 = &xlMetaV2Object{
@@ -1742,6 +1745,11 @@ func (x *xlMetaV2) AddVersion(fi FileInfo) error {
 		case ObjectType:
 			return x.setIdx(i, ventry)
 		case DeleteType:
+			if fi.Deleted && x.versions[i].header.FreeVersion() && !fi.TierFreeVersion() {
+				// Only releases that heal free versions as delete markers
+				// send one with this ID. Keep the record of the tiered content.
+				return nil
+			}
 			// Allowing delete marker to replaced with proper
 			// object data type as well, this is not S3 complaint
 			// behavior but kept here for future flexibility.

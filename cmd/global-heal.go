@@ -417,7 +417,7 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []string, 
 			encodedEntryName := encodeDirObject(entry.name)
 
 			var result healEntryResult
-			fivs, err := entry.fileInfoVersions(bucket)
+			fivs, err := versionsToMove(entry, bucket)
 			if err != nil {
 				res, err := er.HealObject(ctx, bucket, encodedEntryName, "",
 					madmin.HealOpts{
@@ -442,12 +442,15 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []string, 
 				return
 			}
 
+			// Free versions are healed too, but lifecycle rules don't apply to them.
+			fivs.Versions = append(fivs.Versions, fivs.FreeVersions...)
+
 			var versionNotFound int
 			for _, version := range fivs.Versions {
 				// Ignore healing a version if:
 				// - It is uploaded after the drive healing is started
 				// - An object that is already expired by ILM rule.
-				if !started.IsZero() && version.ModTime.After(started) || filterLifecycle(bucket, version.Name, version) {
+				if !started.IsZero() && version.ModTime.After(started) || !version.TierFreeVersion() && filterLifecycle(bucket, version.Name, version) {
 					versionNotFound++
 					if !send(healEntrySkipped(uint64(version.Size))) {
 						return

@@ -388,6 +388,18 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		return result, err
 	}
 
+	if latestMeta.Deleted && !latestMeta.TierFreeVersion() {
+		// The quorum doesn't tell a free version from a delete marker. Earlier
+		// releases stored it as one when healing, with the same version ID. Real
+		// delete markers never have the ID of a free version.
+		for i := range partsMetadata {
+			if errs[i] == nil && partsMetadata[i].TierFreeVersion() && partsMetadata[i].ModTime.Equal(latestMeta.ModTime) {
+				latestMeta = partsMetadata[i]
+				break
+			}
+		}
+	}
+
 	// No modtime quorum
 	filterDisksByETag := quorumETag != ""
 
