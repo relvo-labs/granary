@@ -51,34 +51,39 @@ func (d fullDisk) DiskInfo(ctx context.Context, opts DiskInfoOptions) (DiskInfo,
 func forEachPartialUploadFixture(t *testing.T, fn func(t *testing.T, f *partialUploadFixture)) {
 	resetTestGlobals()
 	forEachObjectLockDeployment(t, func(t *testing.T, lf *objectLockFixture) {
-		f := &partialUploadFixture{objectLockFixture: lf, versions: make(map[bool]string)}
-		var err error
-		f.versions[true], f.router, err = initAPIHandlerTest(t.Context(), f.z, nil, MakeBucketOptions{LockEnabled: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = newTestConfig(globalMinioDefaultRegion, f.z); err != nil {
-			t.Fatal(err)
-		}
-		f.cred = globalActiveCred
-		f.versions[false] = getRandomBucketName()
-		if err = f.z.MakeBucket(t.Context(), f.versions[false], MakeBucketOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		setBatchExpireStorageClass(t, 4, "EC:1")
-		for _, pool := range f.z.serverPools {
-			for _, set := range pool.sets {
-				set.defaultParityCount = 1
-			}
-		}
-		f.pool = f.z.serverPools[len(f.z.serverPools)-1]
-		f.set = f.pool.sets[len(f.pool.sets)-1]
-		f.drives = f.set.getDisks()
-		if len(f.z.serverPools) > 1 {
-			f.setDrives(f.z.serverPools[0], 0, func(_ int, drive StorageAPI) StorageAPI { return fullDisk{drive} })
-		}
-		fn(t, f)
+		fn(t, newPartialUploadFixture(t, lf, 1))
 	})
+}
+
+func newPartialUploadFixture(t *testing.T, lf *objectLockFixture, parity int) *partialUploadFixture {
+	t.Helper()
+	f := &partialUploadFixture{objectLockFixture: lf, versions: make(map[bool]string)}
+	var err error
+	f.versions[true], f.router, err = initAPIHandlerTest(t.Context(), f.z, nil, MakeBucketOptions{LockEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = newTestConfig(globalMinioDefaultRegion, f.z); err != nil {
+		t.Fatal(err)
+	}
+	f.cred = globalActiveCred
+	f.versions[false] = getRandomBucketName()
+	if err = f.z.MakeBucket(t.Context(), f.versions[false], MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	f.pool = f.z.serverPools[len(f.z.serverPools)-1]
+	f.set = f.pool.sets[len(f.pool.sets)-1]
+	f.drives = f.set.getDisks()
+	setBatchExpireStorageClass(t, len(f.drives), fmt.Sprintf("EC:%d", parity))
+	for _, pool := range f.z.serverPools {
+		for _, set := range pool.sets {
+			set.defaultParityCount = parity
+		}
+	}
+	if len(f.z.serverPools) > 1 {
+		f.setDrives(f.z.serverPools[0], 0, func(_ int, drive StorageAPI) StorageAPI { return fullDisk{drive} })
+	}
+	return f
 }
 
 func (f *partialUploadFixture) setDrives(pool *erasureSets, setIdx int, fn func(i int, drive StorageAPI) StorageAPI) {
@@ -438,6 +443,13 @@ func (f *partialUploadFixture) putDangling(t *testing.T, bucket, object string, 
 		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
 	}
 	versionID = responseVersion(rec)
+	f.makeDangling(t, bucket, object, versionID, left...)
+	return versionID
+}
+
+// makeDangling removes a version from all but the given drives.
+func (f *partialUploadFixture) makeDangling(t *testing.T, bucket, object, versionID string, left ...int) {
+	t.Helper()
 	f.assertStored(t, bucket, object, versionID)
 	for i, drive := range f.drives {
 		if slices.Contains(left, i) {
@@ -450,7 +462,6 @@ func (f *partialUploadFixture) putDangling(t *testing.T, bucket, object string, 
 	if got := f.drivesWith(t, bucket, object, versionID); !slices.Equal(got, left) {
 		t.Fatalf("the version is on drives %v, want %v", got, left)
 	}
-	return versionID
 }
 
 // healCandidates heals the versions that a read without the lock queues.
