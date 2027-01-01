@@ -268,8 +268,10 @@ func TestHealDeleteMarkerMixedReleases(t *testing.T) {
 				kind string
 				old  int
 			}{
-				{"marker", 0}, {"marker", len(f.drives) - 1},
-				{"null marker", 0}, {"null marker", len(f.drives) - 1},
+				{"marker", 0},
+				{"marker", len(f.drives) - 1},
+				{"null marker", 0},
+				{"null marker", len(f.drives) - 1},
 			} {
 				old := test.old
 				t.Run(fmt.Sprintf("%s/%s/old %d", name, test.kind, old), func(t *testing.T) {
