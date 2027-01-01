@@ -1575,18 +1575,31 @@ func (c *SiteReplicationSys) BucketMetaHook(ctx context.Context, item madmin.SRB
 // PeerBucketVersioningHandler - updates versioning config to local cluster.
 func (c *SiteReplicationSys) PeerBucketVersioningHandler(ctx context.Context, bucket string, versioning *string, updatedAt time.Time) error {
 	if versioning != nil {
-		// skip overwrite if local update is newer than peer update.
-		if !updatedAt.IsZero() {
-			if _, updateTm, err := globalBucketMetadataSys.GetVersioningConfig(bucket); err == nil && updateTm.After(updatedAt) {
-				return nil
-			}
-		}
 		configData, err := base64.StdEncoding.DecodeString(*versioning)
 		if err != nil {
 			return wrapSRErr(err)
 		}
-		_, err = globalBucketMetadataSys.Update(ctx, bucket, bucketVersioningConfig, configData)
+		meta, err := globalBucketMetadataSys.GetConfigFromDisk(ctx, bucket)
 		if err != nil {
+			return wrapSRErr(err)
+		}
+		// Skip overwrite if local update is newer than peer update. A setting
+		// with the creation time was made with the bucket and is not an update,
+		// it is only used if there is none.
+		if len(meta.VersioningConfigXML) > 0 && !updatedAt.IsZero() {
+			changed := !meta.VersioningConfigUpdatedAt.Equal(meta.Created)
+			if updatedAt.Equal(meta.Created) || changed && meta.VersioningConfigUpdatedAt.After(updatedAt) {
+				return nil
+			}
+		}
+		// Keep the time of the change, as for Object Lock. Otherwise, versioning
+		// that was missing here could replace a later change on a third site.
+		if updatedAt.IsZero() {
+			updatedAt = UTCNow()
+		}
+		meta.VersioningConfigXML = configData
+		meta.VersioningConfigUpdatedAt = updatedAt
+		if err = globalBucketMetadataSys.save(ctx, meta); err != nil {
 			return wrapSRErr(err)
 		}
 		return nil

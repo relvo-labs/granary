@@ -1050,6 +1050,24 @@ func (a adminAPIHandlers) ImportBucketMetadataHandler(w http.ResponseWriter, r *
 			rpt.SetStatus(bucket, "", err)
 			continue
 		}
+		// Object Lock needs versioning, which other sites may not have. Unless it
+		// was imported too, send it first and with its own time, so that it
+		// doesn't replace a later change there.
+		versioningAt := meta.VersioningConfigUpdatedAt
+		if versioningAt.IsZero() {
+			versioningAt = meta.Created
+		}
+		if meta.ObjectLockConfigUpdatedAt.Equal(updatedAt) && !versioningAt.Equal(updatedAt) && !versioningAt.IsZero() {
+			versioningConfig := base64.StdEncoding.EncodeToString(meta.VersioningConfigXML)
+			if err = globalSiteReplicationSys.BucketMetaHook(ctx, madmin.SRBucketMeta{
+				Type:       madmin.SRBucketMetaTypeVersionConfig,
+				Bucket:     bucket,
+				Versioning: &versioningConfig,
+				UpdatedAt:  versioningAt,
+			}); err != nil {
+				rpt.SetStatus(bucket, "", err)
+			}
+		}
 		// Call site replication hook.
 		if err = globalSiteReplicationSys.BucketMetaHook(ctx, madmin.SRBucketMeta{
 			Bucket:           bucket,
