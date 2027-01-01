@@ -808,7 +808,7 @@ func TestReadObjectVersionsUnusable(t *testing.T) {
 		[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
 	f.assertVersionsOn(t, 2, latest, version)
 
-	// The name of the data directory comes from the metadata, and is checked as in ReadVersion.
+	// The name of the data directory comes from the metadata, and is rejected as in ReadVersion.
 	for _, buf := range [][]byte{poisonedLegacyJSON(t, "../../../victim"), poisonedLegacyXL2(t, "../../../victim")} {
 		write(0, buf)
 		_, got := readObjectVersions(t.Context(), disks[:1], f.bucket, noncurrentLockObject).fileInfos(nullVersionID)

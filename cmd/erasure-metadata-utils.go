@@ -300,9 +300,6 @@ func (d *driveVersions) fileInfo(bucket, object, versionID string) (fi FileInfo,
 	if err != nil {
 		return FileInfo{}, err
 	}
-	if fi.DataDir != "" && !isValidMetaDataDir(fi.DataDir) {
-		return FileInfo{}, errFileCorrupt
-	}
 	fi.IsLatest = fi.IsLatest || slices.Contains(d.latest, fi.VersionID)
 	return fi, nil
 }
