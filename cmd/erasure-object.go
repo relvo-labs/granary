@@ -1898,8 +1898,9 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 
 // evalRetentionForDelete reads the version that deleting object would remove and
 // calls opts.EvalRetentionBypassFn for it, if set. The object must be locked by
-// the caller. It returns whether there is anything to delete, and whether that
-// version is known to be noncurrent because there is a newer one.
+// the caller, who can use the same read function for other versions of it. It
+// returns whether there is anything to delete, and whether that version is known
+// to be noncurrent because there is a newer one.
 //
 // It is called for the copy of every drive, because reading the version picks
 // one of them and that drive may have missed an update of the retention or
@@ -1913,7 +1914,7 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 //
 // Unlike getObjectInfo this never removes or heals dangling versions, and tells
 // them apart from missing ones.
-func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (found, noncurrent bool, err error) {
+func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions, read func() *objectVersions) (found, noncurrent bool, err error) {
 	versioned := opts.Versioned
 	if opts.PrefixEnabledFn != nil {
 		versioned = opts.PrefixEnabledFn(object.ObjectName)
@@ -1926,8 +1927,9 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 		versionID = nullVersionID
 	}
 
-	disks := er.getDisks()
-	metaArr, errs := readObjectVersions(ctx, disks, bucket, object.ObjectName).fileInfos(versionID)
+	versions := read()
+	disks := versions.disks
+	metaArr, errs := versions.fileInfos(versionID)
 	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
 	copies := countErrs(errs, nil)
 	if missing > len(disks)/2 && copies == 0 {

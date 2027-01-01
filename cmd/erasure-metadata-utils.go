@@ -220,6 +220,7 @@ func readAllFileInfo(ctx context.Context, disks []StorageAPI, origbucket string,
 // objectVersions is the metadata of all versions of an object, as read from each drive.
 type objectVersions struct {
 	bucket, object string
+	disks          []StorageAPI
 	drives         []driveVersions
 }
 
@@ -235,7 +236,7 @@ type driveVersions struct {
 // of readAllFileInfo to look at several versions, or at how they relate to each other.
 func readObjectVersions(ctx context.Context, disks []StorageAPI, bucket, object string) *objectVersions {
 	raw, errs := readAllRawFileInfo(ctx, disks, bucket, object, false)
-	v := &objectVersions{bucket: bucket, object: object, drives: make([]driveVersions, len(disks))}
+	v := &objectVersions{bucket: bucket, object: object, disks: disks, drives: make([]driveVersions, len(disks))}
 	for i := range v.drives {
 		if errs[i] != nil {
 			v.drives[i].err = errs[i]

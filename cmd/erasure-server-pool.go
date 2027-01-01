@@ -1232,7 +1232,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	if opts.EvalRetentionAllPools {
 		// This must come first: reading the object below can remove dangling versions.
 		if rcfg, err := globalBucketObjectLockSys.Get(bucket); err != nil || rcfg.LockEnabled {
-			foundIn, err := z.evalRetentionForDelete(ctx, bucket, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: opts.VersionID}}, opts)
+			foundIn, err := z.evalRetentionForDelete(ctx, bucket, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: opts.VersionID}}, opts, z.readVersionsOnce(ctx, bucket, object))
 			if err != nil {
 				return ObjectInfo{}, err
 			}
@@ -1424,19 +1424,33 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	return dobjects, derrs
 }
 
+// readVersionsOnce returns a function for each pool that reads the versions of an
+// object, and returns the same result if it is called again. The object must be
+// locked by the caller as long as they are used, and its name be encoded.
+func (z *erasureServerPools) readVersionsOnce(ctx context.Context, bucket, object string) []func() *objectVersions {
+	read := make([]func() *objectVersions, len(z.serverPools))
+	for poolIdx, pool := range z.serverPools {
+		read[poolIdx] = sync.OnceValue(func() *objectVersions {
+			return readObjectVersions(ctx, pool.getHashedSet(object).getDisks(), bucket, object)
+		})
+	}
+	return read
+}
+
 // evalRetentionForDelete calls opts.EvalRetentionBypassFn for the version that
 // deleting object would remove, in all pools, and returns the pools that have
 // something to delete. The version must not be deleted in any pool if there is an
-// error. The object must be locked by the caller, and its name be encoded.
+// error. The object must be locked by the caller, and its name be encoded. The
+// versions are read with the functions from readVersionsOnce.
 //
 // With opts.NoncurrentOnly it returns errVersionNotNoncurrent if no pool has a
 // newer version. One is enough: while data is moved, another pool can have only the
 // older versions. Without opts.EvalRetentionBypassFn it also doesn't matter then if
 // another pool can't be read, and that pool is returned, too.
-func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (foundIn []int, err error) {
+func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions, read []func() *objectVersions) (foundIn []int, err error) {
 	var noncurrent bool
 	for poolIdx, pool := range z.serverPools {
-		found, hasNewer, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+		found, hasNewer, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts, read[poolIdx])
 		noncurrent = noncurrent || hasNewer
 		// A protected version stays that way, whatever other pools have.
 		if perr != nil && (err == nil || errors.As(perr, &ObjectLocked{})) {
@@ -1462,19 +1476,30 @@ func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket 
 // derrs. The objects must be locked by the caller. Object names are expected to
 // be encoded.
 func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error) {
+	// All versions of an object are checked together, to read them only once.
+	idxByName := make(map[string][]int)
+	for i, object := range objects {
+		dobjects[i] = DeletedObject{ObjectName: decodeDirObject(object.ObjectName), VersionID: object.VersionID}
+		if derrs[i] == nil {
+			idxByName[object.ObjectName] = append(idxByName[object.ObjectName], i)
+		}
+	}
+	foundIn := make([][]int, len(objects))
+	for name, indices := range idxByName {
+		read := z.readVersionsOnce(ctx, bucket, name)
+		for _, i := range indices {
+			foundIn[i], derrs[i] = z.evalRetentionForDelete(ctx, bucket, objects[i], opts, read)
+		}
+	}
+
 	// Objects to delete by pool, and their indices.
 	objsByPool := make([][]ObjectToDelete, len(z.serverPools))
 	idxByPool := make([][]int, len(z.serverPools))
 	for i, object := range objects {
-		dobjects[i] = DeletedObject{ObjectName: decodeDirObject(object.ObjectName), VersionID: object.VersionID}
 		if derrs[i] != nil {
 			continue
 		}
-		var foundIn []int
-		if foundIn, derrs[i] = z.evalRetentionForDelete(ctx, bucket, object, opts); derrs[i] != nil {
-			continue
-		}
-		for _, poolIdx := range foundIn {
+		for _, poolIdx := range foundIn[i] {
 			objsByPool[poolIdx] = append(objsByPool[poolIdx], object)
 			idxByPool[poolIdx] = append(idxByPool[poolIdx], i)
 		}

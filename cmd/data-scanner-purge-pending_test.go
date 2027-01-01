@@ -6,13 +6,22 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/relvo-labs/granary/internal/bucket/lifecycle"
@@ -464,5 +473,255 @@ func TestScannerPurgePendingInPools(t *testing.T) {
 				got.assertKept(t, version, noncurrentCurrentError)
 			})
 		}
+	}
+}
+
+// versionReadsDisk counts how often metadata of an object is read.
+type versionReadsDisk struct {
+	StorageAPI
+	object string
+	reads  *atomic.Int64
+}
+
+func (d versionReadsDisk) ReadVersion(ctx context.Context, origvolume, volume, path, versionID string, opts ReadOptions) (FileInfo, error) {
+	if path == d.object {
+		d.reads.Add(1)
+	}
+	return d.StorageAPI.ReadVersion(ctx, origvolume, volume, path, versionID, opts)
+}
+
+func (d versionReadsDisk) ReadXL(ctx context.Context, volume, path string, readData bool) (RawFileInfo, error) {
+	if path == d.object {
+		d.reads.Add(1)
+	}
+	return d.StorageAPI.ReadXL(ctx, volume, path, readData)
+}
+
+// countReads returns how often each disk reads the metadata of an object during fn.
+func (f *noncurrentLockFixture) countReads(object string, fn func()) []int64 {
+	restore := f.offline(0)
+	defer restore()
+	counts := make([]atomic.Int64, 4)
+	f.sets.erasureDisksMu.Lock()
+	disks := f.sets.erasureDisks[0]
+	for i := range disks {
+		disks[i] = versionReadsDisk{disks[i], object, &counts[i]}
+	}
+	f.sets.erasureDisksMu.Unlock()
+	fn()
+	reads := make([]int64, len(counts))
+	for i := range counts {
+		reads[i] = counts[i].Load()
+	}
+	return reads
+}
+
+// The object is locked while its versions are checked. However many there are in a
+// batch, each drive must only read the metadata of the object once for that.
+func TestDeleteObjectVersionsReads(t *testing.T) {
+	b := newNoncurrentLockBackend(t)
+	for _, lockEnabled := range []bool{true, false} {
+		for _, n := range []int{1, 20} {
+			t.Run(fmt.Sprintf("lock=%v/%d versions", lockEnabled, n), func(t *testing.T) {
+				f := b.newFixture(t, lockEnabled)
+				var ids []string
+				var toDel []ObjectToDelete
+				for range n {
+					id, _ := f.put(t, f.nextOpts())
+					ids = append(ids, id)
+					// Another object in between must not matter.
+					for _, object := range []string{noncurrentLockObject, "other"} {
+						toDel = append(toDel, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: id}})
+					}
+				}
+				current, _ := f.put(t, f.nextOpts())
+				toDel = append(toDel, ObjectToDelete{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: current}})
+				want := []string{current}
+				if lockEnabled {
+					f.protect(t, ids[0], "COMPLIANCE")
+					want = append(want, ids[0])
+				}
+				reads := f.countReads(noncurrentLockObject, func() {
+					deleteObjectVersions(t.Context(), f.obj, f.bucket, toDel, make([]lifecycle.Event, len(toDel)), true)
+				})
+				f.assertVersions(t, want...)
+				if !slices.Equal(reads, []int64{1, 1, 1, 1}) {
+					t.Errorf("the disks read the metadata %v times, want once each", reads)
+				}
+			})
+		}
+	}
+}
+
+// Reading all versions of an object once must give the same for each version as reading
+// it from the drives on its own, whatever state the drives are in. Only IsLatest differs,
+// if all newer versions are free versions, or have a pending deletion.
+func TestReadObjectVersionsRandom(t *testing.T) {
+	f := newPurgeFixture(t, newNoncurrentLockBackend(t), false, false, freeVersionRuleExpire)
+	seed := time.Now().UnixNano()
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewSource(seed))
+	old, err := os.ReadFile("testdata/xl.meta-v1.2.zst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	if old, err = dec.DecodeAll(old, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	set := f.sets.sets[0]
+	// The states are compared in a copy of the object, where no heal can change them.
+	const object = "copy"
+	xlPath := pathJoin(object, xlStorageFormatFile)
+	var compared, latest, pendingAbove, unreadable int
+	for range 60 {
+		f.age = 60
+		ids := []string{nullVersionID, mustGetUUID(), "invalid"}
+		live := map[string]bool{}
+		for range 1 + rng.Intn(12) {
+			// Any single drive can miss a change.
+			restore := f.offline(0)
+			if missing := rng.Intn(8); missing < 4 {
+				f.sets.erasureDisksMu.Lock()
+				f.sets.erasureDisks[0][missing] = nil
+				f.sets.erasureDisksMu.Unlock()
+			}
+			var id string
+			if rng.Intn(5) == 0 {
+				// Nothing is added if there are no versions.
+				oi, _ := f.obj.DeleteObject(ctx, f.bucket, noncurrentLockObject, f.nextOpts())
+				id = oi.VersionID
+			} else {
+				id = f.add(t, []string{"local", "local", "tiered", "null"}[rng.Intn(4)]).id
+			}
+			if id != "" {
+				ids = append(ids, id)
+				live[id] = true
+			}
+			if old := ids[rng.Intn(len(ids))]; live[old] {
+				switch rng.Intn(6) {
+				case 0:
+					f.obj.DeleteObject(ctx, f.bucket, noncurrentLockObject, ObjectOptions{VersionID: old, Versioned: true})
+					delete(live, old)
+				case 1, 2, 3:
+					internal := purgeTestARN + "=" + string([]replication.VersionPurgeStatusType{replication.VersionPurgePending, replication.VersionPurgeFailed}[rng.Intn(2)]) + ";"
+					// It can fail, and reach only some drives.
+					f.obj.DeleteObject(ctx, f.bucket, noncurrentLockObject, ObjectOptions{
+						VersionID: old, Versioned: true,
+						DeleteReplication: ReplicationState{VersionPurgeStatusInternal: internal, PurgeTargets: versionPurgeStatusesMap(internal)},
+					})
+				}
+			}
+			restore()
+		}
+
+		restore := f.offline(0)
+		for i, disk := range set.getDisks() {
+			raw, err := disk.ReadXL(ctx, f.bucket, noncurrentLockObject, false)
+			if err != nil {
+				continue
+			}
+			var meta xlMetaV2
+			if err := meta.LoadOrConvert(raw.Buf); err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range meta.versions { // also free versions
+				ids = append(ids, uuid.UUID(v.header.VersionID).String())
+			}
+			buf := raw.Buf
+			switch rng.Intn(16) {
+			case 0:
+				buf = []byte("garbage")
+			case 1:
+				buf = old
+				var oldMeta xlMetaV2
+				if err := oldMeta.LoadOrConvert(old); err != nil {
+					t.Fatal(err)
+				}
+				for _, v := range oldMeta.versions[:5] {
+					ids = append(ids, uuid.UUID(v.header.VersionID).String())
+				}
+			case 2, 3: // one version can't be decoded
+				meta.versions[rng.Intn(len(meta.versions))].meta = []byte{0xc1}
+				if buf, err = meta.AppendTo(nil); err != nil {
+					t.Fatal(err)
+				}
+			case 4: // a header can't be decoded
+				buf = slices.Clone(buf)
+				buf[len(buf)/2] ^= 0xff
+			case 5:
+				continue // the drive doesn't have the object
+			case 6:
+				f.sets.erasureDisksMu.Lock()
+				f.sets.erasureDisks[0][i] = nil
+				f.sets.erasureDisksMu.Unlock()
+				continue
+			}
+			if err := disk.WriteAll(ctx, f.bucket, xlPath, buf); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		disks := set.getDisks()
+		versions := readObjectVersions(ctx, disks, f.bucket, object)
+		for _, id := range ids {
+			want, wantErrs := readAllFileInfo(ctx, disks, "", f.bucket, object, id, false, false)
+			got, gotErrs := versions.fileInfos(id)
+			for i := range disks {
+				if fmt.Sprint(gotErrs[i]) != fmt.Sprint(wantErrs[i]) {
+					t.Fatalf("disk %d: version %s: error %v, want %v", i, id, gotErrs[i], wantErrs[i])
+				}
+				compared++
+				if wantErrs[i] != nil {
+					unreadable++
+					continue
+				}
+				if want[i].TierFreeVersion() {
+					// Not a version of the object, and never the current one.
+				} else if raw, err := disks[i].ReadXL(ctx, f.bucket, object, false); err != nil {
+					t.Fatal(err)
+				} else if all, err := getAllFileInfoVersions(raw.Buf, f.bucket, object, true); err == nil {
+					isLatest := true
+					for _, fi := range all.Versions {
+						if fi.VersionID == want[i].VersionID {
+							break
+						}
+						if !fi.TierFreeVersion() && fi.VersionPurgeStatus() == "" {
+							isLatest = false
+						}
+					}
+					if isLatest && !want[i].IsLatest {
+						pendingAbove++
+					}
+					want[i].IsLatest = isLatest
+				} else if got[i].IsLatest { // undecodable newer versions don't count
+					want[i].IsLatest = true
+				}
+				if want[i].IsLatest {
+					latest++
+				}
+				if !reflect.DeepEqual(got[i], want[i]) {
+					t.Fatalf("disk %d: version %s:\n got %+v\nwant %+v", i, id, got[i], want[i])
+				}
+			}
+		}
+		restore()
+		for _, disk := range set.getDisks() {
+			for _, name := range []string{noncurrentLockObject, object} {
+				if err := disk.Delete(ctx, f.bucket, name, DeleteOptions{Recursive: true}); err != nil && !errors.Is(err, errFileNotFound) {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	t.Logf("%d comparisons: %d latest, %d of them below pending deletions, %d errors", compared, latest, pendingAbove, unreadable)
+	if latest == 0 || pendingAbove == 0 || unreadable == 0 {
+		t.Error("the random states don't cover everything")
 	}
 }
