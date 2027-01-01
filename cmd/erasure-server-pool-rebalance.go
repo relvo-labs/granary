@@ -660,24 +660,21 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 
 				var failure, ignore bool
 				if version.Deleted {
-					moved, err := z.healMovedDeleteMarker(ctx, poolIdx, bucket, version, versionID)
-					if !moved {
-						_, err = z.DeleteObject(ctx,
-							bucket,
-							version.Name,
-							ObjectOptions{
-								Versioned:          true,
-								VersionID:          versionID,
-								MTime:              version.ModTime,
-								DeleteReplication:  version.ReplicationState,
-								SrcPoolIdx:         poolIdx,
-								DataMovement:       true,
-								DeleteMarker:       true, // make sure we create a delete marker
-								SkipRebalancing:    true, // make sure we skip the source pool
-								SkipDecommissioned: true, // as for other versions
-								NoAuditLog:         true,
-							})
-					}
+					_, err := z.DeleteObject(ctx,
+						bucket,
+						version.Name,
+						ObjectOptions{
+							Versioned:          true,
+							VersionID:          versionID,
+							MTime:              version.ModTime,
+							DeleteReplication:  version.ReplicationState,
+							SrcPoolIdx:         poolIdx,
+							DataMovement:       true,
+							DeleteMarker:       true, // make sure we create a delete marker
+							SkipRebalancing:    true, // make sure we skip the source pool
+							SkipDecommissioned: true, // as for other versions
+							NoAuditLog:         true,
+						})
 					// This can happen when rebalance stop races with ongoing rebalance workers.
 					// These rebalance failures can be ignored.
 					if err != nil {

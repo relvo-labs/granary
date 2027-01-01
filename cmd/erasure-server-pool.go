@@ -1249,6 +1249,13 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		}
 	}
 
+	if opts.DataMovement && opts.DeleteMarker {
+		// Moving a delete marker must never remove the one that is already there.
+		if moved, err := z.keepMovedDeleteMarker(ctx, bucket, object, opts); moved || err != nil {
+			return ObjectInfo{}, err
+		}
+	}
+
 	gopts := opts
 	gopts.NoLock = true
 

@@ -737,28 +737,60 @@ func (z *erasureServerPools) expireFreeVersions(ctx context.Context, bucket stri
 	return nil
 }
 
-// healMovedDeleteMarker returns whether a pool to which versions are moved from
-// srcPoolIdx already has the same delete marker, because the object was moved before
-// but not removed from the source. Moving the marker again would remove it there. It
-// may have been stored on some drives only, so it is healed. An error is returned if
-// there is no write quorum for it afterwards.
-func (z *erasureServerPools) healMovedDeleteMarker(ctx context.Context, srcPoolIdx int, bucket string, marker FileInfo, versionID string) (bool, error) {
-	object := encodeDirObject(marker.Name)
-	want := marker.ToObjectInfo(bucket, marker.Name, true)
-	poolIdx := slices.IndexFunc(z.serverPools, func(pool *erasureSets) bool {
-		idx := pool.poolIndex
-		if idx == srcPoolIdx || z.IsSuspended(idx) || z.IsPoolRebalancing(idx) {
-			return false
+// keepMovedDeleteMarker returns whether a pool to which a delete marker is moved
+// already has it, because the object was moved before but not removed from the source.
+// Deleting the version there again would remove the marker. The caller holds the write
+// lock of the object, so this doesn't change before the marker is stored.
+//
+// The marker may be on some drives only, so it is healed. An error is returned if there
+// is no write quorum for it, or if a pool can't be read and no other one has it. The
+// source must be kept then.
+//
+// The marker in the other pool can have another replication state, as only one of them
+// is updated. That state is kept, as the worst case is that the marker is sent again.
+// It is only taken from the source if the marker would otherwise not be sent, or not be
+// removed from the other site.
+func (z *erasureServerPools) keepMovedDeleteMarker(ctx context.Context, bucket, object string, opts ObjectOptions) (bool, error) {
+	var (
+		dst     *erasureSets
+		got     ObjectInfo
+		readErr error
+	)
+	for idx, pool := range z.serverPools {
+		// The pools that are not written to
+		if idx == opts.SrcPoolIdx || opts.SkipDecommissioned && z.IsSuspended(idx) || opts.SkipRebalancing && z.IsPoolRebalancing(idx) {
+			continue
 		}
-		got, _ := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
-		return got.DeleteMarker && got.ModTime.Equal(want.ModTime) &&
-			got.ReplicationStatusInternal == want.ReplicationStatusInternal &&
-			got.VersionPurgeStatusInternal == want.VersionPurgeStatusInternal
-	})
-	if poolIdx < 0 {
-		return false, nil
+		oi, err := pool.GetObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, holdsSetLock: true, NoAuditLog: true})
+		switch {
+		case isErrObjectNotFound(err) || isErrVersionNotFound(err):
+		case err != nil && !oi.DeleteMarker:
+			readErr = err
+		case oi.DeleteMarker && oi.ModTime.Equal(opts.MTime):
+			dst, got = pool, oi
+		case opts.VersionID != nullVersionID || oi.DeleteMarker && oi.VersionPurgeStatusInternal != "":
+			// Only a null version can be replaced, and not if its removal is pending.
+			readErr = fmt.Errorf("pool %d has another version %s of %s/%s", idx, opts.VersionID, bucket, object)
+		}
+		if dst != nil {
+			break
+		}
 	}
-	res, err := z.serverPools[poolIdx].HealObject(ctx, bucket, object, versionID, madmin.HealOpts{})
+	if dst == nil {
+		return false, readErr
+	}
+
+	if got.VersionPurgeStatusInternal == "" {
+		purge, status := opts.VersionPurgeStatus(), opts.DeleteMarkerReplicationStatus()
+		if purge == replication.VersionPurgePending || purge == replication.VersionPurgeFailed ||
+			got.ReplicationStatusInternal == "" && (status == replication.Pending || status == replication.Failed) {
+			// With these states, the marker is updated and not removed.
+			_, err := dst.DeleteObject(ctx, bucket, object, opts)
+			return true, err
+		}
+	}
+
+	res, err := dst.getHashedSet(object).healObjectWithLock(ctx, bucket, object, opts.VersionID, madmin.HealOpts{NoLock: true}, true, false)
 	if err != nil {
 		return true, err
 	}
@@ -769,7 +801,7 @@ func (z *erasureServerPools) healMovedDeleteMarker(ctx context.Context, srcPoolI
 		}
 	}
 	if stored < len(res.After.Drives)/2+1 {
-		return true, InsufficientWriteQuorum{Bucket: bucket, Object: marker.Name}
+		return true, InsufficientWriteQuorum{Bucket: bucket, Object: object}
 	}
 	return true, nil
 }
@@ -933,26 +965,23 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 
 				var failure, ignore bool
 				if version.Deleted {
-					moved, err := z.healMovedDeleteMarker(ctx, idx, bi.Name, version, versionID)
-					if !moved {
-						_, err = z.DeleteObject(ctx,
-							bi.Name,
-							version.Name,
-							ObjectOptions{
-								// Since we are preserving a delete marker, we have to make sure this is always true.
-								// regardless of the current configuration of the bucket we must preserve all versions
-								// on the pool being decommissioned.
-								Versioned:          true,
-								VersionID:          versionID,
-								MTime:              version.ModTime,
-								DeleteReplication:  version.ReplicationState,
-								SrcPoolIdx:         idx,
-								DataMovement:       true,
-								DeleteMarker:       true, // make sure we create a delete marker
-								SkipDecommissioned: true, // make sure we skip the decommissioned pool
-								NoAuditLog:         true,
-							})
-					}
+					_, err := z.DeleteObject(ctx,
+						bi.Name,
+						version.Name,
+						ObjectOptions{
+							// Since we are preserving a delete marker, we have to make sure this is always true.
+							// regardless of the current configuration of the bucket we must preserve all versions
+							// on the pool being decommissioned.
+							Versioned:          true,
+							VersionID:          versionID,
+							MTime:              version.ModTime,
+							DeleteReplication:  version.ReplicationState,
+							SrcPoolIdx:         idx,
+							DataMovement:       true,
+							DeleteMarker:       true, // make sure we create a delete marker
+							SkipDecommissioned: true, // make sure we skip the decommissioned pool
+							NoAuditLog:         true,
+						})
 					if err != nil {
 						// This can happen when rebalance stop races with ongoing rebalance workers.
 						// These rebalance failures can be ignored.
