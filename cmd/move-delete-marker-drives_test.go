@@ -195,7 +195,7 @@ func TestMoveDeleteMarkerDrives(t *testing.T) {
 			}
 		}},
 		// This is not expected. The marker must not get lost, but may need a decision.
-		{"another time", []int{5}, false, func(i int) markerMove {
+		{"another time", []int{4, 5}, false, func(i int) markerMove {
 			state := i % len(markerStates)
 			return markerMove{
 				source: markerVariant{state: state},
