@@ -658,9 +658,10 @@ versions in buckets with Object Lock until that is done.
 ## Lifecycle expiration keeps the current version
 
 Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
-noncurrent versions no longer apply to the current version of an object. Earlier
-releases could delete it permanently, or move it to a tier. This could happen in
-buckets with versioning and a rule for noncurrent versions, in two cases:
+noncurrent versions no longer apply to the current version of an object, with the
+exceptions below. Earlier releases could delete it permanently, or move it to a
+tier. This could happen in buckets with versioning and a rule for noncurrent
+versions, in two cases:
 
 - The latest version was in a remote tier and was deleted by its version ID.
   Until its content is removed from the tier, the server keeps an internal
@@ -668,7 +669,16 @@ buckets with versioning and a rule for noncurrent versions, in two cases:
   the current one again, but was treated as noncurrent.
 - The newer versions of an object were deleted between the scan and the
   expiration, or the scanned drive had missed their deletion. This doesn't need
-  a tier.
+  a tier. Only the deletion is prevented in this case: the version can still be
+  moved to a tier, where it stays readable.
+
+One case remains, also without a tier. If the latest version was deleted by its ID
+and this deletion is still to be replicated, for example because the target is
+offline, the version before it can still expire as noncurrent. It is then missing
+once the replication is complete, see
+[issue #294](https://github.com/relvo-labs/granary/issues/294). Until this is fixed,
+don't delete the latest version by its ID in buckets that replicate such deletions
+while the target is offline, or disable the rules for noncurrent versions.
 
 No configuration is needed. **Versions that were already deleted do not come
 back**, and if their content was in a tier, it was removed there, too. Restore
@@ -697,8 +707,9 @@ Rules can apply at another time than before:
   object locked, and only deleted if a newer version exists. This is now done for
   all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
   for those with Object Lock, and also takes longer. A version is kept for the
-  next scan if too few drives can be read to tell. ILM traces show versions that
-  are kept because they are the current one.
+  next scan if too few drives can be read to tell. If all drives can be read, but
+  have missed different versions of the object, it can be kept until the object is
+  healed. ILM traces show versions that are kept because they are the current one.
 
 Each server expires the versions it finds on its own drives, so the current
 version can be deleted until all servers are upgraded. Until then, don't delete
