@@ -1042,7 +1042,9 @@ now. Others leave it, and have it healed in the background, usually within secon
 Healing waits for uploads, and only removes the version if it is really broken. This
 includes pools that are decommissioned, or for which that failed or was canceled.
 Nothing is repaired there, as before. Decommission and rebalance remove a broken
-version themselves and go on with the others.
+version themselves and go on with the others. If the object has other versions, they
+are moved, but the first decommission can end as failed because it still finds them
+in the old pool. Nothing is lost. Start the decommission again to complete it.
 
 A version can also stay broken, for example if drives go offline during an upload.
 In versioned buckets, a request for the latest version then could remove the complete
