@@ -1927,7 +1927,7 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	}
 
 	disks := er.getDisks()
-	metaArr, errs := readAllFileInfo(ctx, disks, "", bucket, object.ObjectName, versionID, false, false)
+	metaArr, errs := readObjectVersions(ctx, disks, bucket, object.ObjectName).fileInfos(versionID)
 	missing := countErrs(errs, errFileNotFound) + countErrs(errs, errFileVersionNotFound)
 	copies := countErrs(errs, nil)
 	if missing > len(disks)/2 && copies == 0 {
@@ -1960,7 +1960,8 @@ func (er erasureObjects) evalRetentionForDelete(ctx context.Context, bucket stri
 	}
 
 	// Drives that missed a newer version present this one as the latest. This
-	// doesn't matter if the others are a majority. Free versions don't count.
+	// doesn't matter if the others are a majority. See supersedes for the versions
+	// that don't count.
 	var latest int
 	for i, fi := range metaArr {
 		if errs[i] == nil && fi.IsLatest {

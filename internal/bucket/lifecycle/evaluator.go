@@ -100,9 +100,21 @@ func (e *Evaluator) IsObjectLocked(obj ObjectOpts) bool {
 func (e *Evaluator) eval(objs []ObjectOpts, now time.Time) []Event {
 	events := make([]Event, len(objs))
 	var newerNoncurrentVersions int
+	// Whether the deletion of this version, or of a newer one, waits to be replicated.
+	// These versions can be the latest, but not the current one.
+	var purgePending bool
 loop:
 	for i, obj := range objs {
 		event := e.policy.eval(obj, now, newerNoncurrentVersions)
+		purgePending = purgePending || !obj.VersionPurgeStatus.Empty()
+		if obj.IsLatest && purgePending {
+			switch event.Action {
+			case DeleteAction, DeleteAllVersionsAction, DelMarkerDeleteAllVersionsAction, TransitionAction:
+				// Rules for the current version wait until these versions are gone.
+				// Applied now, they could remove them before that is replicated.
+				event = Event{}
+			}
+		}
 		switch event.Action {
 		case DeleteAllVersionsAction, DelMarkerDeleteAllVersionsAction:
 			// Skip if bucket has object locking enabled; To prevent the
@@ -130,7 +142,7 @@ loop:
 				event = Event{}
 			}
 		}
-		if !obj.IsLatest {
+		if !obj.IsLatest && obj.VersionPurgeStatus.Empty() {
 			switch event.Action {
 			case DeleteVersionAction:
 				// this noncurrent version will be expired, nothing to add

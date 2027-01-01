@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"slices"
 
 	"github.com/minio/pkg/v3/sync/errgroup"
 )
@@ -214,6 +215,95 @@ func readAllFileInfo(ctx context.Context, disks []StorageAPI, origbucket string,
 	}
 
 	return metadataArray, g.Wait()
+}
+
+// objectVersions is the metadata of all versions of an object, as read from each drive.
+type objectVersions struct {
+	bucket, object string
+	drives         []driveVersions
+}
+
+// driveVersions is the metadata of all versions of an object on one drive.
+type driveVersions struct {
+	err    error // from reading the metadata
+	buf    []byte
+	meta   *xlMetaV2 // nil if only getFileInfo can read a version from buf
+	latest []string  // IDs of the versions without a newer one that supersedes them
+}
+
+// readObjectVersions reads the metadata of an object from all drives, once. Use it instead
+// of readAllFileInfo to look at several versions, or at how they relate to each other.
+func readObjectVersions(ctx context.Context, disks []StorageAPI, bucket, object string) *objectVersions {
+	raw, errs := readAllRawFileInfo(ctx, disks, bucket, object, false)
+	v := &objectVersions{bucket: bucket, object: object, drives: make([]driveVersions, len(disks))}
+	for i := range v.drives {
+		if errs[i] != nil {
+			v.drives[i].err = errs[i]
+			continue
+		}
+		v.drives[i].load(raw[i].Buf, bucket, object)
+	}
+	return v
+}
+
+func (d *driveVersions) load(buf []byte, bucket, object string) {
+	d.buf = buf
+	var meta xlMetaV2
+	if err := meta.LoadOrConvert(buf); err != nil {
+		return // also reported for each version
+	}
+	if indexed, _, err := isIndexedMetaV2(buf); err == nil && indexed != nil {
+		d.meta = &meta
+	}
+	for i := range meta.versions {
+		if meta.versions[i].header.FreeVersion() {
+			continue
+		}
+		// A version that can't be read doesn't show that there is a newer one.
+		version, err := meta.getIdx(i)
+		if err != nil {
+			continue
+		}
+		fi, err := version.ToFileInfo(bucket, object, false)
+		if err != nil {
+			continue
+		}
+		d.latest = append(d.latest, fi.VersionID)
+		if fi.supersedes() {
+			return
+		}
+	}
+}
+
+// fileInfos returns what readAllFileInfo does for a version, except that IsLatest is also
+// set if there are only newer versions that don't supersede it.
+func (v *objectVersions) fileInfos(versionID string) ([]FileInfo, []error) {
+	infos, errs := make([]FileInfo, len(v.drives)), make([]error, len(v.drives))
+	for i := range v.drives {
+		infos[i], errs[i] = v.drives[i].fileInfo(v.bucket, v.object, versionID)
+	}
+	return infos, errs
+}
+
+func (d *driveVersions) fileInfo(bucket, object, versionID string) (fi FileInfo, err error) {
+	switch {
+	case d.err == errFileNotFound:
+		return FileInfo{}, errFileVersionNotFound
+	case d.err != nil:
+		return FileInfo{}, d.err
+	case d.meta != nil:
+		fi, err = d.meta.ToFileInfo(bucket, object, versionID, false, true)
+	default:
+		fi, err = getFileInfo(d.buf, bucket, object, versionID, fileInfoOpts{})
+	}
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if fi.DataDir != "" && !isValidMetaDataDir(fi.DataDir) {
+		return FileInfo{}, errFileCorrupt
+	}
+	fi.IsLatest = fi.IsLatest || slices.Contains(d.latest, fi.VersionID)
+	return fi, nil
 }
 
 // shuffleDisksAndPartsMetadataByIndex this function should be always used by GetObjectNInfo()
