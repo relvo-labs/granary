@@ -380,12 +380,19 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h htt
 	hash.AddChecksumHeader(w, cs)
 }
 
+// errVersionNotNoncurrent is returned for a version that expired as noncurrent, but
+// is the current one when it should be deleted.
+var errVersionNotNoncurrent = errors.New("version is not known to be noncurrent")
+
 // deleteObjectVersions deletes versions that expired by lifecycle rules, each
 // with its event in lcEvent. Versions are kept if they are protected by Object
 // Lock at the time of the deletion, or if that is unknown. The scanner selected
 // them earlier, from the metadata of a single drive, which can be outdated. It
 // selects versions that are kept, or that failed, again in its next cycle.
-func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event) {
+//
+// With noncurrent, versions are also kept if they are the current version by then.
+// It is not set to expire a delete marker that is the only version.
+func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event, noncurrent bool) {
 	// The time is only requested for the first version with a retention, and
 	// is good enough for the others: an earlier time keeps more of them. This
 	// way the server that is asked delays each object at most once.
@@ -409,6 +416,7 @@ func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toD
 			PrefixEnabledFn:    vc.PrefixEnabled,
 			VersionSuspended:   vc.Suspended(),
 			FailOnAnyPoolError: true, // the version may still exist in that pool
+			NoncurrentOnly:     noncurrent,
 		}
 		if lcfg.LockEnabled {
 			opts.EvalRetentionBypassFn = evalRetention
@@ -429,7 +437,7 @@ func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toD
 
 			if err := errs[i]; err != nil {
 				traceFn(ILMExpiry, tags, err)
-				if errors.As(err, &ObjectLocked{}) {
+				if errors.As(err, &ObjectLocked{}) || errors.Is(err, errVersionNotNoncurrent) {
 					continue // as expected, not a failure
 				}
 				// Log one version for each error, all versions of

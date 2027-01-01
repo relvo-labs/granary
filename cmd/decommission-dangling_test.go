@@ -190,9 +190,12 @@ func (f *sourcePoolFixture) assertUsable(t *testing.T, bucket string, s storedVe
 	f.assertContent(t, bucket, s.object, responseVersion(rec), "after")
 }
 
-// TestMoveWithDanglingVersion verifies that a dangling version neither fails a
-// decommission nor keeps other versions of the object from being moved. Reading
-// the source doesn't remove it, as this has no lock (issue #283).
+// TestMoveWithDanglingVersion verifies that a dangling version isn't counted as
+// failed, and doesn't keep other versions of the object from being moved. Reading
+// the source doesn't remove it, as this has no lock (issue #283). The other
+// versions are only removed from the source by the next run. Until then, a
+// decommission finds them when it checks the pool at its end, and has to be
+// repeated.
 func TestMoveWithDanglingVersion(t *testing.T) {
 	forEachSourcePoolFixture(t, func(t *testing.T, f *sourcePoolFixture) {
 		bucket := f.versions[true]
@@ -201,7 +204,7 @@ func TestMoveWithDanglingVersion(t *testing.T) {
 				for _, decom := range []bool{true, false} {
 					t.Run(fmt.Sprintf("decommission %t %v on drives %v", decom, versions, left), func(t *testing.T) {
 						s := f.put(t, bucket, versions, left...)
-						// As before, versions stay in the source until a run skips none of them.
+						// Versions stay in the source until a run skips none of them.
 						for range 2 {
 							if !decom {
 								f.rebalance(t, bucket)
@@ -418,6 +421,97 @@ func TestHealSuspendedPool(t *testing.T) {
 				t.Errorf("healed %d versions in %v", healed, took)
 			}
 		})
+	})
+}
+
+// TestHealWithSuspendedPoolOffline verifies that healing doesn't wait for the lock
+// in a pool whose drives can't tell if a version is dangling. The nodes that grant
+// the lock may be gone with the drives.
+func TestHealWithSuspendedPoolOffline(t *testing.T) {
+	forEachSourcePoolFixture(t, func(t *testing.T, f *sourcePoolFixture) {
+		if len(f.nodes) == 0 {
+			t.Skip("needs several nodes")
+		}
+		bucket := f.versions[true]
+		dangling := f.put(t, bucket, sourceVersions[1], 0, 1)
+		f.suspendSource(PoolDecommissionInfo{Complete: true})
+		moved := f.object(mustGetUUID())
+		rec := f.s3(t, http.MethodPut, bucket, moved, nil, nil, "data")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+		}
+
+		for name, online := range map[string]int{"pool": 0, "some drives": 2} {
+			for _, version := range [][2]string{{moved, responseVersion(rec)}, {dangling.object, dangling.dangling}} {
+				t.Run(fmt.Sprintf("%s offline, dangling %t", name, version[0] == dangling.object), func(t *testing.T) {
+					down := 0
+					for _, locker := range f.pool.erasureLockers[f.set.setIndex] {
+						if !slices.Contains(f.z.serverPools[0].erasureLockers[0], locker) {
+							locker.(*lockTestNode).down.Store(true)
+							defer locker.(*lockTestNode).down.Store(false)
+							down++
+						}
+					}
+					if down <= len(f.drives)/2 {
+						t.Fatalf("%d nodes are down, the lock can still be granted", down)
+					}
+					f.setDrives(f.pool, f.set.setIndex, func(i int, _ StorageAPI) StorageAPI {
+						if i < online {
+							return f.drives[i]
+						}
+						return nil
+					})
+					defer f.setDrives(f.pool, f.set.setIndex, func(i int, _ StorageAPI) StorageAPI { return f.drives[i] })
+
+					healed := make(chan error, 1)
+					go func() {
+						_, err := f.z.HealObject(t.Context(), bucket, version[0], version[1], madmin.HealOpts{Remove: true})
+						healed <- err
+					}()
+					select {
+					case err := <-healed:
+						if err != nil {
+							t.Errorf("heal: %v", err)
+						}
+					case <-time.After(10 * time.Second):
+						t.Error("healing waits for the lock")
+					}
+				})
+			}
+		}
+		if drives := f.drivesWith(t, bucket, dangling.object, dangling.dangling); !slices.Equal(drives, []int{0, 1}) {
+			t.Errorf("the version is on drives %v, but it was unknown if it is dangling", drives)
+		}
+	})
+}
+
+// TestHealReportsActivePool verifies that healing reports the drives of the pool
+// that it repaired, and not those of a decommissioned one that comes first.
+func TestHealReportsActivePool(t *testing.T) {
+	forEachSourcePoolFixture(t, func(t *testing.T, f *sourcePoolFixture) {
+		bucket, object := f.versions[true], f.object(mustGetUUID())
+		var id string
+		f.store(func() { id = responseVersion(f.upload(t, bucket, object, "data", nil, false)()) })
+		f.makeDangling(t, bucket, object, id, 1, 2, 3) // not dangling
+
+		f.setPool(0, &PoolDecommissionInfo{StartTime: UTCNow(), Complete: true})
+		for setIdx := range f.z.serverPools[0].sets {
+			f.setDrives(f.z.serverPools[0], setIdx, func(int, StorageAPI) StorageAPI { return nil })
+		}
+		result, err := f.z.HealObject(t.Context(), bucket, object, id, madmin.HealOpts{Remove: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.assertStored(t, bucket, object, id)
+		if len(result.After.Drives) != len(f.drives) {
+			t.Fatalf("got %d drives, want %d", len(result.After.Drives), len(f.drives))
+		}
+		endpoints := f.set.getEndpoints()
+		for i, drive := range result.After.Drives {
+			if drive.Endpoint != endpoints[i].String() || drive.State != madmin.DriveStateOk {
+				t.Errorf("drive %d: %s is %s, want %s to be repaired", i, drive.Endpoint, drive.State, endpoints[i])
+			}
+		}
 	})
 }
 

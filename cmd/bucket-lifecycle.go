@@ -241,15 +241,18 @@ func (es *expiryState) enqueueByDays(oi ObjectInfo, event lifecycle.Event, src l
 	}
 }
 
-func (es *expiryState) enqueueNoncurrentVersions(bucket string, versions []ObjectToDelete, events []lifecycle.Event) {
+// enqueueNoncurrentVersions enqueues versions of an object for expiry. They are
+// noncurrent, unless it is a delete marker that is the only version.
+func (es *expiryState) enqueueNoncurrentVersions(bucket string, versions []ObjectToDelete, events []lifecycle.Event, noncurrent bool) {
 	if len(versions) == 0 {
 		return
 	}
 
 	task := noncurrentVersionsTask{
-		bucket:   bucket,
-		versions: versions,
-		events:   events,
+		bucket:     bucket,
+		versions:   versions,
+		events:     events,
+		noncurrent: noncurrent,
 	}
 	wrkr := es.getWorkerCh(task.OpHash())
 	if wrkr == nil {
@@ -351,7 +354,7 @@ func (es *expiryState) Worker(input <-chan expiryOp) {
 					applyExpiryOnNonTransitionedObjects(es.ctx, es.objAPI, v.objInfo, v.event, v.src)
 				}
 			case noncurrentVersionsTask:
-				deleteObjectVersions(es.ctx, es.objAPI, v.bucket, v.versions, v.events)
+				deleteObjectVersions(es.ctx, es.objAPI, v.bucket, v.versions, v.events, v.noncurrent)
 			case jentry:
 				transitionLogIf(es.ctx, deleteObjectFromRemoteTier(es.ctx, v.ObjName, v.VersionID, v.TierName))
 			case freeVersionTask:
@@ -513,9 +516,10 @@ func initBackgroundExpiry(ctx context.Context, objectAPI ObjectLayer) {
 }
 
 type noncurrentVersionsTask struct {
-	bucket   string
-	versions []ObjectToDelete
-	events   []lifecycle.Event
+	bucket     string
+	versions   []ObjectToDelete
+	events     []lifecycle.Event
+	noncurrent bool // false for a delete marker that is the only version
 }
 
 type transitionTask struct {

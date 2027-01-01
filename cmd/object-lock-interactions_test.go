@@ -179,7 +179,7 @@ func TestConcurrentDeletesAndProtection(t *testing.T) {
 		run(func() {
 			deleteObjectVersions(t.Context(), f.obj, f.bucket,
 				[]ObjectToDelete{{ObjectV: ObjectV{ObjectName: noncurrentLockObject, VersionID: v.id}}},
-				[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}})
+				[]lifecycle.Event{{Action: lifecycle.DeleteVersionAction}}, true)
 		})
 		run(func() {
 			rec := mpReplicaDo(t, f.router, http.MethodDelete, target(v.id), nil, replicaDeleteHeader(false), f.cred)

@@ -655,6 +655,67 @@ delete protected versions and send events for failed deletions until they are
 upgraded. Upgrade all servers without delay, or disable rules for noncurrent
 versions in buckets with Object Lock until that is done.
 
+## Lifecycle expiration keeps the current version
+
+Since [issue #292](https://github.com/relvo-labs/granary/issues/292), rules for
+noncurrent versions no longer apply to the current version of an object, with the
+exceptions below. Earlier releases could delete it permanently, or move it to a
+tier. This could happen in buckets with versioning and a rule for noncurrent
+versions, in two cases:
+
+- The latest version was in a remote tier and was deleted by its version ID.
+  Until its content is removed from the tier, the server keeps an internal
+  record, which the scanner took for a newer version. The version before it is
+  the current one again, but was treated as noncurrent.
+- The newer versions of an object were deleted between the scan and the
+  expiration, or the scanned drive had missed their deletion. This doesn't need
+  a tier. Only the deletion is prevented in this case: the version can still be
+  moved to a tier, where it stays readable.
+
+One case remains, also without a tier. If the latest version was deleted by its ID
+and this deletion is still to be replicated, for example because the target is
+offline, the version before it can still expire as noncurrent. It is then missing
+once the replication is complete, see
+[issue #294](https://github.com/relvo-labs/granary/issues/294). Until this is fixed,
+don't delete the latest version by its ID in buckets that replicate such deletions
+while the target is offline, or disable the rules for noncurrent versions.
+
+No configuration is needed. **Versions that were already deleted do not come
+back**, and if their content was in a tier, it was removed there, too. Restore
+them from a replica or a backup. Objects can be affected if all of this applies:
+
+- The bucket has or had a rule with `NoncurrentVersionExpiration`.
+- Requests that deleted the latest version by its ID were sent, by clients or by
+  replication.
+- The object returns 404, or an older delete marker is its latest version, and no
+  request explains that. `mc ls --versions` shows what is left.
+
+If audit logs or bucket notifications are stored, look for an `ILMExpiry` entry,
+or an `s3:ObjectRemoved:Delete` event with the user agent
+`Internal: [ILM-Expiry]`, for a version that had no newer one at that time. The
+metadata of the object doesn't show what was deleted.
+
+Rules can apply at another time than before:
+
+- A noncurrent version expires, or is moved to a tier, by the age of the next
+  newer version that still exists. If a tiered version between them was deleted,
+  this is later than before. `NewerNoncurrentVersions` retains the configured
+  number; one version less could be left before.
+- Rules for the current version apply at once. Before, they waited until the
+  record of the deleted version was gone.
+- Before a noncurrent version is deleted, it is read from all drives, with the
+  object locked, and only deleted if a newer version exists. This is now done for
+  all buckets, as described [above](#lifecycle-expiration-keeps-protected-noncurrent-versions)
+  for those with Object Lock, and also takes longer. A version is kept for the
+  next scan if too few drives can be read to tell. If all drives can be read, but
+  have missed different versions of the object, it can be kept until the object is
+  healed. ILM traces show versions that are kept because they are the current one.
+
+Each server expires the versions it finds on its own drives, so the current
+version can be deleted until all servers are upgraded. Until then, don't delete
+the latest version by its ID in such buckets, or disable the rules for noncurrent
+versions.
+
 ## Deleting all versions keeps nested objects
 
 Since [issue #209](https://github.com/relvo-labs/granary/issues/209),
@@ -1042,7 +1103,9 @@ now. Others leave it, and have it healed in the background, usually within secon
 Healing waits for uploads, and only removes the version if it is really broken. This
 includes pools that are decommissioned, or for which that failed or was canceled.
 Nothing is repaired there, as before. Decommission and rebalance remove a broken
-version themselves and go on with the others.
+version themselves and go on with the others. If the object has other versions, they
+are moved, but the first decommission can end as failed because it still finds them
+in the old pool. Nothing is lost. Start the decommission again to complete it.
 
 A version can also stay broken, for example if drives go offline during an upload.
 In versioned buckets, a request for the latest version then could remove the complete

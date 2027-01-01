@@ -145,6 +145,9 @@ type ObjectOptions struct {
 	MetadataChg           bool                  // is true if it is a metadata update operation.
 	EvalRetentionBypassFn EvalRetentionBypassFn // only set for enforcing retention bypass on DeleteObject.
 	FailOnAnyPoolError    bool                  // set for DeleteObjects to return the error of any pool, even if another pool deleted the version.
+	// NoncurrentOnly makes DeleteObjects keep versions that have become the current
+	// one, or may have. Only set to expire noncurrent versions.
+	NoncurrentOnly bool
 	// EvalRetentionAllPools makes DeleteObject call EvalRetentionBypassFn for every
 	// copy in all pools before it deletes anything, if the bucket has Object Lock.
 	// Only set for deletes sent by replication.

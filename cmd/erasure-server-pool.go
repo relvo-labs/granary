@@ -1351,7 +1351,8 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 
 // DeleteObjects deletes objects or versions in bulk. If opts.EvalRetentionBypassFn
 // is set, it is called under the object lock for each version that would be
-// removed. An error keeps the version in all pools.
+// removed. An error keeps the version in all pools. With opts.NoncurrentOnly,
+// versions are also kept unless they are known to be noncurrent at that time.
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	if parts := z.splitByLockNodes(objects); len(parts) > 1 {
 		return z.deleteObjectParts(ctx, bucket, objects, opts, parts)
@@ -1379,7 +1380,7 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
 
-	if opts.EvalRetentionBypassFn != nil {
+	if opts.EvalRetentionBypassFn != nil || opts.NoncurrentOnly {
 		z.deleteEvaluatedObjects(ctx, bucket, objects, opts, dobjects, derrs)
 		return dobjects, derrs
 	}
@@ -1434,24 +1435,39 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 // deleting object would remove, in all pools, and returns the pools that have
 // something to delete. The version must not be deleted in any pool if there is an
 // error. The object must be locked by the caller, and its name be encoded.
+//
+// With opts.NoncurrentOnly it returns errVersionNotNoncurrent if no pool has a
+// newer version. One is enough: while data is moved, another pool can have only the
+// older versions. Without opts.EvalRetentionBypassFn it also doesn't matter then if
+// another pool can't be read, and that pool is returned, too.
 func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket string, object ObjectToDelete, opts ObjectOptions) (foundIn []int, err error) {
+	var noncurrent bool
 	for poolIdx, pool := range z.serverPools {
-		found, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+		found, hasNewer, perr := pool.getHashedSet(object.ObjectName).evalRetentionForDelete(ctx, bucket, object, opts)
+		noncurrent = noncurrent || hasNewer
 		// A protected version stays that way, whatever other pools have.
 		if perr != nil && (err == nil || errors.As(perr, &ObjectLocked{})) {
 			err = perr
 		}
-		if found {
+		if found || perr != nil && opts.EvalRetentionBypassFn == nil {
 			foundIn = append(foundIn, poolIdx)
+		}
+	}
+	if opts.NoncurrentOnly {
+		switch {
+		case noncurrent && opts.EvalRetentionBypassFn == nil:
+			err = nil
+		case !noncurrent && len(foundIn) > 0 && err == nil:
+			err = errVersionNotNoncurrent
 		}
 	}
 	return foundIn, err
 }
 
 // deleteEvaluatedObjects deletes the objects without an error in derrs for which
-// opts.EvalRetentionBypassFn returns no error in any pool, and sets the results
-// in dobjects and derrs. The objects must be locked by the caller. Object names
-// are expected to be encoded.
+// evalRetentionForDelete returns no error, and sets the results in dobjects and
+// derrs. The objects must be locked by the caller. Object names are expected to
+// be encoded.
 func (z *erasureServerPools) deleteEvaluatedObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions, dobjects []DeletedObject, derrs []error) {
 	// Objects to delete by pool, and their indices.
 	objsByPool := make([][]ObjectToDelete, len(z.serverPools))
