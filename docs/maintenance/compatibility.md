@@ -1200,6 +1200,9 @@ the source and the decommission ends as failed.
   `mc admin decommission start`. A failed decommission also starts again some
   minutes after a restart of the server. Don't remove a pool before its
   decommission is complete.
+- If all pools are on one server, starting it again can fail with `Storage resources
+  are insufficient for the write operation .minio.sys/config/`. This is a known
+  problem that is not fixed yet. Keep the pool, its objects can still be read.
 - Repeating a decommission no longer removes delete markers that were already moved.
   Before, a deleted object could be read again afterwards.
 - **Don't upload objects again before the repeated decommission is complete** if
