@@ -921,13 +921,16 @@ func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool
 							if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
 								ignore = true
 								stopFn(0, nil)
+								break
 							}
-						}
-						if !ignore {
+							// The source must be kept, it has the only metadata.
 							stopFn(version.Size, err)
-							failure = err != nil
+							failure = true
 							decomLogIf(ctx, err)
+							continue
 						}
+						stopFn(version.Size, nil)
+						failure = false
 						break
 					}
 					gr, err := set.GetObjectNInfo(ctx,
