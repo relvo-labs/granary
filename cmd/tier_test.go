@@ -24,6 +24,19 @@ import (
 
 func TestTierMetrics(t *testing.T) {
 	tier := "WARM-1"
+	// Other tests count requests as well.
+	report := func() (succ, fail float64) {
+		for _, metric := range globalTierMetrics.Report() {
+			switch metric.Description.Name {
+			case tierRequestsSuccess:
+				succ += metric.Value
+			case tierRequestsFailure:
+				fail += metric.Value
+			}
+		}
+		return succ, fail
+	}
+	prevSucc, prevFail := report()
 	globalTierMetrics.Observe(tier, 200*time.Millisecond)
 	expSuccess := 10
 	expFailure := 5
@@ -33,20 +46,11 @@ func TestTierMetrics(t *testing.T) {
 	for range expFailure {
 		globalTierMetrics.logFailure(tier)
 	}
-	metrics := globalTierMetrics.Report()
-	var succ, fail float64
-	for _, metric := range metrics {
-		switch metric.Description.Name {
-		case tierRequestsSuccess:
-			succ += metric.Value
-		case tierRequestsFailure:
-			fail += metric.Value
-		}
-	}
-	if int(succ) != expSuccess {
+	succ, fail := report()
+	if succ -= prevSucc; int(succ) != expSuccess {
 		t.Fatalf("Expected %d successes but got %f", expSuccess, succ)
 	}
-	if int(fail) != expFailure {
+	if fail -= prevFail; int(fail) != expFailure {
 		t.Fatalf("Expected %d failures but got %f", expFailure, fail)
 	}
 }

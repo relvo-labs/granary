@@ -79,6 +79,7 @@ func forEachHealFreeVersionFixture(t *testing.T, fn func(t *testing.T, f *healFr
 			removeRoots(dirs)
 		})
 		setObjectLayer(obj)
+		setBatchExpireStorageClass(t, 16, "") // restored at the end
 		fn(t, newHealFreeVersionFixture(t, &objectLockFixture{z: obj.(*erasureServerPools)}, 4))
 	})
 }

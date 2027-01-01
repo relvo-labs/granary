@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -140,7 +141,16 @@ func (s *localDeleteStub) DeleteObject(_ context.Context, bucket, object string,
 func useMemTier(t *testing.T, tier *memTier) {
 	t.Helper()
 	prev := globalTierConfigMgr
-	t.Cleanup(func() { globalTierConfigMgr = prev })
+	globalTierMetrics.RLock()
+	prevCount := maps.Clone(globalTierMetrics.requestsCount)
+	globalTierMetrics.RUnlock()
+	t.Cleanup(func() {
+		globalTierConfigMgr = prev
+		globalTierMetrics.Lock()
+		defer globalTierMetrics.Unlock()
+		globalTierMetrics.requestsCount = prevCount
+		globalTierMetrics.histogram.DeleteLabelValues(tierExpiryTestTier)
+	})
 	globalTierConfigMgr = NewTierConfigMgr()
 	globalTierConfigMgr.drivercache[tierExpiryTestTier] = tier
 }

@@ -57,9 +57,10 @@ func newNoncurrentLockBackend(t *testing.T) *noncurrentLockBackend {
 
 func newNoncurrentLockBackendWithLayer(t *testing.T, obj ObjectLayer, dirs []string) *noncurrentLockBackend {
 	t.Helper()
-	prevExpiryState := globalExpiryState
+	prevExpiryState, prevLayer := globalExpiryState, newObjectLayerFn()
 	t.Cleanup(func() {
 		globalExpiryState = prevExpiryState
+		setObjectLayer(prevLayer)
 		obj.Shutdown(context.Background())
 		removeRoots(dirs)
 	})
