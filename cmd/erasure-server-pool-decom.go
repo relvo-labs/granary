@@ -1608,11 +1608,10 @@ func (z *erasureServerPools) StartDecommission(ctx context.Context, indices ...i
 		pathJoin(minioMetaBucket, minioConfigPrefix),
 		pathJoin(minioMetaBucket, bucketMetaPrefix),
 	} {
-		var bucketExists BucketExists
-		if err = z.MakeBucket(ctx, metaBucket, MakeBucketOptions{}); err != nil {
-			if !errors.As(err, &bucketExists) {
-				return err
-			}
+		// A decommission that failed has removed them from its pool only, so they
+		// may exist on some of the drives of a server.
+		if err = z.s3Peer.MakeBucket(ctx, metaBucket, MakeBucketOptions{ForceCreate: true}); err != nil {
+			return err
 		}
 	}
 
