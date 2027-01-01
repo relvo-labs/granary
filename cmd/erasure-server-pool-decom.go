@@ -40,6 +40,7 @@ import (
 	"github.com/relvo-labs/granary/internal/bucket/replication"
 	"github.com/relvo-labs/granary/internal/bucket/versioning"
 	"github.com/relvo-labs/granary/internal/hash"
+	xhttp "github.com/relvo-labs/granary/internal/http"
 	"github.com/relvo-labs/granary/internal/logger"
 )
 
@@ -602,6 +603,16 @@ func (z *erasureServerPools) IsDecommissionRunning() bool {
 	return false
 }
 
+// dataMovementMetadata returns the metadata to store when a version is copied to
+// another pool. ObjectInfo has the tags and Expires apart from the other metadata.
+func dataMovementMetadata(objInfo ObjectInfo) map[string]string {
+	meta := restoreMetadata(objInfo)
+	if objInfo.UserTags != "" {
+		meta[xhttp.AmzObjectTagging] = objInfo.UserTags
+	}
+	return meta
+}
+
 func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bucket string, gr *GetObjectReader) (err error) {
 	objInfo := gr.ObjInfo
 
@@ -618,7 +629,8 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 	if objInfo.isMultipart() {
 		res, err := z.NewMultipartUpload(ctx, bucket, objInfo.Name, ObjectOptions{
 			VersionID:    objInfo.VersionID,
-			UserDefined:  objInfo.UserDefined,
+			UserDefined:  dataMovementMetadata(objInfo),
+			PreserveETag: objInfo.ETag, // The ETag of encrypted or compressed parts isn't known.
 			NoAuditLog:   true,
 			SrcPoolIdx:   idx,
 			DataMovement: true,
@@ -681,7 +693,7 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 			SrcPoolIdx:   idx,
 			VersionID:    objInfo.VersionID,
 			MTime:        objInfo.ModTime,
-			UserDefined:  objInfo.UserDefined,
+			UserDefined:  dataMovementMetadata(objInfo),
 			PreserveETag: objInfo.ETag, // Preserve original ETag to ensure same metadata.
 			IndexCB: func() []byte {
 				return objInfo.Parts[0].Index // Preserve part Index to ensure decompression works.
