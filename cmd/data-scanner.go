@@ -1164,10 +1164,42 @@ eventLoop:
 	i.alertExcessiveVersions(remainingVersions, cumulativeSize)
 }
 
+// evalActionForVersion is evalActionFromLifecycle for a version that was requested with
+// its ID, and so read without the others. These are only read if it seems to expire.
+func evalActionForVersion(ctx context.Context, o ObjectLayer, versionID string, lc lifecycle.Lifecycle, lr lock.Retention, rcfg *replication.Config, obj ObjectInfo) lifecycle.Event {
+	event := evalActionFromLifecycle(ctx, lc, lr, rcfg, obj)
+	z, ok := o.(*erasureServerPools)
+	if !ok || versionID == "" || !event.Action.Delete() || event.Action.DeleteRestored() {
+		return event
+	}
+	newer, err := z.getNewerVersions(ctx, obj.Bucket, encodeDirObject(obj.Name), versionID)
+	switch {
+	case obj.IsLatest:
+		obj.belowPurge = newer.purgePending
+	case err != nil:
+		// The newer versions are about to be deleted, or can't be read.
+		obj.IsLatest, obj.belowPurge = true, true
+	case !newer.successorModTime.IsZero():
+		obj.SuccessorModTime = newer.successorModTime
+	}
+	return evalActionFromLifecycle(ctx, lc, lr, rcfg, obj)
+}
+
+// evalActionFromLifecycle evaluates the lifecycle rules for a version. If it was read
+// without the others, see evalActionForVersion.
 func evalActionFromLifecycle(ctx context.Context, lc lifecycle.Lifecycle, lr lock.Retention, rcfg *replication.Config, obj ObjectInfo) lifecycle.Event {
 	event := lc.Eval(obj.ToLifecycleOpts())
 	if serverDebugLog {
 		console.Debugf(applyActionsLogPrefix+" lifecycle: Secondary scan: %v\n", event.Action)
+	}
+
+	if obj.IsLatest && (obj.belowPurge || !obj.VersionPurgeStatus.Empty()) {
+		switch event.Action {
+		case lifecycle.DeleteAction, lifecycle.DeleteAllVersionsAction, lifecycle.DelMarkerDeleteAllVersionsAction, lifecycle.TransitionAction:
+			// As for the scanner, rules for the current version wait until the
+			// deletion of all versions above it is replicated.
+			return lifecycle.Event{Action: lifecycle.NoneAction}
+		}
 	}
 
 	switch event.Action {
@@ -1210,10 +1242,38 @@ func applyTransitionRule(event lifecycle.Event, src lcEventSrc, obj ObjectInfo) 
 	return true
 }
 
+// expiryOptions returns the options to delete what an event for obj is about. The state
+// that it was evaluated for can have changed since, which has to be checked with the lock.
+func expiryOptions(obj ObjectInfo, event lifecycle.Event) ObjectOptions {
+	opts := ObjectOptions{
+		Versioned:        globalBucketVersioningSys.PrefixEnabled(obj.Bucket, obj.Name),
+		VersionSuspended: globalBucketVersioningSys.PrefixSuspended(obj.Bucket, obj.Name),
+		Expiration:       ExpirationOptions{Expire: true},
+	}
+	if event.Action.DeleteVersioned() {
+		opts.VersionID = obj.VersionID
+		// The latest version only expires like this if it is a delete marker and
+		// there are no others.
+		opts.NoncurrentOnly = event.Action == lifecycle.DeleteVersionAction && !obj.IsLatest
+	} else {
+		opts.KeepPurgePending = !event.Action.DeleteRestored()
+	}
+	return opts
+}
+
+// isExpiryOutdated returns whether nothing was deleted because other versions have changed.
+func isExpiryOutdated(err error) bool {
+	return errors.Is(err, errVersionNotNoncurrent) || errors.Is(err, errVersionPurgePending)
+}
+
 func applyExpiryOnTransitionedObject(ctx context.Context, objLayer ObjectLayer, obj ObjectInfo, lcEvent lifecycle.Event, src lcEventSrc) (ok bool) {
 	timeILM := globalScannerMetrics.timeILM(lcEvent.Action)
 	if err := expireTransitionedObject(ctx, objLayer, &obj, lcEvent, src); err != nil {
 		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+			return false
+		}
+		if isExpiryOutdated(err) {
+			globalLifecycleSys.trace(obj)(ILMExpiry, nil, err)
 			return false
 		}
 		ilmLogIf(ctx, fmt.Errorf("expireTransitionedObject(%s, %s): %w", obj.Bucket, obj.Name, err))
@@ -1227,17 +1287,7 @@ func applyExpiryOnTransitionedObject(ctx context.Context, objLayer ObjectLayer, 
 
 func applyExpiryOnNonTransitionedObjects(ctx context.Context, objLayer ObjectLayer, obj ObjectInfo, lcEvent lifecycle.Event, src lcEventSrc) (ok bool) {
 	traceFn := globalLifecycleSys.trace(obj)
-	opts := ObjectOptions{
-		Expiration: ExpirationOptions{Expire: true},
-	}
-
-	if lcEvent.Action.DeleteVersioned() {
-		opts.VersionID = obj.VersionID
-	}
-
-	opts.Versioned = globalBucketVersioningSys.PrefixEnabled(obj.Bucket, obj.Name)
-	opts.VersionSuspended = globalBucketVersioningSys.PrefixSuspended(obj.Bucket, obj.Name)
-
+	opts := expiryOptions(obj, lcEvent)
 	if lcEvent.Action.DeleteAll() {
 		opts.DeletePrefix = true
 		// use prefix delete on exact object (this is an optimization to avoid fan-out calls)
@@ -1267,6 +1317,10 @@ func applyExpiryOnNonTransitionedObjects(ctx context.Context, objLayer ObjectLay
 	if err != nil {
 		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 			traceFn(ILMExpiry, nil, nil)
+			return false
+		}
+		if isExpiryOutdated(err) {
+			traceFn(ILMExpiry, nil, err)
 			return false
 		}
 		// Assume it is still there.

@@ -714,17 +714,7 @@ func (z *erasureServerPools) decommissionObject(ctx context.Context, idx int, bu
 // latest one.
 // Others that act on the versions of an object, such as lifecycle rules, use it too.
 func versionsToMove(entry metaCacheEntry, bucket string) (FileInfoVersions, error) {
-	fivs, err := getFileInfoVersions(entry.metadata, bucket, entry.name, false)
-	if err != nil || len(fivs.FreeVersions) == 0 {
-		return fivs, err
-	}
-	var successor time.Time
-	for i := range fivs.Versions {
-		fivs.Versions[i].IsLatest = i == 0
-		fivs.Versions[i].SuccessorModTime = successor
-		successor = fivs.Versions[i].ModTime
-	}
-	return fivs, nil
+	return getFileInfoVersions(entry.metadata, bucket, entry.name, false)
 }
 
 // expireFreeVersions removes the content of deleted versions from their tier, before

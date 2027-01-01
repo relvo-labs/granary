@@ -63,7 +63,7 @@ type rebalanceStats struct {
 }
 
 func (rs *rebalanceStats) update(bucket string, fi FileInfo) {
-	if fi.IsLatest {
+	if fi.IsLatest && fi.supersedes() {
 		rs.NumObjects++
 	}
 

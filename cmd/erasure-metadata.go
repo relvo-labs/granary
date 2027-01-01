@@ -102,6 +102,7 @@ func (fi FileInfo) ToObjectInfo(bucket, object string, versioned bool) ObjectInf
 		DataBlocks:       fi.Erasure.DataBlocks,
 		VersionID:        versionID,
 		IsLatest:         fi.IsLatest,
+		belowPurge:       fi.belowPurge,
 		DeleteMarker:     fi.Deleted,
 		Size:             fi.Size,
 		ModTime:          fi.ModTime,

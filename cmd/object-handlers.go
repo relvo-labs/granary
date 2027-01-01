@@ -527,7 +527,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}
-			event := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, objInfo)
+			event := evalActionForVersion(ctx, objectAPI, opts.VersionID, *lc, rcfg, replcfg, objInfo)
 			if event.Action.Delete() {
 				// apply whatever the expiry rule is.
 				applyExpiryRule(event, lcEventSrc_s3GetObject, objInfo)
@@ -934,7 +934,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 				writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 				return
 			}
-			event := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, objInfo)
+			event := evalActionForVersion(ctx, objectAPI, opts.VersionID, *lc, rcfg, replcfg, objInfo)
 			if event.Action.Delete() {
 				// apply whatever the expiry rule is.
 				applyExpiryRule(event, lcEventSrc_s3HeadObject, objInfo)

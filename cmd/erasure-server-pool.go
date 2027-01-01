@@ -1225,6 +1225,17 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	defer lk.Unlock(lkctx)
 	opts.holdsSetLock = true
 
+	if opts.NoncurrentOnly || opts.KeepPurgePending {
+		newer, err := z.getNewerVersions(ctx, bucket, object, opts.VersionID)
+		if err != nil {
+			return ObjectInfo{}, err
+		}
+		if opts.KeepPurgePending && newer.purgePending {
+			return ObjectInfo{}, errVersionPurgePending
+		}
+		opts.Expiration.successorModTime = newer.successorModTime
+	}
+
 	if opts.DeletePrefix {
 		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
@@ -1476,6 +1487,51 @@ func (z *erasureServerPools) evalRetentionForDelete(ctx context.Context, bucket 
 		}
 	}
 	return foundIn, err
+}
+
+// newerVersions is what lifecycle rules have to know about the versions that are newer
+// than another one. Reading that version alone doesn't tell which of them supersede it.
+type newerVersions struct {
+	// Time of the next newer version that supersedes it, if known.
+	successorModTime time.Time
+	// Whether the deletion of the latest version waits to be replicated.
+	purgePending bool
+}
+
+// getNewerVersions reads all versions of an object once from each drive. With a version
+// ID, it returns errVersionNotNoncurrent if that version is not known to be noncurrent,
+// see evalRetentionForDelete. The object must be locked by the caller if the result has
+// to stay true, and its name be encoded.
+//
+// Drives can have missed different versions. Then the latest time is returned, and a
+// deletion is pending if any drive has it, unless most drives have a newer version.
+func (z *erasureServerPools) getNewerVersions(ctx context.Context, bucket, object, versionID string) (newer newerVersions, err error) {
+	read := z.readVersionsOnce(ctx, bucket, object)
+	for poolIdx := range z.serverPools {
+		var pending, others int
+		drives := read[poolIdx]().drives
+		for i := range drives {
+			switch {
+			case drives[i].err != nil:
+				continue
+			case drives[i].purgePending:
+				pending++
+			default:
+				others++
+			}
+			if versionID == "" {
+				continue
+			}
+			if t := drives[i].successor(bucket, object, versionID); t.After(newer.successorModTime) {
+				newer.successorModTime = t
+			}
+		}
+		newer.purgePending = newer.purgePending || pending > 0 && others <= len(drives)/2
+	}
+	if versionID != "" {
+		_, err = z.evalRetentionForDelete(ctx, bucket, ObjectToDelete{ObjectV: ObjectV{ObjectName: object, VersionID: versionID}}, ObjectOptions{NoncurrentOnly: true}, read)
+	}
+	return newer, err
 }
 
 // deleteEvaluatedObjects deletes the objects without an error in derrs for which

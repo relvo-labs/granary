@@ -145,9 +145,13 @@ type ObjectOptions struct {
 	MetadataChg           bool                  // is true if it is a metadata update operation.
 	EvalRetentionBypassFn EvalRetentionBypassFn // only set for enforcing retention bypass on DeleteObject.
 	FailOnAnyPoolError    bool                  // set for DeleteObjects to return the error of any pool, even if another pool deleted the version.
-	// NoncurrentOnly makes DeleteObjects keep versions that have become the current
-	// one, or may have. Only set to expire noncurrent versions.
+	// NoncurrentOnly makes DeleteObjects and DeleteObject keep versions that have
+	// become the current one, or may have. Only set to expire noncurrent versions.
 	NoncurrentOnly bool
+	// KeepPurgePending makes DeleteObject return errVersionPurgePending if the
+	// deletion of the latest version waits to be replicated. Only set to expire the
+	// current version or all versions, which were selected for what was the latest.
+	KeepPurgePending bool
 	// EvalRetentionAllPools makes DeleteObject call EvalRetentionBypassFn for every
 	// copy in all pools before it deletes anything, if the bucket has Object Lock.
 	// Only set for deletes sent by replication.
@@ -183,6 +187,10 @@ type WalkOptions struct {
 // ExpirationOptions represents object options for object expiration at objectLayer.
 type ExpirationOptions struct {
 	Expire bool
+
+	// successorModTime is when the version has become noncurrent, if it is known from
+	// reading all versions. It can be later than reading the version alone tells.
+	successorModTime time.Time
 }
 
 // TransitionOptions represents object options for transition ObjectLayer operation

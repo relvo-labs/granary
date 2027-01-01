@@ -726,14 +726,7 @@ func enqueueTransitionImmediate(obj ObjectInfo, src lcEventSrc) {
 // 2. when a transitioned object expires (based on an ILM rule).
 func expireTransitionedObject(ctx context.Context, objectAPI ObjectLayer, oi *ObjectInfo, lcEvent lifecycle.Event, src lcEventSrc) error {
 	traceFn := globalLifecycleSys.trace(*oi)
-	opts := ObjectOptions{
-		Versioned:        globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name),
-		VersionSuspended: globalBucketVersioningSys.PrefixSuspended(oi.Bucket, oi.Name),
-		Expiration:       ExpirationOptions{Expire: true},
-	}
-	if lcEvent.Action.DeleteVersioned() {
-		opts.VersionID = oi.VersionID
-	}
+	opts := expiryOptions(*oi, lcEvent)
 	tags := newLifecycleAuditEvent(src, lcEvent).Tags()
 	if lcEvent.Action.DeleteRestored() {
 		// delete locally restored copy of object or object version

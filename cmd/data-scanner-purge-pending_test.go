@@ -760,9 +760,9 @@ func TestGetFileInfoVersionsPurgePending(t *testing.T) {
 	successor := want.Versions[2].ModTime
 	for i := range want.Versions {
 		fi := &want.Versions[i]
-		fi.IsLatest, fi.SuccessorModTime = true, time.Time{}
+		fi.IsLatest, fi.SuccessorModTime, fi.belowPurge = true, time.Time{}, i > 0
 		if i > 2 {
-			fi.IsLatest, fi.SuccessorModTime = false, successor
+			fi.IsLatest, fi.SuccessorModTime, fi.belowPurge = false, successor, false
 		}
 	}
 	if !reflect.DeepEqual(got, want) {

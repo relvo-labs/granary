@@ -23,6 +23,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"slices"
+	"time"
 
 	"github.com/minio/pkg/v3/sync/errgroup"
 )
@@ -230,6 +231,9 @@ type driveVersions struct {
 	buf    []byte
 	meta   *xlMetaV2 // nil if only getFileInfo can read a version from buf
 	latest []string  // IDs of the versions without a newer one that supersedes them
+
+	// Whether the deletion of the latest version waits to be replicated.
+	purgePending bool
 }
 
 // readObjectVersions reads the metadata of an object from all drives, once. Use it instead
@@ -261,11 +265,7 @@ func (d *driveVersions) load(buf []byte, bucket, object string) {
 			continue
 		}
 		// A version that can't be read doesn't show that there is a newer one.
-		version, err := meta.getIdx(i)
-		if err != nil {
-			continue
-		}
-		fi, err := version.ToFileInfo(bucket, object, false)
+		fi, err := versionAt(&meta, i, bucket, object)
 		if err != nil {
 			continue
 		}
@@ -273,7 +273,37 @@ func (d *driveVersions) load(buf []byte, bucket, object string) {
 		if fi.supersedes() {
 			return
 		}
+		d.purgePending = true
 	}
+}
+
+func versionAt(meta *xlMetaV2, idx int, bucket, object string) (FileInfo, error) {
+	version, err := meta.getIdx(idx)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return version.ToFileInfo(bucket, object, false)
+}
+
+// successor returns the time of the next newer version that supersedes a version. It is
+// zero if there is none, or if the drive can't tell.
+func (d *driveVersions) successor(bucket, object, versionID string) time.Time {
+	if d.meta == nil {
+		return time.Time{}
+	}
+	idx, _, err := d.meta.findVersionStr(versionID)
+	if err != nil {
+		return time.Time{}
+	}
+	for i := idx - 1; i >= 0; i-- {
+		if d.meta.versions[i].header.FreeVersion() {
+			continue
+		}
+		if fi, err := versionAt(d.meta, i, bucket, object); err == nil && fi.supersedes() {
+			return fi.ModTime
+		}
+	}
+	return time.Time{}
 }
 
 // fileInfos returns what readAllFileInfo does for a version, except that IsLatest is also

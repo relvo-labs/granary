@@ -83,7 +83,7 @@ func getFileInfoVersions(xlMetaBuf []byte, volume, path string, inclFreeVersions
 		var successor time.Time
 		for i := range fivs.Versions {
 			fi := &fivs.Versions[i]
-			fi.IsLatest, fi.SuccessorModTime = latest, successor
+			fi.IsLatest, fi.SuccessorModTime, fi.belowPurge = latest, successor, latest && i > 0
 			if fi.supersedes() {
 				latest, successor = false, fi.ModTime
 			}

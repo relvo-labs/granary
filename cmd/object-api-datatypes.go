@@ -147,6 +147,10 @@ type ObjectInfo struct {
 	// latest can be true for delete marker or a version.
 	IsLatest bool
 
+	// belowPurge indicates that this is the latest version only apart from newer
+	// versions whose deletion waits to be replicated.
+	belowPurge bool
+
 	// DeleteMarker indicates if the versionId corresponds
 	// to a delete marker on an object.
 	DeleteMarker bool

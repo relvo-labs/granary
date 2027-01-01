@@ -384,6 +384,10 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h htt
 // is the current one when it should be deleted.
 var errVersionNotNoncurrent = errors.New("version is not known to be noncurrent")
 
+// errVersionPurgePending is returned if a rule for the current version, or for all
+// versions, applied to one that can't be read anymore when it should be expired.
+var errVersionPurgePending = errors.New("the deletion of the latest version waits to be replicated")
+
 // deleteObjectVersions deletes versions that expired by lifecycle rules, each
 // with its event in lcEvent. Versions are kept if they are protected by Object
 // Lock at the time of the deletion, or if that is unknown. The scanner selected

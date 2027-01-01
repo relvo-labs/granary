@@ -268,6 +268,10 @@ type FileInfo struct {
 
 	// Versioned - indicates if this file is versioned or not.
 	Versioned bool `msg:"vs"`
+
+	// belowPurge is set by getFileInfoVersions if there are newer versions, but the
+	// deletion of each of them waits to be replicated. It is not sent to other nodes.
+	belowPurge bool `msg:"-"`
 }
 
 func (fi FileInfo) shardSize() int64 {

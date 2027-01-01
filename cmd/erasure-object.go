@@ -2176,6 +2176,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 
 	if opts.Expiration.Expire {
 		if gerr == nil {
+			if t := opts.Expiration.successorModTime; !t.IsZero() && !goi.IsLatest {
+				goi.SuccessorModTime = t
+			}
 			evt := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, goi)
 			var isErr bool
 			switch evt.Action {
