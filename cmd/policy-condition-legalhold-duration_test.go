@@ -73,20 +73,26 @@ func TestAPILegalHoldBodyCondition(t *testing.T) {
 							}
 							rec := existingTagsTestRequest(t, router, http.MethodPut, getPutObjectURL("", bucket, object)+"?legal-hold"+tc.query, body, header, identity)
 							want := http.StatusForbidden
-							if conditionalAllow {
+							wantCode := "AccessDenied"
+							stored := conditionalAllow
+							if tc.name == "duplicate-header" { // not authenticated (#256)
+								wantCode = "SignatureDoesNotMatch"
+								stored = false
+							}
+							if stored {
 								want = http.StatusOK
 							}
 							if rec.Code != want {
 								t.Errorf("HTTP %d, want %d", rec.Code, want)
 							}
-							if want == http.StatusForbidden && apiErrorCode(t, rec) != "AccessDenied" {
-								t.Error("expected AccessDenied")
+							if want == http.StatusForbidden && apiErrorCode(t, rec) != wantCode {
+								t.Errorf("expected %s", wantCode)
 							}
 							info, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{})
 							if err != nil {
 								t.Fatal(err)
 							}
-							if got := info.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)]; conditionalAllow && got != status || !conditionalAllow && got != "" {
+							if got := info.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)]; stored && got != status || !stored && got != "" {
 								t.Errorf("stored legal hold %q after allow=%t", got, conditionalAllow)
 							}
 						})

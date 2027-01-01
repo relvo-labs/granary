@@ -97,8 +97,12 @@ func testAPICopyObjectReplicaAuthorization(obj ObjectLayer, instance, bucket str
 					t.Fatal(err)
 				}
 			}
-			if rec.Code != http.StatusForbidden || response.Code != "AccessDenied" {
-				t.Errorf("HTTP %d / %s, want 403 / AccessDenied", rec.Code, response.Code)
+			wantCode := "AccessDenied"
+			if len(tc.values) > 1 { // not authenticated (#256)
+				wantCode = "SignatureDoesNotMatch"
+			}
+			if rec.Code != http.StatusForbidden || response.Code != wantCode {
+				t.Errorf("HTTP %d / %s, want 403 / %s", rec.Code, response.Code, wantCode)
 			}
 			if _, err := obj.GetObjectInfo(t.Context(), bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
 				t.Errorf("rejected copy must not create destination: %v", err)

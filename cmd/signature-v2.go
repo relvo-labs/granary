@@ -215,6 +215,10 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		}
 	}
 
+	if hasAmbiguousHeaderV2(r.Header) {
+		return ErrSignatureDoesNotMatch
+	}
+
 	if !isPresignV2QuerySigned(r.Method, values.query, values.unescapedRest, r.Header) {
 		return ErrSignatureDoesNotMatch
 	}
@@ -294,6 +298,14 @@ func isMetadataQueryName(name string) bool {
 	}) || slices.ContainsFunc(supportedHeaders, func(header string) bool {
 		return http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(header)
 	})
+}
+
+// hasAmbiguousHeaderV2 reports whether a repeated header makes the value that
+// getStringToSignV2 covers differ from the one that is used (#256). Only the
+// first Content-Type is signed, but all are stored. Of Content-MD5 and Date,
+// the first value is signed and also the only one used.
+func hasAmbiguousHeaderV2(header http.Header) bool {
+	return len(header.Values(xhttp.ContentType)) > 1 || hasRepeatedSingleValueHeader(header)
 }
 
 // getReqAccessKeyV2 returns the credentials of the account whose signature
@@ -380,6 +392,10 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 	cred, apiError := validateV2AuthHeader(r)
 	if apiError != ErrNone {
 		return apiError
+	}
+
+	if hasAmbiguousHeaderV2(r.Header) {
+		return ErrSignatureDoesNotMatch
 	}
 
 	// r.RequestURI will have raw encoded URI as sent by the client.

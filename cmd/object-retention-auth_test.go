@@ -257,7 +257,8 @@ func TestAPIPutObjectRetentionConditions(t *testing.T) {
 	}})
 }
 
-// Only the first value of the bypass header counts, compared without case.
+// The bypass header counts if it is true, compared without case. Repeated
+// headers are not authenticated (#256).
 func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
 	governance := testRetentionIn(objectlock.RetGovernance, 20)
 	lower := strings.ToLower(xhttp.AmzObjectLockBypassGovernance)
@@ -273,7 +274,7 @@ func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
 		}{
 			{"true", bypassHeader("true"), "", true},
 			{"mixed-case", bypassHeader("tRUE"), "", true},
-			{"first-true", bypassHeader("true", "false"), "", true},
+			{"first-true", bypassHeader("true", "false"), "", false},
 			{"first-false", bypassHeader("false", "true"), "", false},
 			{"list", bypassHeader("false,true"), "", false},
 			{"encoded", bypassHeader("%74rue"), "", false},
@@ -291,6 +292,9 @@ func TestAPIPutObjectRetentionBypassHeader(t *testing.T) {
 					want := identity.want
 					if !tc.set {
 						want = ErrObjectLocked
+					}
+					if len(tc.header.Values(xhttp.AmzObjectLockBypassGovernance)) > 1 {
+						want = ErrSignatureDoesNotMatch
 					}
 					t.Run(fmt.Sprintf("%s/%s/%s/to=%s", instance, tc.name, identity.name, after.Mode), func(t *testing.T) {
 						retentionAuthTest{

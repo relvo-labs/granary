@@ -211,7 +211,11 @@ func testAPIReplicaLockedContent(obj ObjectLayer, instance, bucket string, route
 				h[k] = v
 			}
 			rec := mpReplicaDo(t, router, http.MethodPut, getPutObjectURL("", bucket, object)+"?versionId="+oi.VersionID+tc.query, []byte("replacement"), h, replicator)
-			assertLocked(t, rec)
+			if strings.HasSuffix(tc.name, "-header") { // repeated headers are not authenticated (#256)
+				repeatedHeaderRejected(t, rec)
+			} else {
+				assertLocked(t, rec)
+			}
 			assertContent(t, object, oi.VersionID, "original")
 		})
 	}
