@@ -1018,6 +1018,32 @@ are back.
 Deletes of files that Granary stores for itself, such as those of IAM users, take
 the same locks as before.
 
+## Reads keep versions that are being uploaded
+
+Earlier releases could lose an upload that they reported as successful. The drives
+of an erasure set don't store a version at the same instant. A request that read
+the object in between took the version for what is left of a broken one, and removed
+it from all drives, even under retention or legal hold. It could also remove the
+complete version before it (issue #283). This concerns
+
+- deployments with several server pools, for any request that reads the object
+  meanwhile: downloads, `HEAD`, or another upload of the same object
+- deployments with one pool only for S3 Select if the erasure sets are on different
+  nodes, and for listings with `max-keys=1` and the name of the object as prefix.
+
+Only requests that have locked the object where it is stored remove such a version
+now. Others leave it, and have it healed in the background, usually within seconds.
+Healing waits for uploads, and only removes the version if it is really broken.
+
+- While a version is being stored, or until a broken one is healed, requests can
+  fail with `503 SlowDownRead` where they returned `404` before. This includes an
+  upload, which reads the tags of the existing object first. Repeat the request, as
+  SDKs do.
+- A heal request of the admin API with `nolock` no longer removes broken versions.
+- **Versions that were lost before the upgrade don't come back.** If you have several
+  pools, compare important objects with their source or a replica, and upload what is
+  missing again. Servers that are not upgraded yet can still remove versions.
+
 ## Moving objects between pools keeps tags, Expires and ETag
 
 Before [issue #281](https://github.com/relvo-labs/granary/issues/281), a rebalance
