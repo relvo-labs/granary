@@ -209,16 +209,13 @@ func TestEvaluatorPurgePending(t *testing.T) {
 		{"marker expiration below", Rule{DelMarkerExpiration: DelMarkerExpiration{Days: 1}}, []version{{purge: pending, latest: true, marker: true}, {latest: true, marker: true}}},
 		{"transition", Rule{Transition: Transition{Days: 1, StorageClass: "TIER", set: true}}, []version{{purge: pending, latest: true, marker: true}, {latest: true}}},
 		{"only version", Rule{Expiration: expiration}, []version{{purge: pending, latest: true, marker: true, want: DeleteVersionAction}}},
-		{
-			"retained", Rule{NoncurrentVersionExpiration: NoncurrentVersionExpiration{NewerNoncurrentVersions: 1, set: true}},
-			[]version{
-				{latest: true},
-				{purge: pending, marker: true},
-				{},
-				{purge: failed, marker: true, want: DeleteVersionAction},
-				{want: DeleteVersionAction, wantActive: DeleteVersionAction},
-			},
-		},
+		{"retained", Rule{NoncurrentVersionExpiration: NoncurrentVersionExpiration{NewerNoncurrentVersions: 1, set: true}}, []version{
+			{latest: true},
+			{purge: pending, marker: true},
+			{},
+			{purge: failed, marker: true, want: DeleteVersionAction},
+			{want: DeleteVersionAction, wantActive: DeleteVersionAction},
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			test.rule.Status = Enabled
