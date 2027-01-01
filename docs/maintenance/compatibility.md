@@ -1209,6 +1209,10 @@ the source and the decommission ends as failed.
   replication state of the marker in the other pool is kept, so a marker can be sent
   to another site once more. If the other pool can't be read, the source is kept: a
   decommission counts a failure, and a rebalance logs the error.
+- If the other pool has a different version with the version ID of a delete marker, a
+  decommission fails and the source is kept, also when it is repeated. The log has the
+  pool and the version ID. This is not expected. Compare both versions and decide which
+  one to remove.
 - **Don't upload objects again before the repeated decommission is complete** if
   their bucket has no versioning or it is suspended. The older content that is still
   in the source can replace the new one, see
